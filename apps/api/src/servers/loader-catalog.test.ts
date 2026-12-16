@@ -18,9 +18,9 @@ describe('official Forge and NeoForge catalogs', () => {
       '1.20.1-recommended': '47.2.0', '1.20.1-latest': '47.3.0',
       '1.21.1-recommended': '52.0.0', 'invalid-version-latest': 'oops',
     } })
-    expect(forgeGameVersions(['1.20.1', '1.21.1', '1.21.4'], promotions)).toEqual(['1.20.1', '1.21.1'])
-    expect(forgeLoaderVersions('1.20.1', promotions, ['1.20.1-47.2.0', '1.20.1-47.3.0'])).toEqual({ stable: ['47.2.0'], experimental: ['47.3.0'] })
-    expect(forgeLoaderVersions('1.20.1', promotions, ['1.20.1-47.3.0'])).toEqual({ stable: [], experimental: ['47.3.0'] })
+    expect(forgeGameVersions(['1.20.1', '1.21.1', '1.21.4'], promotions, ['1.20.1-47.2.0', '1.21.4-54.1.0'])).toEqual(['1.20.1', '1.21.4'])
+    expect(forgeLoaderVersions('1.20.1', promotions, ['1.20.1-47.2.0', '1.20.1-47.3.0'])).toEqual({ stable: ['47.2.0', '47.3.0'], experimental: [] })
+    expect(forgeLoaderVersions('1.20.1', promotions, ['1.20.1-47.3.0'])).toEqual({ stable: ['47.3.0'], experimental: [] })
   })
 
   it('maps versioned NeoForge coordinates to official releases and separates experimental builds', () => {
@@ -33,6 +33,10 @@ describe('official Forge and NeoForge catalogs', () => {
     expect(selected.stable).toEqual(['21.1.184'])
     expect(selected.experimental).toEqual(['21.1.185-beta.1'])
     expect(isExperimentalLoaderVersion('21.1.185-beta.1')).toBe(true)
+    expect(neoForgeMinecraftVersion('26.1.0.12-beta', ['26.1', '26.1.1', '26.1.2'])).toBe('26.1')
+    expect(neoForgeMinecraftVersion('26.1.2.129', ['26.1', '26.1.1', '26.1.2'])).toBe('26.1.2')
+    expect(neoForgeMinecraftVersion('26.1.3.1', ['26.1', '26.1.2'])).toBeNull()
+    expect(neoForgeMinecraftVersion('26.4.0.34-beta', ['26.4', '26.4.1-rc-1'])).toBe('26.4')
   })
 
   it('compares numeric build segments numerically', () => {

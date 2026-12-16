@@ -533,8 +533,9 @@ export async function createApiApp(options: {
     if (error instanceof ServerInstallError) {
       const status = error.code === 'INSTALL_LIMIT' || error.code === 'INSTALL_NOT_RUNNING' ? 409
         : error.code === 'INSTALL_NOT_FOUND' ? 404
-          : error.code.endsWith('_UNAVAILABLE') || error.code === 'PROVIDER_UNAVAILABLE' ? 502
-            : error.code === 'PAPER_CONTACT_REQUIRED' ? 503 : 400
+          : error.code === 'PROVIDER_TIMEOUT' ? 504
+            : error.code === 'PROVIDER_RATE_LIMITED' || error.code === 'PAPER_CONTACT_REQUIRED' ? 503
+              : error.code.startsWith('PROVIDER_') || error.code.endsWith('_UNAVAILABLE') ? 502 : 400
       return reply.code(status).send({ error: { code: error.code, message: error.message } })
     }
     if (error instanceof ServerInventoryError) {
@@ -885,7 +886,7 @@ export async function createApiApp(options: {
   })
   app.get('/api/v1/admin/server-installs/catalog', { preHandler: requireAdmin }, async (request) => {
     const query = parse(installCatalogQuerySchema, request.query)
-    return installCatalogSchema.parse(await installs.catalog(query.software, query.version))
+    return installCatalogSchema.parse(await installs.catalog(query.software, query.version, query.loaderVersion, query.installerVersion))
   })
   app.get('/api/v1/admin/server-installs', { preHandler: requireAdmin }, async () => installOperationListSchema.parse({ operations: installs.list() }))
   app.get('/api/v1/admin/server-installs/:operationId', { preHandler: requireAdmin }, async (request, reply) => {

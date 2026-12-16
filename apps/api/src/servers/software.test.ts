@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
@@ -12,6 +12,45 @@ import { ServerRegistry } from './registry.js'
 import { ServerBackupService } from './backups.js'
 import { ServerInstallService } from './install.js'
 import { ServerSoftwareError, ServerSoftwareService } from './software.js'
+
+async function fixtureArchive(files: Record<string, string>): Promise<Buffer> {
+  const checksumTable = Array.from({ length: 256 }, (_, value) => {
+    let crc = value
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc & 1) ? (0xedb88320 ^ (crc >>> 1)) : crc >>> 1
+    return crc >>> 0
+  })
+  const checksum = (bytes: Buffer) => {
+    let crc = 0xffffffff
+    for (const byte of bytes) crc = (crc >>> 8) ^ checksumTable[(crc ^ byte) & 0xff]!
+    return (crc ^ 0xffffffff) >>> 0
+  }
+  const local: Buffer[] = []
+  const central: Buffer[] = []
+  let localOffset = 0
+  for (const [name, value] of Object.entries(files)) {
+    const filename = Buffer.from(name)
+    const content = Buffer.from(value)
+    const crc = checksum(content)
+    const localHeader = Buffer.alloc(30)
+    localHeader.writeUInt32LE(0x04034b50, 0); localHeader.writeUInt16LE(20, 4)
+    localHeader.writeUInt32LE(crc, 14); localHeader.writeUInt32LE(content.length, 18); localHeader.writeUInt32LE(content.length, 22)
+    localHeader.writeUInt16LE(filename.length, 26)
+    local.push(localHeader, filename, content)
+
+    const centralHeader = Buffer.alloc(46)
+    centralHeader.writeUInt32LE(0x02014b50, 0); centralHeader.writeUInt16LE(20, 4); centralHeader.writeUInt16LE(20, 6)
+    centralHeader.writeUInt32LE(crc, 16); centralHeader.writeUInt32LE(content.length, 20); centralHeader.writeUInt32LE(content.length, 24)
+    centralHeader.writeUInt16LE(filename.length, 28); centralHeader.writeUInt32LE(localOffset, 42)
+    central.push(centralHeader, filename)
+    localOffset += localHeader.length + filename.length + content.length
+  }
+  const centralDirectory = Buffer.concat(central)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(Object.keys(files).length, 8); end.writeUInt16LE(Object.keys(files).length, 10)
+  end.writeUInt32LE(centralDirectory.length, 12); end.writeUInt32LE(localOffset, 16)
+  return Buffer.concat([...local, centralDirectory, end])
+}
 
 describe('managed server software changes', () => {
   let temp: string
@@ -77,6 +116,35 @@ describe('managed server software changes', () => {
   afterEach(async () => {
     opened.native.close()
     await rm(temp, { recursive: true, force: true })
+  })
+
+  it('uses bounded JAR metadata instead of filenames or the registered version for detection', async () => {
+    await writeFile(join(serverDirectory, 'server.jar'), await fixtureArchive({
+      'META-INF/MANIFEST.MF': 'Manifest-Version: 1.0\nMain-Class: io.papermc.paperclip.Main\n',
+      'version.json': JSON.stringify({ id: '1.21.4' }),
+    }))
+    await opened.db.update(localServers).set({ version: '1.21.1' }).where(eq(localServers.id, serverId)).run()
+    expect(await software.inspect(serverId)).toMatchObject({ detectedSoftware: 'paper', detectedVersion: '1.21.4', registeredVersion: '1.21.1', registrationMatches: false })
+    await software.correctRegistration(serverId, { software: 'paper', version: '1.21.4', loaderVersion: null, confirmation: 'Software Fixture' }, actorId)
+    expect(await software.inspect(serverId)).toMatchObject({ registrationMatches: true })
+
+    await writeFile(join(serverDirectory, 'server.jar'), await fixtureArchive({ 'META-INF/MANIFEST.MF': 'Main-Class: net.fabricmc.loader.impl.launch.server.FabricServerLauncher\n' }))
+    expect(await software.inspect(serverId)).toMatchObject({ detectedSoftware: 'fabric', detectedVersion: null, registrationMatches: false })
+    await expect(software.correctRegistration(serverId, { software: 'fabric', version: '1.21.4', loaderVersion: null, confirmation: 'Software Fixture' }, actorId)).rejects.toMatchObject({ code: 'SOFTWARE_FILES_CHANGED' })
+
+    await writeFile(join(serverDirectory, 'server.jar'), await fixtureArchive({
+      'META-INF/MANIFEST.MF': 'Main-Class: net.fabricmc.installer.ServerLauncher\n',
+      'install.properties': 'fabric-loader-version=0.20.1\ngame-version=1.20.1\n',
+    }))
+    expect(await software.inspect(serverId)).toMatchObject({ detectedSoftware: 'fabric', detectedVersion: '1.20.1', loaderVersion: '0.20.1', registrationMatches: false })
+
+    const second = join(serverDirectory, 'paper.jar')
+    await writeFile(second, await fixtureArchive({ 'META-INF/MANIFEST.MF': 'Main-Class: io.papermc.paperclip.Main\n' }))
+    expect(await software.inspect(serverId)).toMatchObject({ detectedSoftware: null, detectedVersion: null })
+    await rm(second)
+    await rm(join(serverDirectory, 'server.jar'))
+    await symlink(join(serverDirectory, 'mods', 'example.jar'), join(serverDirectory, 'paper.jar'))
+    expect(await software.inspect(serverId)).toMatchObject({ detectedSoftware: null, detectedVersion: null })
   })
 
   it('creates a verified pre-change backup, replaces only the server core and restores the previous core on rollback', async () => {

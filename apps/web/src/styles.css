@@ -2769,3 +2769,16 @@ html:has(.backup-policy-dialog[open]) { overflow: hidden; }
   .page-heading:has(.backup-heading-actions) { flex-wrap: wrap; align-items: flex-start; gap: 10px; }
   .backup-archived-card { padding: 14px; }
 }
+
+.version-catalog { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.catalog-channels { display: flex; flex-wrap: wrap; gap: 5px; }
+.catalog-channels button { color: var(--text-secondary); background: var(--surface-input); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; font: inherit; font-size: 11px; cursor: pointer; }
+.catalog-channels button.active { color: var(--text); background: var(--surface-raised, var(--surface-input)); border-color: var(--accent); }
+.catalog-choice { position: relative; }
+.catalog-search { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--text-muted); padding: 0 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-input); }
+.catalog-search input, .install-select-grid .catalog-search input { min-width: 0; width: 100%; min-height: 34px; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 12px; }
+.catalog-search:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.catalog-search input:focus { outline: none; }
+.catalog-choice select { min-width: 0; max-width: 100%; }
+.catalog-experimental { display: flex; flex-direction: column; gap: 8px; }
+.server-software-form > .version-catalog { grid-column: 1 / -1; }

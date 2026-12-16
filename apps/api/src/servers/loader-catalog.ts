@@ -55,8 +55,10 @@ export function parseForgePromotions(value: unknown): Record<string, string> {
   return result
 }
 
-export function forgeGameVersions(releaseVersions: string[], promotions: Record<string, string>): string[] {
-  return releaseVersions.filter((version) => Boolean(promotions[`${version}-latest`] || promotions[`${version}-recommended`]))
+/** Only coordinates actually published for an official game release are offered. */
+export function forgeGameVersions(releaseVersions: string[], _promotions: Record<string, string>, mavenVersions: string[] = []): string[] {
+  const games = new Set(mavenVersions.map((coordinate) => coordinate.split('-')[0]!))
+  return releaseVersions.filter((version) => games.has(version))
 }
 
 export function forgeLoaderVersions(
@@ -64,12 +66,19 @@ export function forgeLoaderVersions(
   promotions: Record<string, string>,
   mavenVersions: string[],
 ): LoaderCatalogSelection {
+  const prefix = `${minecraftVersion}-`
+  const published = [...new Set(mavenVersions.filter((value) => value.startsWith(prefix)).map((value) => value.slice(prefix.length)))]
+    .filter((value) => validVersion(value) && value.length <= 80)
+    .sort(compareLoaderVersions).reverse()
   const recommended = promotions[`${minecraftVersion}-recommended`]
   const latest = promotions[`${minecraftVersion}-latest`]
-  const exists = (version: string | undefined) => Boolean(version && mavenVersions.includes(`${minecraftVersion}-${version}`))
-  const stable = exists(recommended) ? [recommended!] : []
-  const experimental = exists(latest) && latest !== recommended ? [latest!] : []
-  return { stable, experimental }
+  const ordinary = published.filter((value) => !isExperimentalLoaderVersion(value))
+  // Promotions describe recommendations, not release stability.
+  const preferred = [recommended, latest].filter((value): value is string => Boolean(value && ordinary.includes(value)))
+  return {
+    stable: [...new Set([...preferred, ...ordinary])],
+    experimental: published.filter(isExperimentalLoaderVersion),
+  }
 }
 
 function numericPrefix(version: string): number[] {
@@ -77,31 +86,21 @@ function numericPrefix(version: string): number[] {
   return numeric.split('.').map((part) => Number(part))
 }
 
-function normalizedMinecraftVersion(version: string): number[] | null {
-  if (!/^[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}$/.test(version)) return null
-  const parts = version.split('.').map(Number)
-  return parts[0] === 1 ? parts.slice(1) : parts
-}
-
 /** Match NeoForge's version prefix to the current official release list, including its omitted leading 1 and 1.21.0 convention. */
 export function neoForgeMinecraftVersion(loaderVersion: string, gameVersions: string[]): string | null {
   const legacy = /^(1\.20\.1)-([0-9]+(?:\.[0-9]+){1,3})(?:[-+][A-Za-z0-9.-]+)?$/.exec(loaderVersion)
   if (legacy) return gameVersions.includes(legacy[1]!) ? legacy[1]! : null
   const loaderParts = numericPrefix(loaderVersion)
-  if (loaderParts.length < 3) return null
-  const matches = gameVersions.flatMap((gameVersion) => {
-    const gameParts = normalizedMinecraftVersion(gameVersion)
-    if (!gameParts) return []
-    const compatible = gameParts.length >= 2
-      ? gameParts[0] === loaderParts[0] && gameParts[1] === loaderParts[1]
-      : gameParts[0] === loaderParts[0] && loaderParts[1] === 0
-    if (!compatible) return []
-    return [{ gameVersion, length: gameParts.length }]
-  }).sort((a, b) => b.length - a.length)
-  if (!matches.length) return null
-  const mostSpecificLength = matches[0]!.length
-  const best = matches.filter((match) => match.length === mostSpecificLength)
-  return best.length === 1 ? best[0]!.gameVersion : null
+  if (loaderParts.length < 3 || loaderParts.some((part) => !Number.isSafeInteger(part))) return null
+  const matches = gameVersions.filter((gameVersion) => {
+    if (!/^\d+(?:\.\d+){1,2}$/.test(gameVersion)) return false
+    const parts = gameVersion.split('.').map(Number)
+    if (parts[0] === 1) return loaderParts[0] === parts[1] && loaderParts[1] === (parts[2] ?? 0)
+    // New Minecraft numbering includes the patch in the third NeoForge segment.
+    return parts[0]! >= 26 && loaderParts.length >= 4
+      && loaderParts[0] === parts[0] && loaderParts[1] === parts[1] && loaderParts[2] === (parts[2] ?? 0)
+  })
+  return matches.length === 1 ? matches[0]! : null
 }
 
 export function isExperimentalLoaderVersion(version: string): boolean {
@@ -119,7 +118,7 @@ export function neoForgeLoaderVersions(
     ...legacyMavenVersions.filter((version) => neoForgeMinecraftVersion(version, gameVersions) === minecraftVersion),
   ].sort(compareLoaderVersions)
   return {
-    stable: available.filter((version) => !isExperimentalLoaderVersion(version)).reverse().slice(0, 100),
-    experimental: available.filter(isExperimentalLoaderVersion).reverse().slice(0, 100),
+    stable: available.filter((version) => !isExperimentalLoaderVersion(version)).reverse(),
+    experimental: available.filter(isExperimentalLoaderVersion).reverse(),
   }
 }

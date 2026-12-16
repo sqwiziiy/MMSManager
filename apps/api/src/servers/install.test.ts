@@ -96,6 +96,11 @@ describe('official local server installation', () => {
       if (url === 'https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml') return new Response('<metadata><versioning><versions><version>1.20.1-47.2.0</version><version>1.20.1-47.3.0</version></versions></versioning></metadata>')
       if (url === 'https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml') return new Response('<metadata><versioning><versions><version>21.1.184</version></versions></versioning></metadata>')
       if (url === 'https://maven.neoforged.net/releases/net/neoforged/forge/maven-metadata.xml') return new Response('<metadata><versioning><versions><version>1.20.1-47.1.106</version></versions></versioning></metadata>')
+      for (const [group, version] of [['neoforge', '21.1.184'], ['forge', '1.20.1-47.1.106']] as const) {
+        const neoInstaller = `https://maven.neoforged.net/releases/net/neoforged/${group}/${version}/${group}-${version}-installer.jar`
+        if (url === `${neoInstaller}.sha256`) return new Response(`${checksum}  ${group}-${version}-installer.jar\n`)
+        if (url === neoInstaller) return new Response(artifact, { headers: { 'content-type': 'application/java-archive', 'content-length': String(artifact.byteLength) } })
+      }
       const installer = 'https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-installer.jar'
       if (url === `${installer}.sha256`) return input.checksumType === 'sha1' ? new Response(null, { status: 404 }) : new Response(`${checksum}  forge-1.20.1-47.2.0-installer.jar\n`)
       if (url === `${installer}.sha1`) return input.checksumType === 'sha1' ? new Response(`${checksum}  forge-1.20.1-47.2.0-installer.jar\n`) : new Response(null, { status: 404 })
@@ -103,6 +108,108 @@ describe('official local server installation', () => {
       throw new Error(`Unexpected fixture URL: ${url}`)
     }
   }
+
+  function catalogFixture() {
+    let paperIds = [232, 231]
+    const sha256 = createHash('sha256').update(jarBytes).digest('hex')
+    const requests: { url: string; agent: string | null; method: string }[] = []
+    const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input)
+      requests.push({ url, agent: new Headers(init?.headers).get('user-agent'), method: init?.method ?? 'GET' })
+      if (url === 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json') return Response.json({ versions: [
+        { id: '1.21.4', type: 'release', url: 'https://piston-meta.mojang.com/release.json' },
+        { id: '24w14a', type: 'snapshot', url: 'https://piston-meta.mojang.com/snapshot.json' },
+        { id: '1.1', type: 'release', url: 'https://piston-meta.mojang.com/old.json' },
+        { id: 'a1.0', type: 'old_alpha', url: 'https://piston-meta.mojang.com/alpha.json' },
+      ] })
+      if (url.endsWith('/release.json') || url.endsWith('/snapshot.json')) {
+        const id = url.endsWith('/release.json') ? '1.21.4' : '24w14a'
+        return Response.json({ id, javaVersion: { majorVersion: 21 }, downloads: { server: { url: 'https://piston-data.mojang.com/server.jar', sha1, size: jarBytes.length } } })
+      }
+      if (url.endsWith('/old.json')) return Response.json({ id: '1.1', downloads: {} })
+      if (url === 'https://meta.fabricmc.net/v2/versions/game') return Response.json([{ version: '24w14a', stable: false }, { version: '1.21.4', stable: true }])
+      if (url === 'https://meta.fabricmc.net/v2/versions/installer') return Response.json([{ version: '1.1.2', stable: true }, { version: '1.1.1', stable: false }])
+      if (url === 'https://meta.fabricmc.net/v2/versions/loader/24w14a') return Response.json([
+        { loader: { version: '0.20.1', stable: true }, intermediary: { version: '24w14a' }, launcherMeta: { min_java_version: 21 } },
+        { loader: { version: '0.20.0', stable: false }, intermediary: { version: '24w14a' }, launcherMeta: { min_java_version: 21 } },
+      ])
+      if (url === 'https://fill.papermc.io/v3/projects/paper') return Response.json({ versions: { '1.21': ['1.21.4'] } })
+      if (url === 'https://fill.papermc.io/v3/projects/paper/versions/1.21.4/builds') return Response.json([
+        ...paperIds.map((id) => ({ id, channel: 'STABLE', downloads: { 'server:default': { name: `paper-1.21.4-${id}.jar`, url: `https://fill-data.papermc.io/${id}/paper.jar`, size: jarBytes.length, checksums: { sha256 } } } })),
+        { id: 233, channel: 'ALPHA', downloads: {} },
+      ])
+      if (url === 'https://meta.fabricmc.net/v2/versions/loader/24w14a/0.20.0/1.1.1/server/jar'
+        || url === 'https://piston-data.mojang.com/server.jar' || /^https:\/\/fill-data\.papermc\.io\/\d+\/paper\.jar$/.test(url)) {
+        return new Response(jarBytes, { headers: { 'content-type': 'application/java-archive', 'content-length': String(jarBytes.length) } })
+      }
+      throw new Error(`Unexpected fixture URL: ${url}`)
+    }
+    return { fetch, requests, setPaperIds: (ids: number[]) => { paperIds = ids } }
+  }
+
+  it('lists snapshots and blocks client-only or unknown Java versions', async () => {
+    const fixture = catalogFixture()
+    const service = new ServerInstallService(opened.db, servers, java, { fetch: fixture.fetch })
+    const catalog = await service.catalog('vanilla', '24w14a')
+    expect(catalog).toMatchObject({ versions: ['1.21.4', '24w14a', '1.1'], versionChannels: { '24w14a': 'snapshot' }, requiredJavaMajor: 21, unavailableReason: null })
+    expect(await service.catalog('vanilla', '1.1')).toMatchObject({ requiredJavaMajor: null, unavailableReason: 'version-unavailable' })
+    expect(await service.catalog('vanilla', '1.2')).toMatchObject({ unavailableReason: 'version-unavailable' })
+    const operation = await service.create({ name: 'Snapshot', directoryName: 'snapshot', software: 'vanilla', version: '24w14a',
+      javaPath: java.list()[0]!.path, minMemoryMb: 512, maxMemoryMb: 1024, port: await availablePort(), eulaAccepted: false }, userId)
+    expect(await waitFor(service, operation.id)).toMatchObject({ status: 'completed', checksumType: 'sha1', version: '24w14a' })
+  })
+
+  it('revalidates exact Fabric choices and requires experimental acknowledgment', async () => {
+    const fixture = catalogFixture()
+    const service = new ServerInstallService(opened.db, servers, java, { fetch: fixture.fetch })
+    expect(await service.catalog('fabric', '24w14a')).toMatchObject({ loaders: ['0.20.1'], experimentalLoaders: ['0.20.0'],
+      installerVersions: ['1.1.2'], experimentalInstallers: ['1.1.1'], requiredJavaMajor: 21 })
+    expect(await service.catalog('fabric', '24w14a', '0.20.0', '1.1.1')).toMatchObject({ verifiedLoader: '0.20.0', verifiedInstaller: '1.1.1' })
+    expect(fixture.requests).toContainEqual(expect.objectContaining({ method: 'HEAD', url: 'https://meta.fabricmc.net/v2/versions/loader/24w14a/0.20.0/1.1.1/server/jar' }))
+    const request = { name: 'Fabric', directoryName: 'fabric', software: 'fabric' as const, version: '24w14a',
+      loaderVersion: '0.20.0', installerVersion: '1.1.1', javaPath: java.list()[0]!.path, minMemoryMb: 512, maxMemoryMb: 1024, port: await availablePort(), eulaAccepted: false }
+    const blocked = await service.create(request, userId)
+    expect(await waitFor(service, blocked.id)).toMatchObject({ status: 'failed', error: { code: 'EXPERIMENTAL_ACK_REQUIRED' } })
+    const operation = await service.create({ ...request, experimentalAcknowledged: true }, userId)
+    expect(await waitFor(service, operation.id)).toMatchObject({ status: 'completed', checksumType: null })
+    const invalid = await service.create({ ...request, directoryName: 'invalid-fabric', loaderVersion: '0.99.0', experimentalAcknowledged: true }, userId)
+    expect(await waitFor(service, invalid.id)).toMatchObject({ status: 'failed', error: { code: 'BUILD_UNAVAILABLE' } })
+  })
+
+  it('rejects Fabric combinations without a confirmed server artifact', async () => {
+    const fixture = catalogFixture()
+    const service = new ServerInstallService(opened.db, servers, java, { fetch: async (url, init) =>
+      init?.method === 'HEAD' ? new Response(null, { status: 400 }) : fixture.fetch(url, init) })
+    await expect(service.catalog('fabric', '24w14a', '0.20.0', '1.1.1')).rejects.toMatchObject({ code: 'BUILD_UNAVAILABLE' })
+    await expect(service.catalog('fabric', '24w14a', '0.20.0', '9.9.9')).rejects.toMatchObject({ code: 'BUILD_UNAVAILABLE' })
+    await expect(service.catalog('fabric', '24w14a', '0.20.0')).rejects.toMatchObject({ code: 'BUILD_UNAVAILABLE' })
+  })
+
+  it('installs only the chosen stable Paper build and rechecks after catalog caching', async () => {
+    const fixture = catalogFixture()
+    const service = new ServerInstallService(opened.db, servers, java, { fetch: fixture.fetch })
+    expect(await service.catalog('paper', '1.21.4')).toMatchObject({ builds: [232, 231], paperChannels: ['STABLE', 'ALPHA'], requiredJavaMajor: 21 })
+    const request = { name: 'Paper', directoryName: 'paper', software: 'paper' as const, version: '1.21.4', paperBuild: 231,
+      javaPath: java.list()[0]!.path, minMemoryMb: 512, maxMemoryMb: 1024, port: await availablePort(), eulaAccepted: false }
+    fixture.setPaperIds([232])
+    const blocked = await service.create(request, userId)
+    expect(await waitFor(service, blocked.id)).toMatchObject({ status: 'failed', error: { code: 'BUILD_UNAVAILABLE' } })
+    const operation = await service.create({ ...request, paperBuild: 232 }, userId)
+    expect(await waitFor(service, operation.id)).toMatchObject({ status: 'completed', checksumType: 'sha256' })
+    expect(fixture.requests.find((item) => item.url === 'https://fill-data.papermc.io/232/paper.jar')?.agent).toContain('github.com/sqwiziiy/MMSManager')
+    expect(fixture.requests.some((item) => item.url.includes('/231/paper.jar'))).toBe(false)
+  })
+
+  it('distinguishes provider access failures and malformed metadata', async () => {
+    for (const [status, code] of [[403, 'PROVIDER_FORBIDDEN'], [429, 'PROVIDER_RATE_LIMITED'], [404, 'PROVIDER_NOT_FOUND']] as const) {
+      const service = new ServerInstallService(opened.db, servers, java, { fetch: async () => new Response(null, { status }) })
+      await expect(service.catalog('vanilla')).rejects.toMatchObject({ code })
+    }
+    const malformed = new ServerInstallService(opened.db, servers, java, { fetch: async () => Response.json({ versions: 'invalid' }) })
+    await expect(malformed.catalog('vanilla')).rejects.toMatchObject({ code: 'PROVIDER_METADATA_INVALID' })
+    const timeout = new ServerInstallService(opened.db, servers, java, { fetch: async () => { throw new DOMException('timeout', 'TimeoutError') } })
+    await expect(timeout.catalog('vanilla')).rejects.toMatchObject({ code: 'PROVIDER_TIMEOUT' })
+  })
 
   it('loads live-format Forge and NeoForge catalog fixtures and installs a checksummed Forge argfile layout', async () => {
     let installerRuns = 0
@@ -118,7 +225,9 @@ describe('official local server installation', () => {
       },
     })
     const forgeCatalog = await service.catalog('forge', '1.20.1')
-    expect(forgeCatalog).toMatchObject({ versions: ['1.20.1'], loaders: ['47.2.0'], experimentalLoaders: ['47.3.0'], requiredJavaMajor: 17 })
+    expect(forgeCatalog).toMatchObject({ versions: ['1.20.1'], loaders: ['47.2.0', '47.3.0'], experimentalLoaders: [], requiredJavaMajor: 17 })
+    expect(await service.catalog('forge', '1.20.1', '47.2.0')).toMatchObject({ verifiedLoader: '47.2.0' })
+    await expect(service.catalog('forge', '1.20.1', '99.0.0')).rejects.toMatchObject({ code: 'BUILD_UNAVAILABLE' })
     const neoCatalog = await service.catalog('neoforge', '1.21.1')
     expect(neoCatalog).toMatchObject({ versions: ['1.20.1', '1.21.1'], loaders: ['21.1.184'], requiredJavaMajor: 21 })
 
@@ -138,6 +247,27 @@ describe('official local server installation', () => {
     const registered = (await servers.list()).find((server) => server.name === 'Forge Native Fixture')
     expect(registered).toMatchObject({ software: 'forge', version: '1.20.1', managed: true, eula: 'accepted' })
     expect(completed.artifactSha256).toBe(forgeInstallerSha256)
+  })
+
+  it.each([
+    { version: '1.21.1', loader: '21.1.184', group: 'neoforge' },
+    { version: '1.20.1', loader: '1.20.1-47.1.106', group: 'forge' },
+  ])('installs the verified NeoForge $version fixture in its native layout', async ({ version, loader, group }) => {
+    const argsFile = `libraries/net/neoforged/${group}/${loader}/unix_args.txt`
+    const service = new ServerInstallService(opened.db, servers, java, {
+      fetch: nativeLoaderFetchFixture(),
+      runLoaderInstaller: async ({ workDirectory }) => {
+        const path = join(workDirectory, argsFile)
+        await mkdir(join(path, '..'), { recursive: true })
+        await writeFile(path, '-m cpw.mods.bootstraplauncher/cpw.mods.bootstraplauncher.Bootstrap --launchTarget neoforgeserver\n')
+      },
+    })
+    expect(await service.catalog('neoforge', version, loader)).toMatchObject({ verifiedLoader: loader })
+    const operation = await service.create({ name: 'NeoForge Fixture', directoryName: 'neo-fixture', software: 'neoforge', version, loaderVersion: loader,
+      javaPath: java.list()[0]!.path, minMemoryMb: 1024, maxMemoryMb: 2048, port: await availablePort(), eulaAccepted: true }, userId)
+    expect(await waitFor(service, operation.id)).toMatchObject({ status: 'completed', software: 'neoforge', version, loaderVersion: loader, checksumType: 'sha256' })
+    expect(await readFile(join(root, 'neo-fixture', 'start.sh'), 'utf8')).toContain(`@${argsFile}`)
+    expect((await servers.list()).find((server) => server.name === 'NeoForge Fixture')).toMatchObject({ software: 'neoforge', version, managed: true })
   })
 
   it('uses and labels the official SHA-1 checksum only when SHA-256 is unavailable', async () => {

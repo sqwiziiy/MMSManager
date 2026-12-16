@@ -37,7 +37,7 @@ export function nativeLoaderMinecraftVersion(software: NativeLoader, loaderVersi
   const parts = loaderVersion.split(/[-+]/, 1)[0]!.split('.').map(Number)
   if (parts.length < 3 || parts.some((part) => !Number.isInteger(part))) return null
   if (parts[0]! >= 20 && parts[0]! <= 21) return parts[1] === 0 ? `1.${parts[0]}` : `1.${parts[0]}.${parts[1]}`
-  if (parts[0]! >= 26) return parts.length >= 4 ? `${parts[0]}.${parts[1]}.${parts[2]}` : `${parts[0]}.${parts[1]}`
+  if (parts[0]! >= 26 && parts.length >= 4) return parts[2] === 0 ? `${parts[0]}.${parts[1]}` : `${parts[0]}.${parts[1]}.${parts[2]}`
   return null
 }
 

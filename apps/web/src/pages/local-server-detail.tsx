@@ -7,12 +7,12 @@ import {
   Search, Send, Server, Settings2, Shield, Square, Terminal, Trash2, Upload, Users, Wifi,
 } from 'lucide-react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
-import type { InstallCatalog, InstallSoftware, LocalServerSummary, ServerConsoleEntry, ServerConsoleSession, ServerModEntry, ServerModsInventory, ServerRuntime, ServerStatus, ServerPlayerList, ServerPlayerAction, ServerFileEntry, ServerFileList, ServerFileRead, ServerFileRecovery, ServerFileTrash, ServerWorlds, ServerAccessPermissions, ServerAccessGrantUser, NativeLoaderCorrectionPreview, ServerSoftwareDetection } from '@mmsmanager/shared'
+import type { InstallSoftware, LocalServerSummary, ServerConsoleEntry, ServerConsoleSession, ServerModEntry, ServerModsInventory, ServerRuntime, ServerStatus, ServerPlayerList, ServerPlayerAction, ServerFileEntry, ServerFileList, ServerFileRead, ServerFileRecovery, ServerFileTrash, ServerWorlds, ServerAccessPermissions, ServerAccessGrantUser, NativeLoaderCorrectionPreview, ServerSoftwareDetection } from '@mmsmanager/shared'
 import {
   confirmLocalServerStopped, createServerFile, downloadServerFile, getAuthoritativePlayers, getMyServerAccess, getServerAccessUsers, getServerConsole, getServerConsoleSessions, getServerRuntime, getServerStatus, getServerFiles, getServerFileRecoveries, getServerFileTrash, getServerWorlds, restoreServerFileRecovery, restoreTrashedServerFile, sendPlayerAction, updateServerAccess, inspectManagedNativeLoader, correctManagedNativeLoader,
   sendLocalServerCommand, startLocalServer, stopLocalServer, restartLocalServer, removeLocalServer,
   getServerMods, uploadServerMod, uploadServerFiles, setServerModEnabled, quarantineServerMod, restoreQuarantinedMod, moveServerFile, renameServerFile, readServerFile, saveServerFileText, trashServerFile, updateServerMetadata,
-  getInstallCatalog, getServerSoftwareDetection, correctServerSoftwareRegistration, replaceServerSoftware, rollbackServerSoftware,
+  getServerSoftwareDetection, correctServerSoftwareRegistration, replaceServerSoftware, rollbackServerSoftware,
 } from '../api/servers'
 import type { ServerFileUploadRequest } from '../api/servers'
 import { ApiRequestError } from '../api/client'
@@ -27,6 +27,8 @@ import { ServerPropertiesEditor } from './server-properties-editor'
 import { SoftwareIdentity } from '../components/software-identity'
 import { FileAccessEditor } from '../components/file-access-editor'
 import { WorldRenameDialog } from '../components/world-rename-dialog'
+import { VersionCatalogPicker } from '../components/version-catalog-picker'
+import { useVersionCatalog } from '../lib/use-version-catalog'
 
 const FileCodeEditor = lazy(() => import('../components/file-code-editor'))
 
@@ -196,7 +198,6 @@ export function LocalServerDetail({ server }: { server: LocalServerSummary }) {
     {runtime?.restartRequired && <div className="local-restart-banner" role="status"><RefreshCw size={16} /><span><strong>Restart required</strong><small>{runtime.processPort !== null && runtime.processPort !== runtime.configuredPort ? translateText('Configured port differs from the port used by the running process.', currentLocale()) : runtime.processPort === null ? translateText('The active process port is unknown. Restart the server so MMSManager can track the port it uses.', currentLocale()) : translateText('Server properties changed while this process was running. The new values take effect after the next start.', currentLocale())}</small>{runtime.processPort !== null && <small>{translateText('Configured port', currentLocale())}: <span data-no-translate>{runtime.configuredPort ?? '—'}</span> · {translateText('Process port', currentLocale())}: <span data-no-translate>{runtime.processPort}</span></small>}</span></div>}
     {section === 'overview' && hasPermission('viewServer') && <>
       <LocalOverview server={server} runtime={runtime} statusSample={statusSample} />
-      {isAdmin && isManaged && server.software !== 'forge' && server.software !== 'neoforge' && <NativeLoaderCorrectionCard server={server} stopped={status === 'stopped'} />}
     </>}
     {section === 'players' && (canReadPlayers
       ? <LocalPlayers serverId={server.id} canView={hasPermission('viewPlayers')} canAct={hasPermission('moderatePlayers') && canReadPlayers} statusSample={statusSample} error={statusError} />
@@ -270,7 +271,7 @@ function NativeLoaderCorrectionCard({ server, stopped }: { server: LocalServerSu
   }
 
   return <Card className="native-loader-correction-card">
-    <SectionHeading title={translateText('Detected server software', currentLocale())} description={translateText('Check a stopped panel-managed folder when its registered loader is incorrect. This updates registry details only.', currentLocale())} />
+    <SectionHeading title={translateText('Recover Forge or NeoForge registration', currentLocale())} description={translateText('Check a stopped managed folder for native Forge or NeoForge launch files. This updates registry details only.', currentLocale())} />
     <div className="native-loader-correction-content">
       {!stopped && <div className="install-info-row"><Shield size={15} /><span>{translateText('Stop this server before checking or correcting its detected loader.', currentLocale())}</span></div>}
       {detection && <div className="native-loader-detection">
@@ -293,11 +294,8 @@ function NativeLoaderCorrectionCard({ server, stopped }: { server: LocalServerSu
 function LocalServerSoftware({ server, stopped, managed }: { server: LocalServerSummary; stopped: boolean; managed: boolean }) {
   const [detection, setDetection] = useState<ServerSoftwareDetection | null>(null)
   const [selectedSoftware, setSelectedSoftware] = useState<InstallSoftware>(['vanilla', 'fabric', 'paper', 'forge', 'neoforge'].includes(server.software) ? server.software as InstallSoftware : 'vanilla')
-  const [version, setVersion] = useState(server.version ?? '')
-  const [loaderVersion, setLoaderVersion] = useState('')
-  const [installerVersion, setInstallerVersion] = useState('')
-  const [paperBuild, setPaperBuild] = useState<number | null>(null)
-  const [catalog, setCatalog] = useState<InstallCatalog | null>(null)
+  const versionSelection = useVersionCatalog(selectedSoftware, server.version ?? '')
+  const { version, loader: loaderVersion, installer: installerVersion, build: paperBuild } = versionSelection
   const [confirmation, setConfirmation] = useState('')
   const [compatibilityAcknowledged, setCompatibilityAcknowledged] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -309,21 +307,6 @@ function LocalServerSoftware({ server, stopped, managed }: { server: LocalServer
     catch (issue) { setError(issue instanceof Error ? issue.message : translateText('Installed server software could not be checked.', currentLocale())) }
   }, [server.id])
   useEffect(() => { void refresh() }, [refresh])
-  useEffect(() => {
-    const controller = new AbortController()
-    void getInstallCatalog(selectedSoftware, version || undefined, controller.signal).then((result) => {
-      setCatalog(result)
-      if (!version || !result.versions.includes(version)) {
-        setVersion(result.versions.includes(server.version ?? '') ? server.version! : result.versions[0] ?? '')
-      }
-      if (result.loaders.length && !result.loaders.includes(loaderVersion)) setLoaderVersion(result.loaders[0]!)
-      if (result.installerVersion && result.installerVersion !== installerVersion) setInstallerVersion(result.installerVersion)
-      if (result.builds.length && (paperBuild === null || !result.builds.includes(paperBuild))) setPaperBuild(result.builds[0]!)
-    }).catch((issue: unknown) => {
-      if (!(issue instanceof DOMException && issue.name === 'AbortError')) setCatalog(null)
-    })
-    return () => controller.abort()
-  }, [selectedSoftware, version, server.id, server.version, loaderVersion, installerVersion, paperBuild])
 
   const correctRegistration = async () => {
     if (!detection?.detectedSoftware || !detection.detectedVersion || confirmation !== server.name || busy) return
@@ -336,7 +319,7 @@ function LocalServerSoftware({ server, stopped, managed }: { server: LocalServer
   }
 
   const replaceSoftware = async () => {
-    if (!version || !catalog || confirmation !== server.name || !compatibilityAcknowledged || !stopped || !managed || busy) return
+    if (!versionSelection.ready || !javaCompatible || !version || confirmation !== server.name || !compatibilityAcknowledged || !stopped || !managed || busy) return
     setBusy(true); setError(''); setMessage('')
     try {
       const result = await replaceServerSoftware(server.id, {
@@ -345,6 +328,7 @@ function LocalServerSoftware({ server, stopped, managed }: { server: LocalServer
         ...(selectedSoftware === 'fabric' ? { installerVersion } : {}),
         ...(selectedSoftware === 'paper' && paperBuild ? { paperBuild } : {}),
         confirmation, compatibilityAcknowledged: true,
+        ...(versionSelection.experimental ? { experimentalAcknowledged: versionSelection.acknowledged } : {}),
       })
       setMessage(`${translateText('Server software changed. A verified pre-change backup was created.', currentLocale())} ${translateText('Backup', currentLocale())} ${result.backupId}`)
       await refresh()
@@ -364,6 +348,7 @@ function LocalServerSoftware({ server, stopped, managed }: { server: LocalServer
     finally { setBusy(false) }
   }
 
+  const javaCompatible = Boolean(server.javaMajor && versionSelection.requiredJavaMajor && server.javaMajor >= versionSelection.requiredJavaMajor)
   const softwareNames: InstallSoftware[] = ['vanilla', 'fabric', 'forge', 'neoforge', 'paper']
   return <div className="server-software-stack">
     <Card className="server-software-card">
@@ -375,6 +360,7 @@ function LocalServerSoftware({ server, stopped, managed }: { server: LocalServer
         <div><span>{translateText('Detected software', currentLocale())}</span><strong>{detection.detectedSoftware ?? translateText('Not detected', currentLocale())} {detection.detectedVersion ?? ''}</strong></div>
         {detection.loaderVersion && <div><span>{translateText('Loader build', currentLocale())}</span><strong data-no-translate>{detection.loaderVersion}</strong></div>}
         {detection.launchStrategy && <div><span>{translateText('Launch strategy', currentLocale())}</span><strong>{translateText(detection.launchStrategy === 'argfile' ? 'Java argument file' : 'Executable JAR', currentLocale())}</strong></div>}
+        {detection.detectedSoftware && !detection.detectedVersion && <p>{translateText('The installed Minecraft version could not be verified from the files. Registration cannot be corrected automatically.', currentLocale())}</p>}
         <Badge tone={detection.registrationMatches ? 'good' : 'warn'}>{translateText(detection.registrationMatches ? 'Registration matches files' : 'Registration needs review', currentLocale())}</Badge>
       </div>}
       {detection && detection.detectedSoftware && !detection.registrationMatches && <div className="server-software-correction">
@@ -388,20 +374,18 @@ function LocalServerSoftware({ server, stopped, managed }: { server: LocalServer
     <Card className="server-software-card">
       <SectionHeading title={translateText('Install different server software', currentLocale())} description={translateText('A verified backup is created before the server core is replaced. The server remains stopped.', currentLocale())} />
       <div className="server-software-form">
-        <Field label={translateText('Server software', currentLocale())}><select value={selectedSoftware} onChange={(event) => { setSelectedSoftware(event.target.value as InstallSoftware); setLoaderVersion(''); setInstallerVersion(''); setPaperBuild(null); setCompatibilityAcknowledged(false) }}>{softwareNames.map((item) => <option value={item} key={item}>{item === 'neoforge' ? 'NeoForge' : item[0]!.toUpperCase() + item.slice(1)}</option>)}</select></Field>
-        <Field label={translateText('Minecraft version', currentLocale())}><select value={version} onChange={(event) => setVersion(event.target.value)} disabled={!catalog?.versions.length}>{catalog?.versions.map((item) => <option key={item} value={item}>{item}</option>)}</select></Field>
-        {(selectedSoftware === 'fabric' || selectedSoftware === 'forge' || selectedSoftware === 'neoforge') && <Field label={translateText(selectedSoftware === 'fabric' ? 'Fabric loader version' : 'Loader version', currentLocale())}><select value={loaderVersion} onChange={(event) => setLoaderVersion(event.target.value)} disabled={!catalog?.loaders.length}>{catalog?.loaders.map((item) => <option key={item} value={item}>{item}</option>)}</select></Field>}
-        {selectedSoftware === 'fabric' && <Field label={translateText('Fabric installer version', currentLocale())}><select value={installerVersion} onChange={(event) => setInstallerVersion(event.target.value)}>{catalog?.installerVersion && <option value={catalog.installerVersion}>{catalog.installerVersion}</option>}</select></Field>}
-        {selectedSoftware === 'paper' && <Field label={translateText('Stable Paper build', currentLocale())}><select value={paperBuild ?? ''} onChange={(event) => setPaperBuild(Number(event.target.value) || null)} disabled={!catalog?.builds.length}>{catalog?.builds.map((item) => <option key={item} value={item}>{item}</option>)}</select></Field>}
+        <Field label={translateText('Server software', currentLocale())}><select value={selectedSoftware} onChange={(event) => { setSelectedSoftware(event.target.value as InstallSoftware); setCompatibilityAcknowledged(false) }}>{softwareNames.map((item) => <option value={item} key={item}>{item === 'neoforge' ? 'NeoForge' : item[0]!.toUpperCase() + item.slice(1)}</option>)}</select></Field>
+        <VersionCatalogPicker software={selectedSoftware} state={versionSelection} loaderLabel={selectedSoftware === 'fabric' ? 'Fabric loader version' : 'Loader version'} />
       </div>
       <div className="server-software-warning"><AlertTriangle size={16} /><span>{translateText('Mods, plugins and worlds may not be compatible with the selected software or Minecraft version. MMSManager keeps these files and does not remove them automatically.', currentLocale())}</span></div>
+      {versionSelection.ready && !javaCompatible && <div className="install-error-inline" role="status"><AlertTriangle size={15} /><span>{translateText('Configure a compatible Java runtime before replacing server software.', currentLocale())}</span></div>}
       <label className="install-eula-check"><input type="checkbox" checked={compatibilityAcknowledged} onChange={(event) => setCompatibilityAcknowledged(event.target.checked)} disabled={!managed || !stopped || busy} /><span>{translateText('I understand compatibility may change and confirm this software replacement.', currentLocale())}</span></label>
       <Field label={`${translateText('Type the exact server name to confirm', currentLocale())}: ${server.name}`}><input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} disabled={!managed || !stopped || busy} /></Field>
       {error && <div className="install-error-inline" role="alert"><AlertTriangle size={15} /><span>{translateText(error, currentLocale())}</span></div>}
       {message && <div className="install-info-row" role="status"><Check size={15} /><span>{message}</span></div>}
-      {!catalog && <div className="install-info-row"><RefreshCw size={15} /><span>{translateText('Loading official version information…', currentLocale())}</span></div>}
-      <Button kind="primary" icon={busy ? RefreshCw : ArrowDownToLine} disabled={!managed || !stopped || busy || !catalog || !version || !compatibilityAcknowledged || confirmation !== server.name || ((selectedSoftware === 'fabric' || selectedSoftware === 'forge' || selectedSoftware === 'neoforge') && !loaderVersion)} onClick={() => void replaceSoftware()}>{busy ? translateText('Creating backup and installing…', currentLocale()) : translateText('Create backup and replace software', currentLocale())}</Button>
+      <Button kind="primary" icon={busy ? RefreshCw : ArrowDownToLine} disabled={!managed || !stopped || busy || !versionSelection.ready || !javaCompatible || !compatibilityAcknowledged || confirmation !== server.name} onClick={() => void replaceSoftware()}>{busy ? translateText('Creating backup and installing…', currentLocale()) : translateText('Create backup and replace software', currentLocale())}</Button>
     </Card>
+    {managed && server.software !== 'forge' && server.software !== 'neoforge' && <NativeLoaderCorrectionCard server={server} stopped={stopped} />}
   </div>
 }
 

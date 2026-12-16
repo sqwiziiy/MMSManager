@@ -241,9 +241,11 @@ export function probeJavaRuntime(path: string): Promise<JavaRuntime> {
   return request('/api/v1/admin/java/probe', javaRuntimeSchema, { method: 'POST', body: JSON.stringify({ path }) })
 }
 
-export function getInstallCatalog(software: InstallSoftware, version?: string, signal?: AbortSignal): Promise<InstallCatalog> {
+export function getInstallCatalog(software: InstallSoftware, version?: string, signal?: AbortSignal, loaderVersion?: string, installerVersion?: string): Promise<InstallCatalog> {
   const query = new URLSearchParams({ software })
   if (version) query.set('version', version)
+  if (loaderVersion) query.set('loaderVersion', loaderVersion)
+  if (installerVersion) query.set('installerVersion', installerVersion)
   return request(`/api/v1/admin/server-installs/catalog?${query}`, installCatalogSchema, { signal })
 }
 

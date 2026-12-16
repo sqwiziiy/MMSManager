@@ -422,18 +422,26 @@ export const unregisteredServerListSchema = z.object({ servers: z.array(unregist
 export const serverRegistrationRestoreResultSchema = z.object({ ok: z.literal(true), serverId: z.string().uuid() }).strict()
 export const serverRegistrationDiscardRequestSchema = z.object({ confirmation: z.string().trim().min(1).max(60) }).strict()
 export const serverRegistrationDiscardResultSchema = z.object({ ok: z.literal(true), serverId: z.string().uuid(), registrationDiscardedAt: z.string().datetime({ offset: true }) }).strict()
+// IDs are still checked against the selected provider before any download.
+export const minecraftVersionIdSchema = z.string().regex(/^[0-9][0-9A-Za-z._+-]{0,63}$/)
+  .refine((value) => !value.includes('..') && !value.endsWith('.'), 'Invalid Minecraft version identifier.')
+const loaderIdSchema = z.string().regex(/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$/)
+  .refine((value) => !value.includes('..') && !value.endsWith('.'), 'Invalid loader identifier.')
 export const serverSoftwareChangeRequestSchema = z.object({
   software: z.enum(['vanilla', 'fabric', 'paper', 'forge', 'neoforge']),
-  version: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){1,3}$/),
-  loaderVersion: z.string().regex(/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$/).optional(),
-  installerVersion: z.string().regex(/^\d+(?:\.\d+){1,3}$/).optional(),
+  version: minecraftVersionIdSchema,
+  loaderVersion: loaderIdSchema.optional(),
+  installerVersion: loaderIdSchema.optional(),
   paperBuild: z.number().int().positive().optional(),
   confirmation: z.string().trim().min(1).max(60),
   compatibilityAcknowledged: z.literal(true),
+  experimentalAcknowledged: z.boolean().optional(),
 }).strict().refine((value) => value.software !== 'fabric' || Boolean(value.loaderVersion && value.installerVersion), {
   path: ['loaderVersion'], message: 'Choose Fabric loader and installer versions.',
 }).refine((value) => !['forge', 'neoforge'].includes(value.software) || Boolean(value.loaderVersion), {
   path: ['loaderVersion'], message: 'Choose an official Forge or NeoForge loader version.',
+}).refine((value) => value.software !== 'paper' || Boolean(value.paperBuild), {
+  path: ['paperBuild'], message: 'Choose an official stable Paper build.',
 })
 export const serverSoftwareDetectionSchema = z.object({
   serverId: z.string().uuid(), registeredSoftware: serverSoftwareSchema, registeredVersion: z.string().nullable(),
@@ -443,7 +451,7 @@ export const serverSoftwareDetectionSchema = z.object({
 export const serverSoftwareDetectionResultSchema = z.object({ detection: serverSoftwareDetectionSchema }).strict()
 export const serverSoftwareCorrectionRequestSchema = z.object({
   software: z.enum(['vanilla', 'fabric', 'paper', 'forge', 'neoforge']),
-  version: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){1,3}$/),
+  version: minecraftVersionIdSchema,
   loaderVersion: z.string().regex(/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$/).nullable(),
   confirmation: z.string().trim().min(1).max(60),
 }).strict()
@@ -557,7 +565,7 @@ export const serverImportPreviewSchema = z.object({
 export const serverTemplateInputSchema = z.object({
   name: z.string().trim().min(1).max(60),
   software: z.enum(['vanilla', 'fabric', 'paper', 'forge', 'neoforge']),
-  version: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){1,3}$/),
+  version: minecraftVersionIdSchema,
   minMemoryMb: z.number().int().min(512).max(131072),
   maxMemoryMb: z.number().int().min(512).max(131072),
 }).strict().refine((value) => value.maxMemoryMb >= value.minMemoryMb, {
@@ -575,36 +583,54 @@ export const serverTemplateResultSchema = z.object({ template: serverTemplateSch
 export const installSoftwareSchema = z.enum(['vanilla', 'fabric', 'paper', 'forge', 'neoforge'])
 export const installCatalogQuerySchema = z.object({
   software: installSoftwareSchema,
-  version: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){1,3}$/).optional(),
-}).strict()
+  version: minecraftVersionIdSchema.optional(),
+  loaderVersion: loaderIdSchema.optional(),
+  installerVersion: loaderIdSchema.optional(),
+}).strict().refine((value) => !value.loaderVersion || Boolean(value.version && (['forge', 'neoforge'].includes(value.software) || (value.software === 'fabric' && value.installerVersion))), {
+  path: ['loaderVersion'], message: 'Loader verification requires a supported software version.',
+}).refine((value) => !value.installerVersion || Boolean(value.software === 'fabric' && value.version && value.loaderVersion), {
+  path: ['installerVersion'], message: 'Installer verification requires a Fabric version and loader.',
+})
 export const installCatalogSchema = z.object({
   software: installSoftwareSchema,
   versions: z.array(z.string()).max(1000),
-  loaders: z.array(z.string()).max(100),
-  experimentalLoaders: z.array(z.string()).max(100),
-  builds: z.array(z.number().int().positive()).max(200),
+  loaders: z.array(z.string()).max(5000),
+  experimentalLoaders: z.array(z.string()).max(5000),
+  builds: z.array(z.number().int().positive()).max(5000),
   installerVersion: z.string().nullable(),
   requiredJavaMajor: z.number().int().positive().nullable(),
+  versionChannels: z.record(z.string(), z.enum(['release', 'snapshot', 'prerelease', 'rc'])).optional(),
+  loaderJavaMajors: z.record(z.string(), z.number().int().positive()).optional(),
+  loaderLabels: z.record(z.string(), z.object({ recommended: z.boolean(), latest: z.boolean() }).strict()).optional(),
+  installerVersions: z.array(loaderIdSchema).max(5000).optional(),
+  experimentalInstallers: z.array(loaderIdSchema).max(5000).optional(),
+  verifiedLoader: loaderIdSchema.optional(),
+  verifiedInstaller: loaderIdSchema.optional(),
+  paperChannels: z.array(z.string().max(40)).max(32).optional(),
+  unavailableReason: z.enum(['version-unavailable', 'java-unknown', 'no-stable-build', 'no-loader', 'no-installer']).nullable().optional(),
 }).strict()
 export const serverInstallRequestSchema = z.object({
   name: z.string().trim().min(1).max(60),
   directoryName: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._ -]*$/).refine((value) => value !== '.' && value !== '..'),
   software: installSoftwareSchema,
-  version: z.string().regex(/^\d{1,3}(?:\.\d{1,3}){1,3}$/),
-  loaderVersion: z.string().regex(/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$/).optional(),
-  installerVersion: z.string().regex(/^\d+(?:\.\d+){1,3}$/).optional(),
+  version: minecraftVersionIdSchema,
+  loaderVersion: loaderIdSchema.optional(),
+  installerVersion: loaderIdSchema.optional(),
   paperBuild: z.number().int().positive().optional(),
   javaPath: z.string().trim().min(1).max(1024),
   minMemoryMb: z.number().int().min(512).max(131072),
   maxMemoryMb: z.number().int().min(512).max(131072),
   port: z.number().int().min(1).max(65535),
   eulaAccepted: z.boolean(),
+  experimentalAcknowledged: z.boolean().optional(),
 }).strict().refine((value) => value.maxMemoryMb >= value.minMemoryMb, {
   path: ['maxMemoryMb'], message: 'Maximum memory must be at least the minimum memory.',
 }).refine((value) => value.software !== 'fabric' || Boolean(value.loaderVersion && value.installerVersion), {
   path: ['loaderVersion'], message: 'Choose Fabric loader and installer versions.',
 }).refine((value) => !['forge', 'neoforge'].includes(value.software) || Boolean(value.loaderVersion), {
   path: ['loaderVersion'], message: 'Choose an official Forge or NeoForge loader version.',
+}).refine((value) => value.software !== 'paper' || Boolean(value.paperBuild), {
+  path: ['paperBuild'], message: 'Choose an official stable Paper build.',
 })
 export const installOperationSchema = z.object({
   id: z.string().uuid(),

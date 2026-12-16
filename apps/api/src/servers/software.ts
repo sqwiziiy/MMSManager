@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, constants, fstatSync, openSync } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, rename, rm } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 import yauzl from 'yauzl'
 import type { Entry, ZipFile } from 'yauzl'
 import { and, desc, eq, isNull, or } from 'drizzle-orm'
-import type { ServerSoftwareChangeRequest, ServerSoftwareCorrectionRequest, ServerSoftwareDetection } from '@mmsmanager/shared'
+import { minecraftVersionIdSchema, type ServerSoftwareChangeRequest, type ServerSoftwareCorrectionRequest, type ServerSoftwareDetection } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
 import { localServerEvents, localServers, serverInstallOperations } from '../db/schema.js'
 import type { ServerBackupService } from './backups.js'
@@ -42,45 +43,66 @@ function isSoftware(value: string): value is 'vanilla' | 'fabric' | 'paper' | 'f
 }
 function registeredSoftware(row: ServerRow): string { return row.loader ?? row.software }
 
-function openZip(path: string): Promise<ZipFile> {
-  return new Promise((resolveZip, reject) => yauzl.open(path, { lazyEntries: true, autoClose: false, decodeStrings: true, strictFileNames: true, validateEntrySizes: true }, (error, zip) => {
-    if (error) reject(error)
-    else if (!zip) reject(new Error('The server JAR could not be opened.'))
-    else resolveZip(zip)
-  }))
-}
+type JarEvidence = { mainClass: string | null; version: string | null; fabricVersion: string | null; fabricLoader: string | null }
 
-async function jarMainClass(path: string): Promise<string | null> {
+async function jarEvidence(path: string): Promise<JarEvidence | null> {
+  let fd: number
+  try { fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)) } catch { return null }
   let zip: ZipFile | null = null
   try {
-    zip = await openZip(path)
-    return await new Promise<string | null>((resolveMain, reject) => {
-      const close = () => { zip?.close(); zip = null }
-      zip!.once('error', (error) => { close(); reject(error) })
-      const readNext = () => zip!.readEntry()
-      zip!.on('entry', (entry: Entry) => {
-        if (entry.fileName.replaceAll('\\', '/').toLowerCase() !== 'meta-inf/manifest.mf') { readNext(); return }
-        zip!.openReadStream(entry, (error, stream) => {
-          if (error || !stream) { close(); reject(error ?? new Error('The server JAR manifest could not be read.')); return }
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size <= 0 || stat.size > 512 * 1024 * 1024) return null
+    zip = await new Promise<ZipFile>((resolveZip, reject) => yauzl.fromFd(fd, {
+      lazyEntries: true, autoClose: false, decodeStrings: true, strictFileNames: true, validateEntrySizes: true,
+    }, (error, file) => error ? reject(error) : file ? resolveZip(file) : reject(new Error('Invalid JAR.'))))
+    const archive = zip
+    return await new Promise<JarEvidence>((resolveEvidence, reject) => {
+      const result: JarEvidence = { mainClass: null, version: null, fabricVersion: null, fabricLoader: null }
+      const seen = new Set<string>()
+      let entries = 0
+      archive.once('error', reject)
+      archive.once('end', () => resolveEvidence(result))
+      archive.on('entry', (entry: Entry) => {
+        if (++entries > 20_000) { reject(new Error('JAR entry limit exceeded.')); return }
+        const name = entry.fileName.toLowerCase()
+        if (name !== 'meta-inf/manifest.mf' && name !== 'version.json' && name !== 'install.properties') { archive.readEntry(); return }
+        if (seen.has(name) || entry.uncompressedSize > 64 * 1024) { reject(new Error('Ambiguous or oversized JAR metadata.')); return }
+        seen.add(name)
+        archive.openReadStream(entry, (error, stream) => {
+          if (error || !stream) { reject(error ?? new Error('Invalid JAR metadata.')); return }
           const chunks: Buffer[] = []
           let size = 0
           stream.on('data', (chunk: Buffer) => {
-            size += chunk.byteLength
-            if (size > 64 * 1024) { stream.destroy(new Error('The server JAR manifest exceeds the safe read limit.')); return }
-            chunks.push(chunk)
+            size += chunk.length
+            if (size > 64 * 1024) stream.destroy(new Error('JAR metadata exceeded the safe limit.'))
+            else chunks.push(chunk)
           })
-          stream.once('error', (issue) => { close(); reject(issue) })
+          stream.once('error', reject)
           stream.once('end', () => {
-            const manifest = Buffer.concat(chunks).toString('utf8').replace(/\r\n /g, '').replace(/\n /g, '')
-            const mainClass = /^Main-Class:\s*(.+)$/im.exec(manifest)?.[1]?.trim() ?? null
-            close(); resolveMain(mainClass)
+            const text = Buffer.concat(chunks).toString('utf8')
+            if (name === 'meta-inf/manifest.mf') {
+              result.mainClass = /^Main-Class:\s*(.+)$/im.exec(text.replace(/\r?\n /g, ''))?.[1]?.trim() ?? null
+            } else if (name === 'install.properties') {
+              const game = /^game-version=([^\r\n]+)$/m.exec(text)?.[1]?.trim()
+              const loader = /^fabric-loader-version=([^\r\n]+)$/m.exec(text)?.[1]?.trim()
+              const parsed = minecraftVersionIdSchema.safeParse(game)
+              if (parsed.success) result.fabricVersion = parsed.data
+              if (loader && /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$/.test(loader) && !loader.includes('..')) result.fabricLoader = loader
+            } else {
+              try {
+                const parsed = JSON.parse(text) as { id?: unknown }
+                const id = minecraftVersionIdSchema.safeParse(parsed?.id)
+                if (id.success) result.version = id.data
+              } catch { /* No verifiable version in this JAR. */ }
+            }
+            archive.readEntry()
           })
         })
       })
-      readNext()
+      archive.readEntry()
     })
   } catch { return null }
-  finally { zip?.close() }
+  finally { if (zip) zip.close(); else closeSync(fd) }
 }
 
 export class ServerSoftwareService {
@@ -105,7 +127,7 @@ export class ServerSoftwareService {
       loaderVersion: detected?.loaderVersion ?? null,
       launchStrategy: detected?.launch.kind ?? null,
       jarName: detected?.launch.kind === 'jar' ? detected.launch.jarName : null,
-      registrationMatches: Boolean(detected && detected.software === registeredSoftware(row) && detected.version === row.version
+      registrationMatches: Boolean(detected?.version && detected.software === registeredSoftware(row) && detected.version === row.version
         && (detected.launch.kind !== 'jar' || row.jarName === detected.launch.jarName)),
       rollbackAvailable: ['server-software-replaced', 'server-software-recovery-required'].includes(this.latestSoftwareOperation(serverId)?.action ?? ''),
     }
@@ -321,29 +343,31 @@ export class ServerSoftwareService {
   }
 
   private async detect(row: ServerRow): Promise<DetectedSoftware | null> {
+    const directoryStat = await lstat(row.directory).catch(() => null)
+    if (!directoryStat?.isDirectory() || directoryStat.isSymbolicLink() || await realpath(row.directory).catch(() => '') !== resolve(row.directory)) return null
     const native = await detectNativeLoader(row.directory).catch(() => null)
     if (native) {
       const version = nativeLoaderMinecraftVersion(native.software, native.loaderVersion)
       if (version) return { software: native.software, version, loaderVersion: native.loaderVersion, launch: native.launch }
     }
     const rootFiles = await readdir(row.directory, { withFileTypes: true }).catch(() => [])
-    const candidates = [...new Set([
-      row.jarName, 'server.jar', 'fabric-server-launch.jar', 'paper.jar',
-      ...rootFiles.filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.jar')).map((entry) => entry.name),
-    ].filter((value): value is string => Boolean(value)))].slice(0, 128)
+    const candidates = rootFiles.filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.jar')).map((entry) => entry.name)
+    if (candidates.length > 128) return null
+    const detected: DetectedSoftware[] = []
     for (const candidate of candidates) {
-      if (candidate !== candidate.split(/[\\/]/).at(-1)) continue
-      const path = join(row.directory, candidate)
-      const stat = await optionalLstat(path)
-      if (!stat?.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > 512 * 1024 * 1024) continue
-      const mainClass = await jarMainClass(path)
-      const software = mainClass?.startsWith('net.fabricmc.') ? 'fabric'
-        : mainClass?.startsWith('io.papermc.paperclip.') ? 'paper'
-          : mainClass === 'net.minecraft.server.Main' ? 'vanilla'
-            : candidate.startsWith('paper') ? 'paper'
-              : candidate.startsWith('fabric') ? 'fabric' : null
-      if (software) return { software, version: row.version, loaderVersion: null, launch: { kind: 'jar' as const, jarName: candidate } }
+      const evidence = await jarEvidence(join(row.directory, candidate))
+      const mainClass = evidence?.mainClass
+      const software = mainClass?.startsWith('net.fabricmc.loader.') || mainClass === 'net.fabricmc.installer.ServerLauncher' ? 'fabric'
+        : mainClass?.startsWith('io.papermc.paperclip.') || mainClass?.startsWith('com.destroystokyo.paperclip.') ? 'paper'
+          : mainClass === 'net.minecraft.server.Main' || mainClass === 'net.minecraft.bundler.Main' ? 'vanilla' : null
+      if (software && evidence) detected.push({ software,
+        version: software === 'fabric' ? evidence.fabricVersion : evidence.version,
+        loaderVersion: software === 'fabric' ? evidence.fabricLoader : null,
+        launch: { kind: 'jar', jarName: candidate },
+      })
     }
+    if (detected.length === 1) return detected[0]!
+
     return null
   }
 

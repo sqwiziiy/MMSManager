@@ -792,8 +792,8 @@ test('admin creates a server through mocked provider responses', async ({ page }
   await page.getByRole('button', { name: 'Create server', exact: true }).click()
   await expect(page.getByRole('dialog', { name: 'Create server' })).toBeVisible()
   await page.getByRole('button', { name: 'Continue' }).click()
-  await expect(page.getByLabel('Minecraft release')).toBeEnabled()
-  await expect(page.getByText('Mojang metadata requires Java 21 or newer')).toBeVisible()
+  await expect(page.getByLabel('Minecraft version')).toBeEnabled()
+  await expect(page.getByText('Required Java version 21+')).toBeVisible()
   await page.getByRole('button', { name: 'Continue' }).click()
   await page.getByRole('button', { name: 'Continue' }).click()
   await expect(page.getByText('New server · stopped after install')).toBeVisible()
@@ -814,7 +814,7 @@ test('admin creates a server through mocked provider responses', async ({ page }
   await expectNoHorizontalOverflow(page, 'mobile install wizard details')
   await page.screenshot({ path: screenshotPath('stage-04b-install-mobile.png'), animations: 'disabled' })
   await mobileWizard.getByRole('button', { name: 'Continue' }).click()
-  await expect(mobileWizard.getByLabel('Minecraft release')).toBeVisible()
+  await expect(mobileWizard.getByLabel('Minecraft version')).toBeVisible()
   await expectNoHorizontalOverflow(page, 'mobile install wizard software')
 })
 
@@ -828,7 +828,7 @@ test('Forge and NeoForge choices show official builds and fit the mobile setup w
     const version = query.get('version')
     const versions = software === 'neoforge' ? ['1.21.1'] : software === 'forge' ? ['1.20.1'] : ['1.21.4']
     const loaders = software === 'forge' && version ? ['47.4.28'] : software === 'neoforge' && version ? ['21.1.268'] : []
-    return route.fulfill({ json: { software, versions, loaders, experimentalLoaders: [], builds: [], installerVersion: null, requiredJavaMajor: version ? (version === '1.20.1' ? 17 : 21) : null } })
+    return route.fulfill({ json: { software, versions, loaders, experimentalLoaders: [], builds: [], installerVersion: null, verifiedLoader: query.get('loaderVersion') ?? undefined, requiredJavaMajor: version ? (version === '1.20.1' ? 17 : 21) : null } })
   })
   await page.getByRole('button', { name: 'Create server', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Create server' })
@@ -844,14 +844,15 @@ test('Forge and NeoForge choices show official builds and fit the mobile setup w
     await dialog.screenshot({ path: resolve(directory, 'server-software.png'), animations: 'disabled' })
   }
   await dialog.getByRole('button', { name: /Forge Official Forge mod loader/ }).click()
-  await expect(dialog.getByLabel('Minecraft release')).toHaveValue('1.20.1')
+  await expect(dialog.getByLabel('Minecraft version')).toHaveValue('1.20.1')
   await expect(dialog.getByLabel('Forge version')).toHaveValue('47.4.28')
+  await expect(dialog.getByRole('button', { name: 'Continue' })).toBeEnabled()
   await expect(dialog.locator('.software-option.selected img')).toBeVisible()
   await expect(dialog.getByText('The installer runs from its official provider in a private, resource-limited folder.', { exact: false })).toBeVisible()
   await page.screenshot({ path: screenshotPath('forge-loader-wizard-desktop.png'), fullPage: true, animations: 'disabled' })
 
   await dialog.getByRole('button', { name: /NeoForge Community-led Forge successor/ }).click()
-  await expect(dialog.getByLabel('Minecraft release')).toHaveValue('1.21.1')
+  await expect(dialog.getByLabel('Minecraft version')).toHaveValue('1.21.1')
   await expect(dialog.getByLabel('NeoForge version')).toHaveValue('21.1.268')
   await page.setViewportSize({ width: 390, height: 844 })
   await dialog.getByLabel('NeoForge version').scrollIntoViewIfNeeded()
@@ -888,7 +889,7 @@ test('failed installs preserve partial files and retry into a new directory', as
   const dialog = page.getByRole('dialog', { name: 'Create server' })
   await dialog.getByLabel('New directory name').fill('retry-fixture')
   await dialog.getByRole('button', { name: 'Continue' }).click()
-  await expect(dialog.getByLabel('Minecraft release')).toBeEnabled()
+  await expect(dialog.getByLabel('Minecraft version')).toBeEnabled()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('button', { name: 'Install server' }).click()
@@ -898,7 +899,7 @@ test('failed installs preserve partial files and retry into a new directory', as
   const retryDirectory = await dialog.getByLabel('New directory name').inputValue()
   expect(retryDirectory).toMatch(/^retry-fixture-retry-/)
   await dialog.getByRole('button', { name: 'Continue' }).click()
-  await expect(dialog.getByLabel('Minecraft release')).toBeEnabled()
+  await expect(dialog.getByLabel('Minecraft version')).toBeEnabled()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('button', { name: 'Install server' }).click()
@@ -1898,7 +1899,7 @@ test('installation cancellation preserves partial files and reports a cancelled 
   const dialog = page.getByRole('dialog', { name: 'Create server' })
   await dialog.getByLabel('New directory name').fill('cancel-fixture')
   await dialog.getByRole('button', { name: 'Continue' }).click()
-  await expect(dialog.getByLabel('Minecraft release')).toBeEnabled()
+  await expect(dialog.getByLabel('Minecraft version')).toBeEnabled()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('button', { name: 'Install server' }).click()
@@ -3497,4 +3498,176 @@ test('real world rename requires a safety confirmation and file limits persist',
     rmSync(directory, { recursive: true, force: true })
     rmSync(join(data, 'server-backups', serverId), { recursive: true, force: true })
   }
+})
+
+test('official catalog picker handles previews, experimental choices and responsive themes', async ({ page }) => {
+  test.setTimeout(120_000)
+  page.setDefaultTimeout(10_000)
+  await signIn(page)
+  const versions = ['1.21.4', '24w14a', '1.21.3', '1.21.2', '1.21.1', '1.21', '1.20.6', '1.20.5', '1.20.4', '1.20.3', '1.20.2', '1.20.1']
+  const channels = Object.fromEntries(versions.map((id) => [id, id === '24w14a' ? 'snapshot' : 'release']))
+  await page.route('**/api/v1/admin/java', (route) => route.fulfill({ json: { runtimes: [{ path: '/tmp/mmsmanager-e2e-java', version: '21.0.4', major: 21, vendor: 'OpenJDK', source: 'discovered' }] } }))
+  await page.route('**/api/v1/admin/server-installs/catalog?*', (route) => {
+    const query = new URL(route.request().url()).searchParams
+    const software = query.get('software') ?? 'vanilla'
+    const selected = query.get('version')
+    return route.fulfill({ json: {
+      software, versions, versionChannels: channels, loaders: software === 'fabric' && selected ? ['0.20.1'] : [],
+      experimentalLoaders: software === 'fabric' && selected ? ['0.20.0', '0.19.0'] : [],
+      installerVersion: software === 'fabric' ? '1.1.2' : null,
+      installerVersions: software === 'fabric' ? ['1.1.2'] : [], experimentalInstallers: software === 'fabric' ? ['1.1.1'] : [],
+      verifiedLoader: query.get('loaderVersion') ?? undefined, verifiedInstaller: query.get('installerVersion') ?? undefined,
+      builds: software === 'paper' && selected ? [232, 231] : [], requiredJavaMajor: selected ? 21 : null,
+    } })
+  })
+  for (const language of ['en', 'ru'] as const) {
+    for (const theme of ['dark', 'light'] as const) {
+      await setBackupVisualPreferences(page, language, theme)
+      await page.goto('/')
+      await expect(page.locator('html')).toHaveAttribute('lang', language)
+      for (const width of [1280, 1920, 390]) {
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 })
+        await page.getByRole('button', { name: language === 'en' ? 'Create server' : 'Создать сервер', exact: true }).click()
+        const dialog = page.locator('.install-wizard')
+        const game = dialog.getByLabel(language === 'en' ? 'Minecraft version' : 'Версия Minecraft', { exact: true })
+        const loader = dialog.getByLabel(language === 'en' ? 'Fabric version' : 'Версия Fabric', { exact: true })
+        const installer = dialog.getByLabel(language === 'en' ? 'Fabric installer version' : 'Версия установщика Fabric', { exact: true })
+        await expect(dialog).toBeVisible()
+        await dialog.locator('.wizard-footer .button-primary').click()
+        await dialog.getByRole('button', { name: /Fabric/ }).click()
+        await expect(game).toHaveValue('1.21.4')
+        await dialog.getByRole('searchbox').first().fill('1.20.1')
+        await game.selectOption('1.20.1')
+        await dialog.getByRole('searchbox').first().fill('')
+        if (width === 1280) await dialog.locator('.version-catalog').screenshot({ path: resolve(screenshotDir, `catalog-search-${language}-${theme}.png`), animations: 'disabled' })
+        await dialog.locator('.catalog-channels button').last().click()
+        await expect(game).toHaveValue('24w14a · ' + (language === 'en' ? 'Snapshot' : 'Снимок'))
+        await expect(game).toHaveAttribute('readonly', '')
+        await expect(loader).toHaveValue('0.20.1')
+        await loader.selectOption('0.19.0')
+        await installer.selectOption('1.1.1')
+        const accept = dialog.locator('.catalog-experimental input[type="checkbox"]')
+        await expect(accept).toBeVisible()
+        await expect(dialog.locator('.wizard-footer .button-primary')).toBeDisabled()
+        await accept.check()
+        await expect(dialog.locator('.wizard-footer .button-primary')).toBeEnabled()
+        await expectNoHorizontalOverflow(page, `catalog ${language} ${theme} ${width}`)
+        await dialog.locator('.version-catalog').screenshot({ path: resolve(screenshotDir, `catalog-${language}-${theme}-${width}.png`), animations: 'disabled' })
+        if (language === 'en' && theme === 'dark' && width === 1280) {
+          await dialog.getByRole('button', { name: 'Continue' }).click()
+          await dialog.getByRole('button', { name: 'Continue' }).click()
+          await expect(dialog.getByText('1.1.1', { exact: true })).toBeVisible()
+          await page.screenshot({ path: resolve(screenshotDir, 'catalog-review-en-dark-1280.png'), animations: 'disabled' })
+        }
+        await dialog.locator('.wizard-header button').click()
+      }
+    }
+  }
+  await setBackupVisualPreferences(page, 'en', 'dark')
+})
+
+test('catalog errors retry and Paper replacement requires an explicit stable build', async ({ page }) => {
+  await signIn(page)
+  const fixture = await mockLocalServer(page, 'stopped')
+  await page.route(`**/api/v1/admin/servers/${fixture.serverId}/software`, (route) => route.fulfill({ json: { detection: {
+    serverId: fixture.serverId, registeredSoftware: 'paper', registeredVersion: '1.21.4', detectedSoftware: null,
+    detectedVersion: null, loaderVersion: null, launchStrategy: null, jarName: null, registrationMatches: false, rollbackAvailable: false,
+  } } }))
+  let fail = true
+  let noStable = true
+  await page.route('**/api/v1/admin/server-installs/catalog?*', (route) => {
+    const query = new URL(route.request().url()).searchParams
+    const software = query.get('software') ?? 'vanilla'
+    const selected = query.get('version')
+    if (software === 'paper' && fail) return route.fulfill({ status: 503, json: { error: { code: 'PROVIDER_RATE_LIMITED', message: 'Official provider metadata returned HTTP 429. Try again later.' } } })
+    return route.fulfill({ json: { software, versions: ['1.21.4'], loaders: [], experimentalLoaders: [], installerVersion: null,
+      builds: software === 'paper' && selected && !noStable ? [232, 231] : [], requiredJavaMajor: selected ? 21 : null,
+      unavailableReason: software === 'paper' && selected && noStable ? 'no-stable-build' : null, paperChannels: ['ALPHA'],
+    } })
+  })
+  await page.goto(`/servers/${fixture.serverId}/overview`)
+  await expect(page.getByRole('heading', { name: 'Recover Forge or NeoForge registration' })).toHaveCount(0)
+  await page.goto(`/servers/${fixture.serverId}/software`)
+  await expect(page.getByRole('heading', { name: 'Recover Forge or NeoForge registration' })).toBeVisible()
+  await page.getByLabel('Server software').selectOption('paper')
+  await expect(page.getByRole('alert')).toContainText('HTTP 429')
+  await page.screenshot({ path: resolve(screenshotDir, 'catalog-provider-error.png'), fullPage: true, animations: 'disabled' })
+  fail = false
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await expect(page.getByText(/No stable Paper build/)).toContainText('ALPHA')
+  await page.screenshot({ path: resolve(screenshotDir, 'catalog-paper-empty.png'), fullPage: true, animations: 'disabled' })
+  const replace = page.getByRole('button', { name: 'Create backup and replace software' })
+  await expect(replace).toBeDisabled()
+  noStable = false
+  await page.getByLabel('Server software').selectOption('vanilla')
+  await page.getByLabel('Server software').selectOption('paper')
+  await expect(page.getByLabel('Paper stable build')).toHaveValue('232')
+  await page.getByLabel('Paper stable build').selectOption('231')
+  await page.getByRole('checkbox', { name: /I understand compatibility may change/ }).check()
+  await page.getByRole('textbox', { name: /Type the exact server name to confirm/ }).fill('Local Fixture')
+  await expect(replace).toBeEnabled()
+  await page.screenshot({ path: resolve(screenshotDir, 'catalog-paper-replacement-desktop.png'), fullPage: true, animations: 'disabled' })
+})
+
+test('Fabric requires verification of the selected installer combination', async ({ page }) => {
+  await signIn(page)
+  let unavailable = true
+  await page.route('**/api/v1/admin/server-installs/catalog?*', (route) => {
+    const query = new URL(route.request().url()).searchParams
+    const loader = query.get('loaderVersion')
+    const installer = query.get('installerVersion')
+    if (loader && installer && unavailable) return route.fulfill({ status: 409, json: { error: { code: 'BUILD_UNAVAILABLE', message: 'Fabric does not provide a server artifact for this game, loader and installer combination.' } } })
+    return route.fulfill({ json: { software: 'fabric', versions: ['1.20.1'], loaders: ['0.20.1'], experimentalLoaders: [],
+      builds: [], installerVersion: '1.1.2', installerVersions: ['1.1.2'], requiredJavaMajor: 21,
+      verifiedLoader: loader ?? undefined, verifiedInstaller: installer ?? undefined } })
+  })
+  await page.getByRole('button', { name: 'Create server', exact: true }).click()
+  const dialog = page.locator('.install-wizard')
+  await dialog.locator('.wizard-footer .button-primary').click()
+  await dialog.getByRole('button', { name: /Fabric/ }).click()
+  await expect(dialog.getByRole('alert')).toContainText('does not provide a server artifact')
+  await expect(dialog.locator('.wizard-footer .button-primary')).toBeDisabled()
+  unavailable = false
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await expect(dialog.locator('.wizard-footer .button-primary')).toBeEnabled()
+})
+
+test('late catalog responses cannot replace the current version and Paper review retains the selected build', async ({ page }) => {
+  await signIn(page)
+  let releaseSnapshot: (() => void) | undefined
+  let snapshotStarted = false
+  await page.route('**/api/v1/admin/java', (route) => route.fulfill({ json: { runtimes: [{ path: '/tmp/mmsmanager-e2e-java', version: '21.0.4', major: 21, vendor: 'OpenJDK', source: 'discovered' }] } }))
+  await page.route('**/api/v1/admin/server-installs/catalog?*', async (route) => {
+    const query = new URL(route.request().url()).searchParams
+    const software = query.get('software') ?? 'vanilla'
+    const version = query.get('version')
+    if (version === '24w14a') {
+      snapshotStarted = true
+      await new Promise<void>((resolveDelay) => { releaseSnapshot = resolveDelay })
+    }
+    try {
+      await route.fulfill({ json: { software, versions: ['1.21.4', '24w14a'], versionChannels: { '1.21.4': 'release', '24w14a': 'snapshot' },
+        loaders: [], experimentalLoaders: [], installerVersion: null, builds: software === 'paper' && version ? [232, 231] : [],
+        requiredJavaMajor: version ? (version === '24w14a' ? 22 : 21) : null } })
+    } catch { /* The browser may have aborted the superseded request. */ }
+  })
+  await page.getByRole('button', { name: 'Create server', exact: true }).click()
+  const dialog = page.locator('.install-wizard')
+  await dialog.locator('.wizard-footer .button-primary').click()
+  await expect(dialog.getByText('Required Java version 21+')).toBeVisible()
+  await dialog.locator('.catalog-channels button').last().click()
+  await expect.poll(() => snapshotStarted).toBe(true)
+  await expect(dialog.getByText('Contacting official version metadata…')).toBeVisible()
+  await dialog.locator('.version-catalog').screenshot({ path: resolve(screenshotDir, 'catalog-loading.png'), animations: 'disabled' })
+  await dialog.locator('.catalog-channels button').nth(1).click()
+  await expect(dialog.getByText('Required Java version 21+')).toBeVisible()
+  releaseSnapshot?.()
+  await expect(dialog.getByText('Required Java version 22+')).toHaveCount(0)
+  await dialog.getByRole('button', { name: /Paper/ }).click()
+  await expect(dialog.getByLabel('Paper stable build')).toHaveValue('232')
+  await dialog.getByLabel('Paper stable build').selectOption('231')
+  await dialog.locator('.wizard-footer .button-primary').click()
+  await dialog.locator('.wizard-footer .button-primary').click()
+  await expect(dialog.getByText(/Paper 1.21.4 · build 231/)).toBeVisible()
+  await page.screenshot({ path: resolve(screenshotDir, 'catalog-paper-review.png'), animations: 'disabled' })
 })

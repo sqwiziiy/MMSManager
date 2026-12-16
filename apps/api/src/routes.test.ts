@@ -1364,12 +1364,12 @@ describe('authenticated local API', () => {
         })
       }
       if (url === versionMetadataUrl) {
-        return new Response(JSON.stringify({ javaVersion: { majorVersion: 21 } }), { headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({ id: '1.21.4', javaVersion: { majorVersion: 21 } }), { headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/projects/paper/versions/1.21.4/builds')) {
         return new Response(JSON.stringify([{
           channel: 'STABLE', id: 123,
-          downloads: { 'server:default': { url: artifactUrl, size: artifact.byteLength, checksums: { sha256 } } },
+          downloads: { 'server:default': { name: 'paper-1.21.4-123.jar', url: artifactUrl, size: artifact.byteLength, checksums: { sha256 } } },
         }]), { headers: { 'content-type': 'application/json' } })
       }
       if (url === artifactUrl) {
@@ -1406,6 +1406,21 @@ describe('authenticated local API', () => {
     })
     const port = (portServer.address() as { port: number }).port
     await new Promise<void>((resolveClose, rejectClose) => portServer.close((error) => error ? rejectClose(error) : resolveClose()))
+    for (const query of [
+      'software=vanilla&version=..%2Fetc',
+      'software=paper&version=1.21.4&loaderVersion=123',
+      'software=forge&version=1.21.4&loaderVersion=..%2Fother',
+      'software=fabric&version=1.21.4&loaderVersion=0.20.1',
+      'software=fabric&version=1.21.4&installerVersion=1.1.2',
+      'software=fabric&version=1.21.4&loaderVersion=0.20.1&installerVersion=..%2Fother',
+      'software=vanilla&version=https%3A%2F%2Fexample.com',
+    ]) {
+      const invalid = await app.inject({ method: 'GET', url: `/api/v1/admin/server-installs/catalog?${query}`, headers: adminHeaders })
+      expect(invalid.statusCode).toBe(400)
+    }
+    const unauthorizedCatalog = await app.inject({ method: 'GET', url: '/api/v1/admin/server-installs/catalog?software=vanilla' })
+    expect(unauthorizedCatalog.statusCode).toBe(401)
+
     const install = await app.inject({ method: 'POST', url: '/api/v1/admin/server-installs', headers: adminHeaders, payload: {
       name: 'Fixture Paper', directoryName: 'fixture-paper', software: 'paper', version: '1.21.4', paperBuild: 123,
       javaPath: fakeJavaPath, minMemoryMb: 512, maxMemoryMb: 1024, port, eulaAccepted: true,
