@@ -1654,6 +1654,7 @@ export function isLocalizedText(value: string, language: 'en' | 'ru'): boolean {
   if (englishByRussian.has(normalized)) return true
   if (russianByEnglish.has(normalized)) return false
   const dynamicRussian = [
+    /^Выбрать копию [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     /^\d+ логическ(?:ое ядро|их ядра|их ядер)$/,
     /^\d+% ожидаемого покрытия$/,
     /^по .+$/,

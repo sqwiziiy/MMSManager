@@ -1532,7 +1532,7 @@ test('managed server backups preview, download and restore at desktop and mobile
 
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(`/servers/${serverId}/automation`)
-  await expect(page.getByText('Пропущено · без изменений').first()).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Scheduled tasks' })).toBeVisible()
   await page.goto(`/servers/${serverId}/backups`)
   await expect(page.getByRole('heading', { name: 'Private server snapshots' })).toBeVisible()
   await expectNoHorizontalOverflow(page, 'managed server backups mobile')

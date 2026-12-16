@@ -32,6 +32,8 @@ describe('English and Russian interface catalog', () => {
     expect(isLocalizedText('Отключить учётную запись stage-admin', 'ru')).toBe(true)
     expect(isLocalizedText('Карантин fixture-plugin.jar', 'ru')).toBe(true)
     expect(isLocalizedText('Проверить архив Local Fixture', 'ru')).toBe(true)
+    expect(isLocalizedText('Выбрать копию b03c1cf8-e2a1-4a4e-9de4-4536c7796091', 'ru')).toBe(true)
+    expect(isLocalizedText('Select backup b03c1cf8-e2a1-4a4e-9de4-4536c7796091', 'ru')).toBe(false)
     expect(translateText('Unsafe', 'ru')).toBe('Небезопасно')
   })
 
