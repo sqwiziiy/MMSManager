@@ -14,7 +14,7 @@ const fullPermissions = (): ServerAccessPermissions => Object.fromEntries(permis
 function permissionsFromRow(row: Partial<ServerAccessPermissions> | null | undefined): ServerAccessPermissions {
   const values = noPermissions()
   for (const field of permissionFields) {
-    if (field === 'controlLifecycle' || field === 'sendConsoleCommands') continue
+    if (field === 'controlLifecycle' || field === 'sendConsoleCommands' || field === 'manageFiles' || field === 'manageMods') continue
     values[field] = row?.[field] === true
   }
   return values
@@ -52,6 +52,7 @@ export class ServerAccessService {
   serverIds(principal: SessionPrincipal, capability: ServerCapability): string[] {
     const account = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, principal.userId)).get()
     if (!account?.enabled) return []
+    if (account.role !== 'administrator' && (capability === 'manageFiles' || capability === 'manageMods')) return []
     if (account.role === 'administrator') {
       return this.db.select({ id: localServers.id }).from(localServers).where(isNull(localServers.removedAt)).all().map((row) => row.id)
     }

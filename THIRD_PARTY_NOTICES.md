@@ -7,6 +7,7 @@ MMSManager does not vendor third-party package source. The workspace manifests a
 | Package | License |
 | --- | --- |
 | React, React DOM, React Router | MIT |
+| CodeMirror 6 and Lezer packages | MIT |
 | Lucide React | ISC |
 | Fastify and its CORS, multipart and rate-limit plugins | MIT |
 | `@node-rs/argon2` | MIT |

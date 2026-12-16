@@ -9,6 +9,8 @@ const dataDirectory = mkdtempSync(join(tmpdir(), 'mmsmanager-stage3-e2e-'))
 const env = {
   ...process.env,
   MMSMANAGER_DATA_DIR: dataDirectory,
+  MMSMANAGER_SERVER_ROOT: join(dataDirectory, 'servers'),
+  MMSMANAGER_IMPORT_ROOTS: join(dataDirectory, 'servers'),
   MMSMANAGER_E2E_ADMIN_PASSWORD: `${randomBytes(24).toString('base64url')}Aa1!`,
   MMSMANAGER_E2E_MEMBER_PASSWORD: `${randomBytes(24).toString('base64url')}Bb2!`,
 }

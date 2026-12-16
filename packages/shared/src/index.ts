@@ -493,6 +493,7 @@ export const serverAccessGrantUserSchema = z.object({
 export const serverAccessAdminResultSchema = z.object({ users: z.array(serverAccessGrantUserSchema).max(500) }).strict()
 export const serverAccessUpdateSchema = z.object({ userId: z.string().uuid(), permissions: serverAccessPermissionsSchema }).strict()
   .superRefine(({ permissions }, context) => {
+    if (permissions.manageFiles || permissions.manageMods) context.addIssue({ code: 'custom', path: ['permissions'], message: 'File and mod changes require an Administrator.' })
     if (permissions.sendConsoleCommands) context.addIssue({ code: 'custom', path: ['permissions', 'sendConsoleCommands'], message: 'Unrestricted console commands are Administrator-only.' })
     if (permissions.controlLifecycle) context.addIssue({ code: 'custom', path: ['permissions', 'controlLifecycle'], message: 'Use the individual lifecycle grants.' })
   })
@@ -846,6 +847,7 @@ export const serverFileEntrySchema = z.object({
   modifiedAt: z.string().datetime({ offset: true }).nullable(),
   contentState: z.enum(['editable', 'read-only', 'binary', 'oversized', 'protected', 'unsafe']),
   reason: z.string().max(180).nullable(),
+  canRead: z.boolean(),
   canDownload: z.boolean(),
   canEdit: z.boolean(),
   canRename: z.boolean(),
@@ -858,6 +860,9 @@ export const serverFileListSchema = z.object({
   entries: z.array(serverFileEntrySchema).max(500),
   truncated: z.boolean(),
   trashCount: z.number().int().nonnegative(),
+  canCreate: z.boolean(),
+  canUpload: z.boolean(),
+  mutationReason: z.string().max(180).nullable(),
 }).strict()
 export const serverFileReadSchema = z.object({
   path: z.string().max(2048),

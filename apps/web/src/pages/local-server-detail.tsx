@@ -1,5 +1,5 @@
 import { currentLocale, pluralCount } from "../i18n/catalog"
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   Activity, AlertTriangle, Archive, ArrowDownToLine, Ban, Check, ChevronRight, CircleCheck, Clock3, Cpu, FilePlus2, FileText, LoaderCircle, MoveRight,
@@ -25,6 +25,8 @@ import { LocalServerRuntime } from './local-server-runtime'
 import { LocalServerAutomation } from './local-server-automation'
 import { ServerPropertiesEditor } from './server-properties-editor'
 import { SoftwareIdentity } from '../components/software-identity'
+
+const FileCodeEditor = lazy(() => import('../components/file-code-editor'))
 
 const tabs = [
   { id: 'overview', label: 'Overview', icon: Activity },
@@ -197,13 +199,13 @@ export function LocalServerDetail({ server }: { server: LocalServerSummary }) {
     {section === 'players' && (canReadPlayers
       ? <LocalPlayers serverId={server.id} canView={hasPermission('viewPlayers')} canAct={hasPermission('moderatePlayers') && canReadPlayers} statusSample={statusSample} error={statusError} />
       : <SectionUnavailable title={isAdmin ? 'Players unavailable' : 'Administrator access required'} text={isAdmin ? 'Player names and moderation actions are available while a panel-owned server is ready.' : 'Player names and moderation actions require an administrator.'} />)}
-    {section === 'mods' && hasPermission('viewMods') && <LocalMods serverId={server.id} software={server.software} managed={isManaged} canManage={hasPermission('manageMods')} runtimeStatus={status} />}
+    {section === 'mods' && hasPermission('viewMods') && <LocalMods serverId={server.id} software={server.software} managed={isManaged} canManage={isAdmin} runtimeStatus={status} />}
     {section === 'console' && (canReadConsole
       ? <LocalConsole serverId={server.id} runtime={runtime} canSendCommands={hasPermission('sendConsoleCommands')} />
       : <SectionUnavailable title="Console unavailable" text="The live console requires an active panel-owned process session. Historical process output remains available in Logs." logsHref={`/servers/${server.id}/logs`} />)}
     {section === 'logs' && hasPermission('viewLogs') && <LocalLogs serverId={server.id} runtimeStatus={status} />}
     {section === 'properties' && hasPermission('viewSettings') && <ServerPropertiesEditor serverId={server.id} managed={isManaged} runtimeStatus={runtime?.status ?? 'unavailable'} serverPort={server.port} processPort={runtime?.processPort ?? null} canEdit={hasPermission('manageSettings')} canRestore={isAdmin} />}
-    {section === 'files' && hasPermission('viewFiles') && <LocalFiles serverId={server.id} serverName={displayName} managed={isManaged} isAdmin={isAdmin} runtimeStatus={status} canManage={hasPermission('manageFiles')} />}
+    {section === 'files' && hasPermission('viewFiles') && <LocalFiles serverId={server.id} serverName={displayName} managed={isManaged} isAdmin={isAdmin} runtimeStatus={status} canManage={isAdmin} canViewSettings={hasPermission('viewSettings')} />}
     {section === 'worlds' && hasPermission('viewWorlds') && <LocalWorlds serverId={server.id} managed={isManaged} />}
     {section === 'backups' && hasPermission('viewBackups') && <LocalServerBackups serverId={server.id} serverName={server.name} managed={isManaged} canView={hasPermission('viewBackups')} canCreate={hasPermission('createBackups')} isAdmin={isAdmin} runtimeStatus={status} />}
     {section === 'runtime' && <LocalServerRuntime serverId={server.id} managed={isManaged} isAdmin={isAdmin} />}
@@ -902,7 +904,7 @@ async function collectDroppedEntries(items: DataTransferItemList): Promise<{ fil
   return { files, directories }
 }
 
-function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, canManage }: { serverId: string; serverName: string; managed: boolean; isAdmin: boolean; runtimeStatus: string; canManage: boolean }) {
+function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, canManage, canViewSettings }: { serverId: string; serverName: string; managed: boolean; isAdmin: boolean; runtimeStatus: string; canManage: boolean; canViewSettings: boolean }) {
   const [path, setPath] = useState('')
   const [inventory, setInventory] = useState<ServerFileList | null>(null)
   const [loading, setLoading] = useState(true)
@@ -916,6 +918,7 @@ function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, can
   const [editor, setEditor] = useState<ServerFileRead | null>(null)
   const [editorText, setEditorText] = useState('')
   const [editorError, setEditorError] = useState<string | null>(null)
+  const [editorConflict, setEditorConflict] = useState(false)
   const [editorBusy, setEditorBusy] = useState(false)
   const [recoveries, setRecoveries] = useState<ServerFileRecovery[]>([])
   const [dialog, setDialog] = useState<'file' | 'folder' | 'rename' | 'move' | null>(null)
@@ -945,33 +948,38 @@ function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, can
   }, [path, serverId])
   useEffect(() => { const controller = new AbortController(); void reload(controller.signal); return () => controller.abort() }, [reload])
 
-  async function openTextFile(entry: ServerFileEntry) {
-    if (!entry.canEdit) return
-    setEditorError(null); setRecoveries([]); setEditorBusy(true)
+  async function openTextFile(entry: Pick<ServerFileEntry, 'path' | 'canRead'>) {
+    if (!entry.canRead) return
+    setEditorError(null); setEditorConflict(false); setRecoveries([]); setEditorBusy(true)
     try {
       const content = await readServerFile(serverId, entry.path)
-      if (content.contentState !== 'editable' || content.text === null || content.sha256 === null) throw new Error(content.reason ?? 'This file cannot be edited safely.')
-      setEditor(content); setEditorText(content.text)
-      setRecoveries(await getServerFileRecoveries(serverId, content.path))
+      setEditor(content); setEditorText(content.text ?? '')
+      if (canManage && content.contentState === 'editable') {
+        try { setRecoveries(await getServerFileRecoveries(serverId, content.path)) }
+        catch (issue) { setEditorError(issue instanceof Error ? issue.message : 'Recovery history could not be loaded.') }
+      }
     } catch (issue) { setError(issue instanceof Error ? issue.message : 'The text file could not be opened.') }
     finally { setEditorBusy(false) }
   }
 
   async function saveTextFile(event: FormEvent) {
     event.preventDefault()
-    if (!canManage || !editor?.sha256) return
-    setEditorBusy(true); setEditorError(null)
+    if (!canManage || !editor?.sha256 || editor.contentState !== 'editable') return
+    setEditorBusy(true); setEditorError(null); setEditorConflict(false)
     try {
       const updated = await saveServerFileText(serverId, editor.path, editorText, editor.sha256)
       setEditor(updated); setEditorText(updated.text ?? ''); setRecoveries(await getServerFileRecoveries(serverId, updated.path))
       setNotice(`Saved ${updated.path} with a private recovery copy.`)
       await reload()
-    } catch (issue) { setEditorError(issue instanceof Error ? issue.message : 'The file could not be saved.') }
+    } catch (issue) {
+      setEditorConflict(issue instanceof ApiRequestError && issue.code === 'FILE_CONFLICT')
+      setEditorError(issue instanceof Error ? issue.message : 'The file could not be saved.')
+    }
     finally { setEditorBusy(false) }
   }
 
   async function restoreTextRecovery(recovery: ServerFileRecovery) {
-    if (!canManage || !editor?.sha256 || !window.confirm(`Restore the saved version of ${recovery.path}? The current text will be kept as another recovery copy.`)) return
+    if (!canManage || editor?.contentState !== 'editable' || !editor.sha256 || !window.confirm(`Restore the saved version of ${recovery.path}? The current text will be kept as another recovery copy.`)) return
     setEditorBusy(true); setEditorError(null)
     try {
       const updated = await restoreServerFileRecovery(serverId, recovery.id, editor.sha256)
@@ -1054,7 +1062,7 @@ function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, can
 
   async function uploadDroppedFiles(event: React.DragEvent<HTMLDivElement>) {
     event.preventDefault(); setDragActive(false)
-    if (!canManage) return
+    if (!canManage || !inventory?.canUpload || runtimeStatus !== 'stopped') return
     try {
       const selected = await collectDroppedEntries(event.dataTransfer.items)
       if (!selected.files.length && !selected.directories.length) {
@@ -1119,38 +1127,75 @@ function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, can
 
   if (!managed) return <LockedDetail title="Read only folder" text="The file manager is available only for servers created and managed by MMSManager. Imported folders remain unchanged." />
   const parentPath = path.split('/').slice(0, -1).join('/')
-  const changed = Boolean(editor && editorText !== editor.text)
+  const editable = Boolean(canManage && editor?.contentState === 'editable' && editor.sha256)
+  const changed = Boolean(editable && editorText.replace(/\r\n|\r/g, '\n') !== editor?.text?.replace(/\r\n|\r/g, '\n'))
+  function closeEditor() {
+    if (changed && !window.confirm(tr('Discard unsaved edits?'))) return
+    setEditor(null); setEditorError(null); setEditorConflict(false)
+  }
+  async function reloadEditor() {
+    if (!editor || (changed && !window.confirm(tr('Discard unsaved edits and reload the file?')))) return
+    await openTextFile({ path: editor.path, canRead: true })
+  }
+  async function copyEditor() {
+    try { await navigator.clipboard.writeText(editorText); setNotice(tr('Unsaved text copied.')) }
+    catch { setEditorError(tr('Clipboard access is unavailable. Select and copy the text in the editor.')) }
+  }
   const tr = (value: string) => translateText(value, currentLocale())
   return <div className="local-files-layout">
-    <Card className="local-files-card"><div className="local-files-header"><div><h3>Files</h3></div><div className="local-files-header-actions"><Button icon={RotateCcw} disabled={busy || loading} onClick={() => void reload()}>Refresh</Button><Button icon={Archive} onClick={() => void toggleTrash()}>{trashOpen ? 'Hide trash' : `Trash${inventory?.trashCount ? ` · ${inventory.trashCount}` : ''}`}</Button></div></div>
-      <div className="local-files-toolbar"><nav className="local-files-breadcrumbs" aria-label="Server folder path"><button type="button" onClick={() => setPath('')}>Server root</button>{inventory?.breadcrumbs.map((crumb) => <span key={crumb.path}><ChevronRight size={13} /><button type="button" onClick={() => setPath(crumb.path)}>{crumb.name}</button></span>)}</nav><div className="local-files-actions">{isAdmin && managed && <Button icon={ArrowDownToLine} disabled={busy || runtimeStatus !== 'stopped'} title={runtimeStatus === 'stopped' ? undefined : tr('A full archive can be prepared only while the server is stopped.')} onClick={() => setExportOpen(true)}>{tr('Download server')}</Button>}{canManage && <><Button icon={FolderPlus} disabled={busy} onClick={() => { setDialog('folder'); setDialogName(''); setDialogText('') }}>New folder</Button><Button icon={FilePlus2} disabled={busy} onClick={() => { setDialog('file'); setDialogName(''); setDialogText('') }}>New text file</Button><label className="local-file-upload-button"><Upload size={15} /><span>Upload files</span><input ref={fileInput} data-testid="server-file-upload-input" type="file" multiple disabled={busy} onChange={(event) => uploadPickedFiles(event, 'files')} /></label><label className={`local-file-upload-button${folderPickerSupported ? '' : ' is-unavailable'}`} aria-disabled={!folderPickerSupported} title={folderPickerSupported ? undefined : 'Folder selection is not supported in this browser. Select multiple files instead.'}><FolderUp size={15} /><span>Upload folder</span><input ref={folderInput} data-testid="server-folder-upload-input" type="file" multiple disabled={busy || !folderPickerSupported} onChange={(event) => uploadPickedFiles(event, 'folder')} /></label></>}</div></div>
+    <Card className="local-files-card"><div className="local-files-header"><div><h3>Files</h3></div><div className="local-files-header-actions"><Button icon={RotateCcw} disabled={busy || loading} onClick={() => void reload()}>Refresh</Button>{isAdmin && <Button icon={Archive} onClick={() => void toggleTrash()}>{trashOpen ? 'Hide trash' : `Trash${inventory?.trashCount ? ` · ${inventory.trashCount}` : ''}`}</Button>}</div></div>
+      <div className="local-files-toolbar"><nav className="local-files-breadcrumbs" aria-label="Server folder path"><button type="button" onClick={() => setPath('')}>Server root</button>{inventory?.breadcrumbs.map((crumb) => <span key={crumb.path}><ChevronRight size={13} /><button type="button" onClick={() => setPath(crumb.path)}>{crumb.name}</button></span>)}</nav><div className="local-files-actions">{isAdmin && managed && <Button icon={ArrowDownToLine} disabled={busy || runtimeStatus !== 'stopped'} title={runtimeStatus === 'stopped' ? undefined : tr('A full archive can be prepared only while the server is stopped.')} onClick={() => setExportOpen(true)}>{tr('Download server')}</Button>}{canManage && <><Button icon={FolderPlus} disabled={busy || !inventory?.canCreate || runtimeStatus !== 'stopped'} onClick={() => { setDialog('folder'); setDialogName(''); setDialogText('') }}>New folder</Button><Button icon={FilePlus2} disabled={busy || !inventory?.canCreate || runtimeStatus !== 'stopped'} onClick={() => { setDialog('file'); setDialogName(''); setDialogText('') }}>New text file</Button><label className={`local-file-upload-button${!inventory?.canUpload || runtimeStatus !== 'stopped' ? ' is-unavailable' : ''}`}><Upload size={15} /><span>Upload files</span><input ref={fileInput} data-testid="server-file-upload-input" type="file" multiple disabled={busy || !inventory?.canUpload || runtimeStatus !== 'stopped'} onChange={(event) => uploadPickedFiles(event, 'files')} /></label><label className={`local-file-upload-button${folderPickerSupported && inventory?.canUpload && runtimeStatus === 'stopped' ? '' : ' is-unavailable'}`} aria-disabled={!folderPickerSupported} title={folderPickerSupported ? undefined : 'Folder selection is not supported in this browser. Select multiple files instead.'}><FolderUp size={15} /><span>Upload folder</span><input ref={folderInput} data-testid="server-folder-upload-input" type="file" multiple disabled={busy || !folderPickerSupported || !inventory?.canUpload || runtimeStatus !== 'stopped'} onChange={(event) => uploadPickedFiles(event, 'folder')} /></label></>}</div></div>
+      {canManage && inventory?.mutationReason && <p className="local-file-picker-note">{tr(inventory.mutationReason)}</p>}
       {!folderPickerSupported && <p className="local-file-picker-note">Folder selection is not supported in this browser. Select multiple files instead.</p>}
       {progress !== null && <div className="local-file-progress" role="status"><span>Uploading files</span><progress max={100} value={progress} /><strong>{progress}%</strong><Button icon={Square} disabled={progress >= 100} onClick={cancelUpload}>Cancel upload</Button></div>}
       {error && <div className="local-inline-error" role="alert">{error}<Button icon={RotateCcw} onClick={() => void reload()}>Retry</Button></div>}
       {uploadError && <div className="local-inline-error local-file-upload-error" role="alert"><span>{uploadError.message}</span>{uploadError.path && <code data-no-translate>{uploadError.path}</code>}<Button icon={RotateCcw} onClick={() => { setUploadError(null); void reload() }}>Refresh</Button></div>}
       {notice && <div className="local-saved-note" role="status"><Check size={15} />{notice}</div>}
-      {runtimeStatus === 'running' && <div className="local-file-warning"><RefreshCw size={15} /> The server is running. File edits may require a restart and should avoid files currently in use.</div>}
+      {runtimeStatus === 'running' && <div className="local-file-warning"><RefreshCw size={15} /> The server is running. Saved configuration may be overwritten by the server and may require a restart.</div>}
       <div className="local-file-list-head"><span>Name</span><span>Size</span><span>Last modified</span><span>Actions</span></div>
-      {loading ? <div className="local-files-empty"><span className="loading-pulse" /> Loading managed server files…</div> : !inventory ? <div className="local-files-empty"><AlertTriangle size={19} /><strong>Folder unavailable</strong><span>{error ?? 'The server directory could not be read.'}</span></div> : <div className={`local-file-list${dragActive ? ' is-drag-active' : ''}`} onDragEnter={(event) => { if (Array.from(event.dataTransfer.types).includes('Files')) setDragActive(true) }} onDragOver={(event) => { if (Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); setDragActive(true) } }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragActive(false) }} onDrop={(event) => void uploadDroppedFiles(event)}>
+      {loading ? <div className="local-files-empty"><span className="loading-pulse" /> Loading managed server files…</div> : !inventory ? <div className="local-files-empty"><AlertTriangle size={19} /><strong>Folder unavailable</strong><span>{error ?? 'The server directory could not be read.'}</span></div> : <div className={`local-file-list${dragActive ? ' is-drag-active' : ''}`} onDragEnter={(event) => { if (canManage && inventory.canUpload && runtimeStatus === 'stopped' && Array.from(event.dataTransfer.types).includes('Files')) setDragActive(true) }} onDragOver={(event) => { if (Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); if (canManage && inventory.canUpload && runtimeStatus === 'stopped') setDragActive(true) } }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragActive(false) }} onDrop={(event) => void uploadDroppedFiles(event)}>
         {dragActive && <div className="local-file-drop-message" role="status">Drop files or folders to upload them.</div>}
         {path && <div className="local-file-row local-file-up"><div className="local-file-primary"><span className="local-file-icon"><Folder size={17} /></span><button type="button" onClick={() => setPath(parentPath)}>Parent folder</button></div><span>—</span><span>—</span><span /> </div>}
         {inventory.entries.map((entry) => <div className="local-file-row" key={entry.path}>
           <div className="local-file-primary"><span className={`local-file-icon ${entry.kind === 'folder' ? 'is-folder' : ''}`}>{entry.kind === 'folder' ? <Folder size={17} /> : entry.contentState === 'protected' || entry.contentState === 'unsafe' ? <LockKeyhole size={16} /> : <FileText size={16} />}</span>
-            {entry.kind === 'folder' ? <button type="button" className="local-file-name" onClick={() => setPath(entry.path)}>{entry.name}</button> : entry.name === 'server.properties' ? <Link className="local-file-name" to={`/servers/${serverId}/properties`}>{entry.name}</Link> : entry.canEdit ? <button type="button" className="local-file-name" onClick={() => void openTextFile(entry)}>{entry.name}</button> : <span className="local-file-name" title={entry.reason ?? undefined}>{entry.name}</span>}
-            {entry.reason && <small className="local-file-state" title={translateText(entry.reason, currentLocale())}>{entry.contentState === 'protected' ? 'Protected' : entry.contentState === 'unsafe' ? 'Unsafe' : entry.contentState === 'oversized' ? 'Large text' : 'Read only'}</small>}
+            {entry.kind === 'folder' ? <button type="button" className="local-file-name" onClick={() => setPath(entry.path)}>{entry.name}</button> : entry.path === 'server.properties' && canViewSettings ? <Link className="local-file-name" to={`/servers/${serverId}/properties`}>{entry.name}</Link> : entry.canRead ? <button type="button" className="local-file-name" title={entry.reason ? tr(entry.reason) : undefined} onClick={() => void openTextFile(entry)}>{entry.name}</button> : <span className="local-file-name" title={entry.reason ?? undefined}>{entry.name}</span>}
+            {entry.reason && entry.contentState !== 'editable' && <small className="local-file-state" title={translateText(entry.reason, currentLocale())}>{entry.contentState === 'protected' ? 'Protected' : entry.contentState === 'unsafe' ? 'Unsafe' : entry.contentState === 'oversized' ? 'Large text' : 'Read only'}</small>}
           </div><span className="local-file-size">{entry.kind === 'folder' ? 'Folder' : formatFileSize(entry.sizeBytes)}</span><span className="local-file-date">{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString(currentLocale()) : 'Unavailable'}</span>
-          <div className="local-file-row-actions">{entry.canDownload && <Button className="local-file-icon-action" kind="quiet" icon={ArrowDownToLine} title={`${translateText('Download', currentLocale())} ${entry.name}`} aria-label={`${translateText('Download', currentLocale())} ${entry.name}`} disabled={busy} onClick={() => void download(entry)} />}{canManage && entry.canRename && <><Button className="local-file-icon-action" kind="quiet" icon={PencilLine} title={`${translateText('Rename', currentLocale())} ${entry.name}`} aria-label={`${translateText('Rename', currentLocale())} ${entry.name}`} disabled={busy} onClick={() => beginRename(entry)} /><Button className="local-file-icon-action" kind="quiet" icon={MoveRight} title={`${translateText('Move', currentLocale())} ${entry.name}`} aria-label={`${translateText('Move', currentLocale())} ${entry.name}`} disabled={busy} onClick={() => beginMove(entry)} /></>}{canManage && entry.canTrash && <Button className="local-file-icon-action" kind="quiet" icon={Trash2} title={`${translateText('Move to trash', currentLocale())} ${entry.name}`} aria-label={`${translateText('Move to trash', currentLocale())} ${entry.name}`} disabled={busy} onClick={() => void moveToTrash(entry)} />}</div>
+          <div className="local-file-row-actions">{entry.canDownload && <Button className="local-file-icon-action" kind="quiet" icon={ArrowDownToLine} title={`${translateText('Download', currentLocale())} ${entry.name}`} aria-label={`${translateText('Download', currentLocale())} ${entry.name}`} disabled={busy} onClick={() => void download(entry)} />}{canManage && entry.canRename && <><Button className="local-file-icon-action" kind="quiet" icon={PencilLine} title={`${translateText('Rename', currentLocale())} ${entry.name}`} aria-label={`${translateText('Rename', currentLocale())} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => beginRename(entry)} /><Button className="local-file-icon-action" kind="quiet" icon={MoveRight} title={`${translateText('Move', currentLocale())} ${entry.name}`} aria-label={`${translateText('Move', currentLocale())} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => beginMove(entry)} /></>}{canManage && entry.canTrash && <Button className="local-file-icon-action" kind="quiet" icon={Trash2} title={`${translateText('Move to trash', currentLocale())} ${entry.name}`} aria-label={`${translateText('Move to trash', currentLocale())} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => void moveToTrash(entry)} />}</div>
         </div>)}
         {inventory.entries.length === 0 && <div className="local-files-empty"><Folder size={20} /><strong>This folder is empty</strong><span>Create a text file or folder, or upload a supported item.</span></div>}
         {inventory.truncated && <div className="local-files-limit">Showing the first 500 entries. Open a narrower folder to see more.</div>}
       </div>}
-      {trashOpen && <div className="local-files-trash"><div className="local-files-subheading"><div><strong>Recoverable trash</strong><span>Items remain on disk until restored. Permanent deletion is not available here.</span></div><Badge>{trash.length} items</Badge></div>{trash.length ? trash.map((item) => <div className="local-file-trash-row" key={item.id}><span className="local-file-icon"><Archive size={15} /></span><span><strong>{item.originalPath}</strong><small>{item.kind === 'folder' ? 'Folder' : formatFileSize(item.sizeBytes)} · {new Date(item.deletedAt).toLocaleString(currentLocale())}</small></span>{canManage && <Button className="local-row-icon-action" icon={RotateCcw} title={`${translateText('Restore', currentLocale())} ${item.originalPath}`} aria-label={`${translateText('Restore', currentLocale())} ${item.originalPath}`} disabled={busy} onClick={() => void restoreTrashItem(item)}>Restore</Button>}</div>) : <div className="local-files-empty compact">Trash is empty.</div>}</div>}
+      {trashOpen && <div className="local-files-trash"><div className="local-files-subheading"><div><strong>Recoverable trash</strong><span>Items remain on disk until restored. Permanent deletion is not available here.</span></div><Badge>{trash.length} items</Badge></div>{trash.length ? trash.map((item) => <div className="local-file-trash-row" key={item.id}><span className="local-file-icon"><Archive size={15} /></span><span><strong>{item.originalPath}</strong><small>{item.kind === 'folder' ? 'Folder' : formatFileSize(item.sizeBytes)} · {new Date(item.deletedAt).toLocaleString(currentLocale())}</small></span>{canManage && <Button className="local-row-icon-action" icon={RotateCcw} title={`${translateText('Restore', currentLocale())} ${item.originalPath}`} aria-label={`${translateText('Restore', currentLocale())} ${item.originalPath}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => void restoreTrashItem(item)}>Restore</Button>}</div>) : <div className="local-files-empty compact">Trash is empty.</div>}</div>}
     </Card>
 
     {dialog && <div className="local-file-dialog-backdrop"><section className="local-file-dialog" role="dialog" aria-modal="true" aria-labelledby="server-file-dialog-title"><div className="local-file-dialog-heading"><span className="local-backup-icon">{dialog === 'folder' ? <FolderPlus size={16} /> : dialog === 'file' ? <FilePlus2 size={16} /> : dialog === 'move' ? <MoveRight size={16} /> : <PencilLine size={16} />}</span><div><h3 id="server-file-dialog-title">{dialog === 'folder' ? 'Create folder' : dialog === 'file' ? 'Create text file' : dialog === 'rename' ? 'Rename item' : 'Move item'}</h3><p>{dialog === 'rename' ? 'The item will stay in its current folder.' : dialog === 'move' ? 'The original name will be kept.' : 'Paths are relative to the managed server folder.'}</p></div></div><form onSubmit={(event) => void (dialog === 'move' ? moveItem(event) : dialog === 'rename' ? renameItem(event) : createItem(event))}><label className="field"><span className="field-label">{dialog === 'move' ? 'Destination folder' : dialog === 'rename' ? 'New name' : 'Name'}</span><input autoFocus value={dialogName} onChange={(event) => setDialogName(event.target.value)} placeholder={dialog === 'move' ? 'config' : dialog === 'rename' ? 'new-name.txt' : dialog === 'folder' ? 'config' : 'notes.txt'} /></label>{dialog === 'file' && <label className="field"><span className="field-label">Initial text</span><textarea rows={5} value={dialogText} onChange={(event) => setDialogText(event.target.value)} /></label>}{error && <div className="local-inline-error" role="alert">{error}</div>}<div className="local-file-dialog-actions"><Button type="button" disabled={busy} onClick={() => { setDialog(null); setDialogEntry(null); setError(null) }}>Cancel</Button><Button kind="primary" icon={dialog === 'move' ? MoveRight : dialog === 'rename' ? PencilLine : dialog === 'folder' ? FolderPlus : FilePlus2} disabled={busy || (dialog !== 'move' && !dialogName.trim())} type="submit">{busy ? 'Working…' : dialog === 'move' ? 'Move item' : dialog === 'rename' ? 'Rename item' : dialog === 'folder' ? 'Create folder' : 'Create file'}</Button></div></form></section></div>}
 
-    {editor && <div className="local-file-dialog-backdrop"><section className="local-file-dialog local-file-editor" role="dialog" aria-modal="true" aria-labelledby="server-text-editor-title"><div className="local-file-dialog-heading"><span className="local-backup-icon"><FileText size={16} /></span><div><h3 id="server-text-editor-title">{canManage ? 'Edit' : 'View'} {editor.path}</h3><p>{formatFileSize(editor.sizeBytes)} · SHA-256 {editor.sha256?.slice(0, 16)}…</p></div><Button kind="quiet" onClick={() => { setEditor(null); setEditorError(null) }}>Close</Button></div>{editorError && <div className="local-inline-error" role="alert">{editorError}<Button icon={RotateCcw} onClick={() => void openTextFile({ name: editor.path.split('/').at(-1)!, path: editor.path, kind: 'file', sizeBytes: editor.sizeBytes, modifiedAt: editor.modifiedAt, contentState: 'editable', reason: null, canDownload: true, canEdit: true, canRename: true, canTrash: true })}>Reload file</Button></div>}<form onSubmit={(event) => void saveTextFile(event)}><textarea className="local-file-textarea" aria-label="Text file contents" spellCheck={false} value={editorText} readOnly={!canManage} onChange={(event) => setEditorText(event.target.value)} /><div className="local-file-editor-footer"><span>{canManage ? `${changed ? 'Unsaved edits' : 'No unsaved edits'} · saves create a private recovery copy` : 'Read only access'}</span>{canManage && <Button kind="primary" icon={Check} disabled={!changed || editorBusy} type="submit">{editorBusy ? 'Saving…' : 'Save text'}</Button>}</div></form>{canManage && recoveries.length > 0 && <div className="local-file-recovery-list"><strong>Private recovery copies</strong>{recoveries.slice(0, 5).map((recovery) => <div key={recovery.id}><span>{new Date(recovery.createdAt).toLocaleString(currentLocale())} · SHA-256 {recovery.sha256.slice(0, 10)}…</span><Button kind="quiet" className="local-row-icon-action" icon={RotateCcw} title={translateText('Restore', currentLocale())} aria-label={translateText('Restore', currentLocale())} disabled={editorBusy || !editor.sha256} onClick={() => void restoreTextRecovery(recovery)}>Restore</Button></div>)}</div>}</section></div>}
-    {exportOpen && <div className="local-file-dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setExportOpen(false)}><section className="local-file-dialog server-export-dialog" role="dialog" aria-modal="true" aria-labelledby="server-export-title" aria-describedby="server-export-warning"><div className="local-file-dialog-heading"><span className="local-backup-icon"><Archive size={16} /></span><div><h3 id="server-export-title">{tr('Prepare server archive')}</h3><p data-no-translate>{serverName}</p></div></div><p id="server-export-warning" className="server-export-warning">{tr('This archive contains the complete managed server folder. Server properties, worlds, player data and custom configuration may contain credentials or personal data.')}</p><p className="server-export-exclusions">{tr('MMSManager recovery files, temporary upload files, mounted folders, symbolic links, hard links and special files are excluded. Panel database, sessions, application secrets and separate backup archives are stored outside this folder.')}</p><div className="local-file-dialog-actions"><Button type="button" onClick={() => setExportOpen(false)}>{translateText('Cancel', currentLocale())}</Button><Button kind="primary" icon={ArrowDownToLine} onClick={() => { setExportOpen(false); window.location.assign(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/export.zip`) }}>{tr('Download ZIP')}</Button></div></section></div>}
+    {editor && <div className="local-file-dialog-backdrop"><section className="local-file-dialog local-file-editor" role="dialog" aria-modal="true" aria-labelledby="server-text-editor-title">
+      <div className="local-file-dialog-heading"><span className="local-backup-icon"><FileText size={16} /></span><div>
+        <h3 id="server-text-editor-title">{tr(editable ? 'Edit' : 'View')} <span data-no-translate>{editor.path}</span></h3>
+        <p>{formatFileSize(editor.sizeBytes)}{editor.sha256 && <> · SHA-256 {editor.sha256.slice(0, 16)}…</>}</p>
+      </div><Button kind="quiet" onClick={closeEditor}>{tr('Close')}</Button></div>
+      {editorError && <div className="local-inline-error" role="alert">{editorError}
+        {editorConflict && <><Button icon={RotateCcw} onClick={() => void reloadEditor()}>{tr('Reload file')}</Button><Button onClick={() => void copyEditor()}>{tr('Copy unsaved text')}</Button></>}
+      </div>}
+      {editor.text !== null ? <form onSubmit={(event) => void saveTextFile(event)}>
+        <Suspense fallback={<p role="status">{tr('Loading editor…')}</p>}>
+          <FileCodeEditor key={editor.path} path={editor.path} value={editorText} readOnly={!editable} onChange={setEditorText} />
+        </Suspense>
+        <div className="local-file-editor-footer"><span>{editable ? tr(changed ? 'Unsaved edits' : 'No unsaved edits') + ' · ' + tr('Saves create a private recovery copy.') : tr('Read only access')}</span>
+          {editable && <Button kind="primary" icon={Check} disabled={!changed || editorBusy} type="submit">{tr(editorBusy ? 'Saving…' : 'Save text')}</Button>}
+        </div>
+      </form> : <div className="local-files-empty"><FileText size={19} /><strong>{tr(editor.contentState === 'oversized' ? 'Large text' : 'Binary file')}</strong>
+        <span>{tr(editor.reason ?? 'Text preview is unavailable.')}</span>
+        {editor.sizeBytes <= 16 * 1024 * 1024 && <Button icon={ArrowDownToLine} onClick={() => void downloadServerFile(serverId, editor.path).catch((issue: unknown) => setEditorError(issue instanceof Error ? issue.message : tr('Download failed.')))}>{tr('Download')}</Button>}
+      </div>}
+      {editable && recoveries.length > 0 && <div className="local-file-recovery-list"><strong>{tr('Private recovery copies')}</strong>{recoveries.slice(0, 5).map((recovery) => <div key={recovery.id}>
+        <span>{new Date(recovery.createdAt).toLocaleString(currentLocale())} · SHA-256 {recovery.sha256.slice(0, 10)}…</span>
+        <Button kind="quiet" className="local-row-icon-action" icon={RotateCcw} title={tr('Restore')} aria-label={tr('Restore')} disabled={editorBusy || !editor.sha256} onClick={() => void restoreTextRecovery(recovery)}>{tr('Restore')}</Button>
+      </div>)}</div>}
+    </section></div>}
+    {exportOpen && <div className="local-file-dialog-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setExportOpen(false)}><section className="local-file-dialog server-export-dialog" role="dialog" aria-modal="true" aria-labelledby="server-export-title" aria-describedby="server-export-warning"><div className="local-file-dialog-heading"><span className="local-backup-icon"><Archive size={16} /></span><div><h3 id="server-export-title">{tr('Prepare server archive')}</h3><p data-no-translate>{serverName}</p></div></div><p id="server-export-warning" className="server-export-warning">{tr('This archive can contain world data, player data and custom configuration. Review it before sharing.')}</p><p className="server-export-exclusions">{tr('Private files, dedicated settings, temporary files, mounted folders, links and special files are excluded.')}</p><div className="local-file-dialog-actions"><Button type="button" onClick={() => setExportOpen(false)}>{translateText('Cancel', currentLocale())}</Button><Button kind="primary" icon={ArrowDownToLine} onClick={() => { setExportOpen(false); window.location.assign(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/export.zip`) }}>{tr('Download ZIP')}</Button></div></section></div>}
   </div>
 }
 
@@ -1293,11 +1338,11 @@ const accessGroups: AccessPermissionGroup[] = [
   ] },
   { title: 'Mods and plugins', permissions: [
     { key: 'viewMods', label: 'View mod and plugin inventory', description: 'Read supported JAR metadata and status.' },
-    { key: 'manageMods', label: 'Manage mod and plugin files', description: 'Upload, enable, disable, quarantine and restore JARs.' },
+    { key: 'manageMods', label: 'Manage mod and plugin files', description: 'Executable artifacts require an Administrator.', adminOnly: true },
   ] },
   { title: 'Server files', permissions: [
     { key: 'viewFiles', label: 'View and download server files', description: 'Browse files, read supported text and download allowed items.' },
-    { key: 'manageFiles', label: 'Change server files', description: 'Upload, create, edit, move, trash and recover files.' },
+    { key: 'manageFiles', label: 'Change server files', description: 'File changes require an Administrator.', adminOnly: true },
   ] },
   { title: 'Properties', permissions: [
     { key: 'viewSettings', label: 'View server properties', description: 'Read supported settings; protected values remain hidden.' },
@@ -1305,7 +1350,7 @@ const accessGroups: AccessPermissionGroup[] = [
   ] },
   { title: 'Worlds', permissions: [{ key: 'viewWorlds', label: 'View world inventory', description: 'Inspect detected managed world folders.' }] },
   { title: 'Backups', permissions: [
-    { key: 'viewBackups', label: 'View and download backups', description: 'Inspect manifests and download retained archives.' },
+    { key: 'viewBackups', label: 'View backup inventory', description: 'Read backup summaries. Archive contents require an Administrator.' },
     { key: 'createBackups', label: 'Create backups', description: 'Create a verified backup while the server is stopped.' },
   ] },
 ]

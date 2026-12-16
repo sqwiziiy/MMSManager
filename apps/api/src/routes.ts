@@ -903,35 +903,35 @@ export async function createApiApp(options: {
     const params = parse(localServerIdSchema, request.params)
     return serverModsInventoryResultSchema.parse({ mods: await mods.list(params.serverId) })
   })
-  app.post('/api/v1/admin/servers/:serverId/mods', { preHandler: requireServerCapability('manageMods', true) }, async (request, reply) => {
+  app.post('/api/v1/admin/servers/:serverId/mods', { preHandler: requireAdminMutation }, async (request, reply) => {
     const params = parse(localServerIdSchema, request.params)
     const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: MAX_MOD_JAR_BYTES } })
     if (!part) throw new InvalidRequestError('A JAR file is required.')
     const inventory = await mods.upload(params.serverId, request.principal!.userId, part.filename, part.file, () => part.file.truncated)
     return reply.code(201).send(serverModsInventoryResultSchema.parse({ mods: inventory }))
   })
-  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/enable', { preHandler: requireServerCapability('manageMods', true) }, async (request) => {
+  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/enable', { preHandler: requireAdminMutation }, async (request) => {
     const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
     const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
     const fileName = rawParams.fileName
     if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
     return serverModsInventoryResultSchema.parse({ mods: await mods.setEnabled(params.serverId, request.principal!.userId, fileName, true) })
   })
-  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/disable', { preHandler: requireServerCapability('manageMods', true) }, async (request) => {
+  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/disable', { preHandler: requireAdminMutation }, async (request) => {
     const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
     const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
     const fileName = rawParams.fileName
     if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
     return serverModsInventoryResultSchema.parse({ mods: await mods.setEnabled(params.serverId, request.principal!.userId, fileName, false) })
   })
-  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/quarantine', { preHandler: requireServerCapability('manageMods', true) }, async (request) => {
+  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/quarantine', { preHandler: requireAdminMutation }, async (request) => {
     const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
     const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
     const fileName = rawParams.fileName
     if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
     return serverModsInventoryResultSchema.parse({ mods: await mods.quarantine(params.serverId, request.principal!.userId, fileName) })
   })
-  app.post('/api/v1/admin/servers/:serverId/mods/quarantine/:id/restore', { preHandler: requireServerCapability('manageMods', true) }, async (request) => {
+  app.post('/api/v1/admin/servers/:serverId/mods/quarantine/:id/restore', { preHandler: requireAdminMutation }, async (request) => {
     const rawParams = request.params as { serverId?: unknown; id?: unknown }
     const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
     const quarantineId = rawParams.id
@@ -989,11 +989,11 @@ export async function createApiApp(options: {
     if (request.body && typeof request.body === 'object' && Object.keys(request.body as Record<string, unknown>).length !== 0) throw new InvalidRequestError('Backup creation does not accept request options.')
     return reply.code(201).send(serverBackupCreateResultSchema.parse({ backup: await backups.create(params.serverId, request.principal!.userId) }))
   })
-  app.get('/api/v1/admin/servers/:serverId/backups/:backupId/preview', { preHandler: requireServerCapability('viewBackups') }, async (request) => {
+  app.get('/api/v1/admin/servers/:serverId/backups/:backupId/preview', { preHandler: requireAdmin }, async (request) => {
     const params = parse(serverBackupIdParamSchema, request.params)
     return serverBackupPreviewResultSchema.parse({ preview: await backups.preview(params.serverId, params.backupId) })
   })
-  app.get('/api/v1/admin/servers/:serverId/backups/:backupId/download', { preHandler: requireServerCapability('viewBackups') }, async (request, reply) => {
+  app.get('/api/v1/admin/servers/:serverId/backups/:backupId/download', { preHandler: requireAdmin }, async (request, reply) => {
     const params = parse(serverBackupIdParamSchema, request.params)
     const download = await backups.openDownload(params.serverId, params.backupId)
     reply.header('content-type', 'application/octet-stream')
@@ -1073,17 +1073,17 @@ export async function createApiApp(options: {
   app.get('/api/v1/admin/servers/:serverId/files', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
     const params = parse(localServerIdSchema, request.params)
     const query = parse(serverFilePathQuerySchema, request.query)
-    return serverFileListSchema.parse(await files.list(params.serverId, query.path))
+    return serverFileListSchema.parse(await files.list(params.serverId, query.path, request.principal!.userId))
   })
   app.get('/api/v1/admin/servers/:serverId/files/read', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
     const params = parse(localServerIdSchema, request.params)
     const query = parse(serverFileReadQuerySchema, request.query)
-    return serverFileReadSchema.parse(await files.read(params.serverId, query.path))
+    return serverFileReadSchema.parse(await files.read(params.serverId, query.path, request.principal!.userId))
   })
   app.get('/api/v1/admin/servers/:serverId/files/download', { preHandler: requireServerCapability('viewFiles') }, async (request, reply) => {
     const params = parse(localServerIdSchema, request.params)
     const query = parse(serverFileReadQuerySchema, request.query)
-    const download = await files.download(params.serverId, query.path)
+    const download = await files.download(params.serverId, query.path, request.principal!.userId)
     reply.header('content-type', 'application/octet-stream')
     reply.header('content-length', String(download.bytes.byteLength))
     reply.header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(download.name)}`)
@@ -1211,7 +1211,7 @@ export async function createApiApp(options: {
   })
   app.get('/api/v1/admin/servers/:serverId/files/trash', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
     const params = parse(localServerIdSchema, request.params)
-    return serverFileTrashListSchema.parse({ items: files.listTrash(params.serverId) })
+    return serverFileTrashListSchema.parse({ items: files.listTrash(params.serverId, request.principal!.userId) })
   })
   app.post('/api/v1/admin/servers/:serverId/files/trash/:id/restore', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
     const params = parse(serverFileIdParamSchema, request.params)
@@ -1226,7 +1226,7 @@ export async function createApiApp(options: {
   app.get('/api/v1/admin/servers/:serverId/files/recoveries', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
     const params = parse(localServerIdSchema, request.params)
     const query = parse(serverFileReadQuerySchema, request.query)
-    return serverFileRecoveryListSchema.parse({ items: await files.listRecoveries(params.serverId, query.path) })
+    return serverFileRecoveryListSchema.parse({ items: await files.listRecoveries(params.serverId, query.path, request.principal!.userId) })
   })
   app.post('/api/v1/admin/servers/:serverId/files/recoveries/:id/restore', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
     const params = parse(serverFileIdParamSchema, request.params)

@@ -7,7 +7,9 @@ import { Readable } from 'node:stream'
 import type { Archiver, ArchiverOptions } from 'archiver'
 import { desc, eq, isNull, and, sql } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
-import { localServerAutomationJobs, localServerEvents, localServerFileRecoveries, localServerFileTrash, localServerRuntime, localServers, serverInstallOperations } from '../db/schema.js'
+import { localServerAutomationJobs, localServerEvents, localServerFileRecoveries, localServerFileTrash, localServerRuntime, localServers, serverInstallOperations, users } from '../db/schema.js'
+import { ServerAccessService } from '../auth/server-access.js'
+import { classifyFilePath, decideFileOperation, type FileActor, type FileOperation } from './file-policy.js'
 import type { ServerFileEntry, ServerFileList, ServerFileRead, ServerFileRecovery, ServerFileTrash } from '@mmsmanager/shared'
 import type { ServerRegistry } from './registry.js'
 import type { ServerProcessManager } from './processes.js'
@@ -30,10 +32,7 @@ export const MAX_CONCURRENT_SERVER_EXPORTS = 2
 const MAX_SERVER_EXPORT_DEPTH = 16
 const MAX_DIRECTORY_ENTRIES = 500
 const TEXT_EXTENSIONS = new Set(['.txt', '.log', '.md', '.json', '.yaml', '.yml', '.toml', '.xml', '.csv', '.cfg', '.ini', '.conf'])
-const SCRIPT_EXTENSIONS = new Set(['.sh', '.bash', '.zsh', '.fish', '.bat', '.cmd', '.ps1', '.exe', '.dll', '.so', '.dylib', '.jar', '.class', '.py', '.js', '.ts', '.mjs', '.cjs', '.mcfunction', '.lua', '.wasm'])
 const WORLD_NAMES = new Set(['world', 'world_nether', 'world_the_end'])
-const ROOT_RUNTIME_DIRECTORIES = new Set(['versions', 'libraries', '.fabric'])
-const ROOT_RUNTIME_FILES = new Set(['fabric-server-launcher.properties', 'fabric-server-launcher.json', 'user_jvm_args.txt', 'unix_args.txt', 'win_args.txt'])
 
 export type ServerFileUploadManifest = { files: string[]; directories: string[] }
 export type ServerFileUploadPart = { relativePath: string; stream: AsyncIterable<Buffer | string>; truncated: () => boolean }
@@ -79,37 +78,27 @@ function safeParts(path: string, allowRoot = false): string[] {
   if (parts.some((part) => /^\.mms-file-[0-9a-f-]+\.tmp$/i.test(part.normalize('NFKC')))) throw new ServerFilesError('FILE_PATH_PROTECTED', 'Temporary file-manager paths are reserved for safe writes.')
   return parts
 }
-function protectedReason(parts: string[], worldFolders: ReadonlySet<string> = WORLD_NAMES): string | null {
-  const lower = parts.map(portableName)
-  const name = lower.at(-1) ?? ''
-  if (ROOT_RUNTIME_DIRECTORIES.has(lower[0] ?? '') || (lower.length === 1 && ROOT_RUNTIME_FILES.has(name))) return 'Minecraft runtime files and loader metadata are protected from generic file operations.'
-  if (lower.some((part) => part === '.git' || part === '.ssh' || part === '.config' || part.startsWith('.mms'))) return 'Private application paths are protected from the file manager.'
-  if (lower.some((part) => part === 'mods' || part === 'plugins')) return 'Use the Mods page to manage loader artifacts.'
-  if (lower.some((part) => part === 'datapacks')) return 'Datapack scripts and world data are protected from generic file uploads.'
-  if (lower.some((part) => worldFolders.has(part))) return 'World data is protected until the world backup workflow is available.'
-  if (name === 'server.properties') return 'Use the typed Properties editor for this configuration file.'
-  if (name === 'server.jar' || SCRIPT_EXTENSIONS.has(extname(name))) return 'Executable server assets are protected from file-manager changes.'
-  if (name === 'eula.txt') return 'EULA state is controlled by the installation flow.'
-  if (['ops.json', 'whitelist.json', 'usercache.json', 'banned-ips.json', 'banned-players.json'].includes(name)) return 'Access-control and player identity files are protected.'
-  if (name === '.env' || /(?:password|secret|credential|token|private[._-]?key)/i.test(name) || /\.(?:pem|key|p12|pfx|jks|keystore)$/i.test(name)) return 'Files that may contain credentials are protected.'
-  return null
-}
-function entryState(parts: string[], stat: Awaited<ReturnType<typeof lstat>>, isDirectory: boolean, worldFolders: ReadonlySet<string>): Pick<ServerFileEntry, 'contentState' | 'reason' | 'canDownload' | 'canEdit' | 'canRename' | 'canTrash'> {
-  const reason = protectedReason(parts, worldFolders)
-  const hardlinked = !isDirectory && stat.nlink > 1
-  if (stat.isSymbolicLink() || (!stat.isFile() && !isDirectory) || hardlinked) return { contentState: 'unsafe', reason: hardlinked ? 'Hard-linked files are not opened or changed.' : 'Symbolic links and special files are not followed.', canDownload: false, canEdit: false, canRename: false, canTrash: false }
-  if (reason) return { contentState: 'protected', reason, canDownload: false, canEdit: false, canRename: false, canTrash: false }
-  if (isDirectory) return { contentState: 'read-only', reason: null, canDownload: false, canEdit: false, canRename: true, canTrash: true }
-  const ext = extname(parts.at(-1) ?? '').toLowerCase()
-  const editable = TEXT_EXTENSIONS.has(ext) && stat.size <= MAX_SERVER_FILE_TEXT_BYTES
-  const oversized = TEXT_EXTENSIONS.has(ext) && stat.size > MAX_SERVER_FILE_TEXT_BYTES
+function entryState(parts: string[], stat: Awaited<ReturnType<typeof lstat>>, isDirectory: boolean, worlds: ReadonlySet<string>, actor: FileActor): Pick<ServerFileEntry, 'contentState' | 'reason' | 'canRead' | 'canDownload' | 'canEdit' | 'canRename' | 'canTrash'> {
+  const decide = (operation: FileOperation) => decideFileOperation(parts, operation, actor, worlds)
+  const executableFile = !isDirectory && (Number(stat.mode) & 0o111) !== 0
+  const unsafe = stat.isSymbolicLink() || (!stat.isFile() && !isDirectory) || (!isDirectory && stat.nlink > 1)
+  if (unsafe) return { contentState: 'unsafe', reason: 'Links and special files are not followed.', canRead: false, canDownload: false, canEdit: false, canRename: false, canTrash: false }
+  const edit = decide('edit')
+  const move = decide('move')
+  const trash = decide('trash')
+  const readable = !isDirectory && decide('read').allowed
+  const large = !isDirectory && stat.size > MAX_SERVER_FILE_TEXT_BYTES
+  const reason = executableFile ? 'Executable files cannot be changed through the file manager.' : isDirectory ? move.reason : edit.reason ?? move.reason
+  const kind = classifyFilePath(parts, worlds)
+  const restrictedClass = kind !== 'ordinary' && kind !== 'world-config'
   return {
-    contentState: oversized ? 'oversized' : editable ? 'editable' : 'read-only',
-    reason: oversized ? 'Text editing is limited to files up to 512 KiB.' : editable ? null : 'This file type is available as a bounded download only.',
-    canDownload: stat.size <= MAX_SERVER_FILE_DOWNLOAD_BYTES,
-    canEdit: editable,
-    canRename: true,
-    canTrash: true,
+    contentState: executableFile || (!edit.allowed && restrictedClass) ? 'protected' : large ? 'oversized' : isDirectory || !edit.allowed ? 'read-only' : 'editable',
+    reason: reason ?? (large ? 'Text editing is limited to files up to 512 KiB.' : null),
+    canRead: readable,
+    canDownload: !isDirectory && decide('download').allowed && stat.size <= MAX_SERVER_FILE_DOWNLOAD_BYTES,
+    canEdit: !isDirectory && edit.allowed && !large && !executableFile,
+    canRename: move.allowed && !executableFile,
+    canTrash: trash.allowed && !executableFile,
   }
 }
 
@@ -137,20 +126,27 @@ export class ServerFileService {
     this.recoveryRoot = join(servers.dataDirectory, 'server-file-recoveries')
   }
 
-  async list(serverId: string, path = ''): Promise<ServerFileList> {
+  async list(serverId: string, path = '', actorUserId: string): Promise<ServerFileList> {
+    const actor = this.fileActor(serverId, actorUserId, 'list')
     const root = await this.serverRoot(serverId)
     const parts = safeParts(path, true)
     const worldFolders = this.worldFolders(serverId)
+    this.check(serverId, parts, 'list', actor)
     const directory = await this.resolveExisting(root, parts, 'directory')
     const handles = await readdir(directory.absolute, { withFileTypes: true })
-    const visible = handles.filter((entry) => portableName(entry.name) !== '.mmsmanager' && !/^\.mms-file-[0-9a-f-]+\.tmp$/i.test(entry.name.normalize('NFKC')))
+    const visible = handles.filter((entry) => {
+      try {
+        const child = safeParts([...parts, entry.name].join('/'))
+        return decideFileOperation(child, 'list', actor, worldFolders).allowed
+      } catch { return false }
+    })
     const items: ServerFileEntry[] = []
     for (const entry of visible.slice(0, MAX_DIRECTORY_ENTRIES)) {
       let stat: Awaited<ReturnType<typeof lstat>>
       try { stat = await lstat(join(directory.absolute, entry.name)) } catch { continue }
       const childParts = [...parts, entry.name]
       const isDirectory = stat.isDirectory() && !stat.isSymbolicLink()
-      const state = entryState(childParts, stat, isDirectory, worldFolders)
+      const state = entryState(childParts, stat, isDirectory, worldFolders, actor)
       const kind: ServerFileEntry['kind'] = stat.isSymbolicLink() ? 'symlink' : isDirectory ? 'folder' : stat.isFile() ? 'file' : 'unsupported'
       items.push({
         name: entry.name,
@@ -170,38 +166,41 @@ export class ServerFileService {
     }
     const trashCount = this.db.select({ id: localServerFileTrash.id }).from(localServerFileTrash)
       .where(and(eq(localServerFileTrash.serverId, serverId), isNull(localServerFileTrash.restoredAt))).all().length
-    return { serverId, path: parts.join('/'), breadcrumbs, entries: items, truncated: visible.length > MAX_DIRECTORY_ENTRIES, trashCount }
+    const create = decideFileOperation([...parts, 'new-item'], 'create', actor, worldFolders)
+    const upload = decideFileOperation([...parts, 'new-item'], 'upload', actor, worldFolders)
+    return { serverId, path: parts.join('/'), breadcrumbs, entries: items, truncated: visible.length > MAX_DIRECTORY_ENTRIES,
+      trashCount: actor === 'administrator' ? trashCount : 0, canCreate: create.allowed, canUpload: upload.allowed, mutationReason: create.reason ?? upload.reason }
   }
 
-  async read(serverId: string, path: string): Promise<ServerFileRead> {
+  async read(serverId: string, path: string, actorUserId: string): Promise<ServerFileRead> {
+    const actor = this.fileActor(serverId, actorUserId, 'read')
     const root = await this.serverRoot(serverId)
     const parts = safeParts(path)
-    const reason = this.protectedReason(serverId, parts)
-    if (reason) {
-      const protectedFile = await this.resolveExisting(root, parts, 'file')
-      return { path: parts.join('/'), sizeBytes: Number(protectedFile.stat.size), modifiedAt: protectedFile.stat.mtime.toISOString(), sha256: null, text: null, contentState: 'protected', reason }
-    }
+    this.check(serverId, parts, 'read', actor)
     const file = await this.openRegular(root, parts, MAX_SERVER_FILE_TEXT_BYTES)
     const base = { path: parts.join('/'), sizeBytes: Number(file.stat.size), modifiedAt: file.stat.mtime.toISOString() }
-    if (!TEXT_EXTENSIONS.has(extname(parts.at(-1) ?? '').toLowerCase())) return { ...base, sha256: null, text: null, contentState: 'read-only', reason: 'This file type is available as a bounded download only.' }
     if (file.stat.size > MAX_SERVER_FILE_TEXT_BYTES) return { ...base, sha256: null, text: null, contentState: 'oversized', reason: 'Text editing is limited to files up to 512 KiB.' }
     const bytes = file.bytes!
     const decoded = decodeText(bytes)
     if (decoded === null) return { ...base, sha256: null, text: null, contentState: 'binary', reason: 'This file does not contain valid UTF-8 text.' }
-    return { ...base, sha256: sha256(bytes), text: decoded, contentState: 'editable', reason: null }
+    const edit = decideFileOperation(parts, 'edit', actor, this.worldFolders(serverId))
+    const textReason = textEditReason(decoded)
+    const reason = (Number(file.stat.mode) & 0o111) !== 0 ? 'Executable files cannot be changed through the file manager.' : edit.reason ?? textReason
+    return { ...base, sha256: sha256(bytes), text: decoded, contentState: reason ? 'read-only' : 'editable', reason }
   }
 
-  async download(serverId: string, path: string): Promise<{ name: string; bytes: Buffer }> {
+  async download(serverId: string, path: string, actorUserId: string): Promise<{ name: string; bytes: Buffer }> {
+    const actor = this.fileActor(serverId, actorUserId, 'download')
     const root = await this.serverRoot(serverId)
     const parts = safeParts(path)
-    const reason = this.protectedReason(serverId, parts)
-    if (reason) throw new ServerFilesError('FILE_PROTECTED', reason)
+    this.check(serverId, parts, 'download', actor)
     const file = await this.openRegular(root, parts, MAX_SERVER_FILE_DOWNLOAD_BYTES)
     if (file.stat.size > MAX_SERVER_FILE_DOWNLOAD_BYTES) throw new ServerFilesError('FILE_TOO_LARGE', 'Downloads are limited to 16 MiB per file.')
     return { name: parts.at(-1)!, bytes: file.bytes! }
   }
 
   async exportZip(serverId: string, actorUserId: string): Promise<ServerExportStream> {
+    if (this.fileActor(serverId, actorUserId, 'download') !== 'administrator') throw new ServerFilesError('FILE_PROTECTED', 'Server archives require an Administrator.')
     if (this.activeExports >= MAX_CONCURRENT_SERVER_EXPORTS) throw new ServerFilesError('SERVER_EXPORT_BUSY', 'Another server archive is already being prepared.')
     this.activeExports += 1
     let release: (() => void) | null = null
@@ -246,6 +245,7 @@ export class ServerFileService {
             if (error instanceof ServerFilesError && error.code === 'FILE_PATH_PROTECTED') { excludedEntries += 1; continue }
             throw new ServerFilesError('SERVER_EXPORT_UNSAFE_PATH', 'A server folder item has a path that cannot be safely archived.')
           }
+          if (!decideFileOperation(parts, 'read', 'administrator', this.worldFolders(serverId)).allowed) { excludedEntries += 1; continue }
           const absolutePath = join(directory, child.name)
           const stat = await lstat(absolutePath).catch(() => null)
           if (!stat) throw new ServerFilesError('SERVER_EXPORT_CHANGED', 'The server folder changed while its archive was being prepared.')
@@ -331,8 +331,8 @@ export class ServerFileService {
     return this.withMutation(serverId, async () => {
       const root = await this.serverRoot(serverId)
       const baseParts = safeParts(directoryPath, true)
-      const baseReason = this.protectedReason(serverId, baseParts)
-      if (baseReason) throw new ServerFilesError('FILE_PROTECTED', baseReason)
+      const actor = this.fileActor(serverId, actorUserId, 'upload')
+      this.check(serverId, baseParts, 'list', actor)
       const base = await this.resolveExisting(root, baseParts, 'directory')
       if (!Array.isArray(manifest.files) || !Array.isArray(manifest.directories)
         || manifest.files.length > MAX_SERVER_FILE_UPLOAD_COUNT
@@ -383,12 +383,10 @@ export class ServerFileService {
       }
       if (directoryPaths.size > MAX_SERVER_FILE_UPLOAD_DIRECTORY_COUNT) throw new ServerFilesError('FILE_BATCH_LIMIT', 'The upload exceeds the folder count limit.')
       for (const path of directoryPaths.keys()) {
-        const reason = this.protectedReason(serverId, [...baseParts, ...directoryPaths.get(path)!])
-        if (reason) throw new ServerFilesError('FILE_PROTECTED', `Folder “${path}” is protected. ${reason}`)
+        this.check(serverId, [...baseParts, ...directoryPaths.get(path)!], 'upload', actor)
       }
       for (let index = 0; index < fileParts.length; index += 1) {
-        const reason = this.protectedReason(serverId, [...baseParts, ...fileParts[index]!])
-        if (reason) throw new ServerFilesError('FILE_PROTECTED', `File “${filePaths[index]}” is protected. ${reason}`)
+        this.check(serverId, [...baseParts, ...fileParts[index]!], 'upload', actor)
       }
 
       let mountInfo: string
@@ -488,12 +486,16 @@ export class ServerFileService {
           const record: (typeof staged)[number] = { relativePath, absolutePath: target, temporaryPath: temporary, parentParts, parentStat, sizeBytes: 0 }
           staged.push(record)
           let fileBytes = 0
-          const textParts: Buffer[] | null = TEXT_EXTENSIONS.has(extension) ? [] : null
+          const worldConfig = classifyFilePath([...baseParts, ...parts], this.worldFolders(serverId)) === 'world-config'
+          const textParts: Buffer[] | null = isTextExtension(extension) || !extension || worldConfig ? [] : null
+          let header = Buffer.alloc(0)
           try {
             for await (const value of upload.stream) {
               const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value)
               fileBytes += chunk.byteLength
               totalBytes += chunk.byteLength
+              if (header.length < 8) header = Buffer.concat([header, chunk.subarray(0, 8 - header.length)])
+              if (hasExecutableHeader(header)) throw new ServerFilesError('FILE_CONTENT_REJECTED', `“${relativePath}” has an executable or archive signature. Use the dedicated workflow.`)
               if (fileBytes > MAX_SERVER_FILE_UPLOAD_BYTES) throw new ServerFilesError('FILE_TOO_LARGE', `“${relativePath}” exceeds the 64 MiB per-file limit.`)
               if (totalBytes > MAX_SERVER_FILE_UPLOAD_BATCH_BYTES) throw new ServerFilesError('FILE_BATCH_LIMIT', 'The upload exceeds the 256 MiB batch limit.')
               if (textParts) {
@@ -508,7 +510,10 @@ export class ServerFileService {
               }
             }
             if (upload.truncated()) throw new ServerFilesError('FILE_TOO_LARGE', `“${relativePath}” exceeds the 64 MiB per-file limit.`)
-            if (textParts && decodeText(Buffer.concat(textParts, fileBytes)) === null) throw new ServerFilesError('FILE_CONTENT_REJECTED', `Text file “${relativePath}” must contain valid UTF-8.`)
+            if (textParts) {
+              const decoded = decodeText(Buffer.concat(textParts, fileBytes))
+              if (decoded === null || textEditReason(decoded)) throw new ServerFilesError('FILE_CONTENT_REJECTED', `Text file “${relativePath}” must contain safe UTF-8 text.`)
+            }
             await handle.sync()
           } catch (error) {
             try { for await (const chunk of upload.stream) void chunk } catch { /* interrupted upload stream */ }
@@ -541,7 +546,7 @@ export class ServerFileService {
         this.audit(serverId, actorUserId, 'server-file-batch-uploaded', {
           directory: baseParts.join('/'), fileCount: staged.length, directoryCount: directoryPaths.size, totalBytes,
         })
-        const inventory = await this.list(serverId, baseParts.join('/'))
+        const inventory = await this.list(serverId, baseParts.join('/'), actorUserId)
         committed = true
         return inventory
       } catch (error) {
@@ -573,8 +578,8 @@ export class ServerFileService {
     return this.withMutation(serverId, async () => {
       const root = await this.serverRoot(serverId)
       const parts = safeParts(path)
-      const reason = this.protectedReason(serverId, parts)
-      if (reason) throw new ServerFilesError('FILE_PROTECTED', reason)
+      const actor = this.fileActor(serverId, actorUserId, 'create')
+      this.check(serverId, parts, 'create', actor)
       const parentParts = parts.slice(0, -1)
       const parent = await this.resolveExisting(root, parentParts, 'directory')
       const target = join(parent.absolute, parts.at(-1)!)
@@ -584,14 +589,28 @@ export class ServerFileService {
       if (kind === 'folder') await mkdir(target, { mode: 0o700 })
       else {
         const extension = extname(parts.at(-1)!).toLowerCase()
-        if (!TEXT_EXTENSIONS.has(extension)) throw new ServerFilesError('FILE_TYPE_REJECTED', 'New files must use a supported text extension such as .txt, .json or .yml.')
+        if (extension && !isTextExtension(extension)) throw new ServerFilesError('FILE_TYPE_REJECTED', 'New files must use a supported text extension or have no extension.')
         const bytes = Buffer.from(text, 'utf8')
-        if (bytes.byteLength > MAX_SERVER_FILE_TEXT_BYTES || decodeText(bytes) === null) throw new ServerFilesError('FILE_CONTENT_REJECTED', 'New text files must be valid UTF-8 and no larger than 512 KiB.')
-        const handle = await open(target, 'wx', 0o600)
-        try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
+        if (bytes.byteLength > MAX_SERVER_FILE_TEXT_BYTES || decodeText(bytes) === null || textEditReason(text)) throw new ServerFilesError('FILE_CONTENT_REJECTED', 'New text files must be valid UTF-8 and no larger than 512 KiB.')
+        const temporary = join(parent.absolute, `.mms-file-${randomUUID()}.tmp`)
+        const staged = await writeExclusiveFile(temporary, bytes, 0o600)
+        try {
+          await this.assertSameDirectory(root, parentParts, parent.stat)
+          const current = await lstat(temporary)
+          if (!current.isFile() || current.dev !== staged.dev || current.ino !== staged.ino || current.nlink !== 1) throw new ServerFilesError('FILE_CONFLICT', 'The staged file changed before creation.')
+          try { await link(temporary, target) }
+          catch (error) {
+            if (fsError(error) && error.code === 'EEXIST') throw new ServerFilesError('FILE_ALREADY_EXISTS', 'A file or folder with that name already exists.')
+            throw error
+          }
+          const published = await lstat(target)
+          if (!published.isFile() || published.dev !== staged.dev || published.ino !== staged.ino || published.nlink !== 2) {
+            throw new ServerFilesError('FILE_CONFLICT', 'The created file did not preserve the staged identity.')
+          }
+        } finally { await removeSameFile(temporary, staged) }
       }
       this.audit(serverId, actorUserId, kind === 'folder' ? 'server-folder-created' : 'server-file-created', { path: parts.join('/') })
-      return this.list(serverId, parentParts.join('/'))
+      return this.list(serverId, parentParts.join('/'), actorUserId)
     })
   }
 
@@ -613,13 +632,12 @@ export class ServerFileService {
     return this.withMutation(serverId, async () => {
       const root = await this.serverRoot(serverId)
       if (sourceParts.join('/') === destinationParts.join('/')) throw new ServerFilesError('FILE_PATH_REJECTED', 'Choose a different destination path.')
-      for (const parts of [sourceParts, destinationParts]) {
-        const reason = this.protectedReason(serverId, parts)
-        if (reason) throw new ServerFilesError('FILE_PROTECTED', reason)
-      }
+      const actor = this.fileActor(serverId, actorUserId, 'move')
+      for (const parts of [sourceParts, destinationParts]) this.check(serverId, parts, 'move', actor)
       const source = await this.resolveExisting(root, sourceParts, 'any')
       if (source.stat.isSymbolicLink() || (!source.stat.isDirectory() && !source.stat.isFile()) || (source.stat.isFile() && source.stat.nlink > 1)) throw new ServerFilesError('FILE_UNSAFE', 'Symbolic links, special files and hard-linked files cannot be moved.')
-      if (source.stat.isDirectory()) await this.assertTreeSafe(root, source.absolute, sourceParts, this.worldFolders(serverId))
+      if (source.stat.isDirectory()) await this.assertTreeSafe(root, source.absolute, sourceParts, serverId, actor, 'move', destinationParts)
+      else await this.assertMutableFile(source.absolute, source.stat)
       const destinationParentParts = destinationParts.slice(0, -1)
       const destinationParent = await this.resolveExisting(root, destinationParentParts, 'directory')
       const destination = join(destinationParent.absolute, destinationParts.at(-1)!)
@@ -631,7 +649,7 @@ export class ServerFileService {
       await this.assertSameDirectory(root, sourceParts.slice(0, -1), sourceParent.stat)
       await this.moveNoReplace(source.absolute, destination, source.stat)
       this.audit(serverId, actorUserId, action, { from: sourceParts.join('/'), to: destinationParts.join('/') })
-      return this.list(serverId, sourceParts.slice(0, -1).join('/'))
+      return this.list(serverId, sourceParts.slice(0, -1).join('/'), actorUserId)
     })
   }
 
@@ -639,11 +657,12 @@ export class ServerFileService {
     return this.withMutation(serverId, async () => {
       const root = await this.serverRoot(serverId)
       const parts = safeParts(path)
-      const reason = this.protectedReason(serverId, parts)
-      if (reason) throw new ServerFilesError('FILE_PROTECTED', reason)
+      const actor = this.fileActor(serverId, actorUserId, 'trash')
+      this.check(serverId, parts, 'trash', actor)
       const source = await this.resolveExisting(root, parts, 'any')
       if (source.stat.isSymbolicLink() || (!source.stat.isDirectory() && !source.stat.isFile()) || (source.stat.isFile() && source.stat.nlink > 1)) throw new ServerFilesError('FILE_UNSAFE', 'Symbolic links, special files and hard-linked files cannot be moved to trash.')
-      if (source.stat.isDirectory()) await this.assertTreeSafe(root, source.absolute, parts, this.worldFolders(serverId))
+      if (source.stat.isDirectory()) await this.assertTreeSafe(root, source.absolute, parts, serverId, actor, 'trash')
+      else await this.assertMutableFile(source.absolute, source.stat)
       const parentParts = parts.slice(0, -1)
       const parent = await this.resolveExisting(root, parentParts, 'directory')
       const trashId = randomUUID()
@@ -661,11 +680,12 @@ export class ServerFileService {
         try { await this.moveNoReplace(stored, source.absolute, await lstat(stored)) } catch { throw new ServerFilesError('FILE_ROLLBACK_FAILED', 'The trash ledger failed and the original path could not be restored automatically.') }
         throw error
       }
-      return { item: { id: trashId, name: parts.at(-1)!, originalPath: parts.join('/'), kind, sizeBytes, deletedAt }, inventory: await this.list(serverId, parentParts.join('/')) }
+      return { item: { id: trashId, name: parts.at(-1)!, originalPath: parts.join('/'), kind, sizeBytes, deletedAt }, inventory: await this.list(serverId, parentParts.join('/'), actorUserId) }
     })
   }
 
-  listTrash(serverId: string): ServerFileTrash[] {
+  listTrash(serverId: string, actorUserId: string): ServerFileTrash[] {
+    if (this.fileActor(serverId, actorUserId, 'restore') !== 'administrator') throw new ServerFilesError('FILE_PROTECTED', 'Trash requires an Administrator.')
     return this.db.select({ id: localServerFileTrash.id, name: localServerFileTrash.name, originalPath: localServerFileTrash.originalPath, kind: localServerFileTrash.kind, sizeBytes: localServerFileTrash.sizeBytes, deletedAt: localServerFileTrash.deletedAt })
       .from(localServerFileTrash).where(and(eq(localServerFileTrash.serverId, serverId), isNull(localServerFileTrash.restoredAt)))
       .orderBy(desc(localServerFileTrash.deletedAt)).limit(500).all()
@@ -677,14 +697,18 @@ export class ServerFileService {
       const record = this.db.select().from(localServerFileTrash).where(and(eq(localServerFileTrash.serverId, serverId), eq(localServerFileTrash.id, id), isNull(localServerFileTrash.restoredAt))).get()
       if (!record) throw new ServerFilesError('FILE_TRASH_NOT_FOUND', 'The recoverable file item was not found.')
       const parts = safeParts(record.originalPath)
-      const reason = this.protectedReason(serverId, parts)
-      if (reason) throw new ServerFilesError('FILE_PROTECTED', `This item is protected and cannot be restored through the file browser: ${reason}`)
+      const actor = this.fileActor(serverId, actorUserId, 'restore')
+      this.check(serverId, parts, 'restore', actor)
+      if (record.storedName !== record.id) throw new ServerFilesError('FILE_TRASH_UNAVAILABLE', 'The recoverable copy has an unsafe name.')
       const parentParts = parts.slice(0, -1)
       const parent = await this.resolveExisting(root, parentParts, 'directory')
       const trashDirectory = await this.ensureTrashDirectory(root)
       const stored = join(trashDirectory, record.storedName)
       const storedStat = await lstat(stored).catch(() => null)
       if (!storedStat || storedStat.isSymbolicLink() || (!storedStat.isFile() && !storedStat.isDirectory())) throw new ServerFilesError('FILE_TRASH_UNAVAILABLE', 'The recoverable copy is missing or unsafe.')
+      if (storedStat.isFile() && storedStat.nlink !== 1) throw new ServerFilesError('FILE_TRASH_UNAVAILABLE', 'The recoverable copy is linked.')
+      if (storedStat.isDirectory()) await this.assertTreeSafe(root, stored, parts, serverId, actor, 'restore')
+      else await this.assertMutableFile(stored, storedStat)
       const destination = join(parent.absolute, parts.at(-1)!)
       await this.assertNoPortableAlias(parent.absolute, parts.at(-1)!)
       if (await pathExists(destination)) throw new ServerFilesError('FILE_ALREADY_EXISTS', 'The original path is occupied. Rename or move the current item before restoring.')
@@ -698,15 +722,17 @@ export class ServerFileService {
         try { await this.moveNoReplace(destination, stored, await lstat(destination)) } catch { throw new ServerFilesError('FILE_ROLLBACK_FAILED', 'The restore ledger failed and the item could not be returned to trash automatically.') }
         throw error
       }
-      return this.list(serverId, parentParts.join('/'))
+      return this.list(serverId, parentParts.join('/'), actorUserId)
     })
   }
 
   async writeText(serverId: string, actorUserId: string, path: string, text: string, expectedSha256: string): Promise<ServerFileRead> {
-    return this.withMutation(serverId, () => this.replaceText(serverId, actorUserId, path, Buffer.from(text, 'utf8'), expectedSha256))
+    return this.withMutation(serverId, () => this.replaceText(serverId, actorUserId, path, Buffer.from(text, 'utf8'), expectedSha256), true)
   }
 
-  async listRecoveries(serverId: string, path: string): Promise<ServerFileRecovery[]> {
+  async listRecoveries(serverId: string, path: string, actorUserId: string): Promise<ServerFileRecovery[]> {
+    const actor = this.fileActor(serverId, actorUserId, 'edit')
+    this.check(serverId, safeParts(path), 'edit', actor)
     const normalized = safeParts(path).join('/')
     await this.serverRoot(serverId)
     return this.db.select({ id: localServerFileRecoveries.id, path: localServerFileRecoveries.originalPath, sizeBytes: localServerFileRecoveries.sizeBytes, sha256: localServerFileRecoveries.sha256, createdAt: localServerFileRecoveries.createdAt })
@@ -716,29 +742,37 @@ export class ServerFileService {
 
   async restoreRecovery(serverId: string, actorUserId: string, id: string, expectedCurrentSha256: string): Promise<ServerFileRead> {
     return this.withMutation(serverId, async () => {
+      const actor = this.fileActor(serverId, actorUserId, 'edit')
       await this.serverRoot(serverId)
       const row = this.db.select().from(localServerFileRecoveries).where(and(eq(localServerFileRecoveries.serverId, serverId), eq(localServerFileRecoveries.id, id))).get()
       if (!row) throw new ServerFilesError('FILE_RECOVERY_NOT_FOUND', 'The private recovery copy was not found.')
+      this.check(serverId, safeParts(row.originalPath), 'edit', actor)
       if (row.fileName !== `${row.id}.bin`) throw new ServerFilesError('FILE_RECOVERY_UNSAFE', 'The private recovery ledger contains an unsafe filename.')
       const filePath = join(this.recoveryRoot, serverId, row.fileName)
       const backup = await readPrivateFile(filePath, MAX_SERVER_FILE_TEXT_BYTES)
       if (sha256(backup.bytes) !== row.sha256) throw new ServerFilesError('FILE_RECOVERY_CHECKSUM_FAILED', 'The private recovery copy checksum does not match its ledger.')
       return this.replaceText(serverId, actorUserId, row.originalPath, backup.bytes, expectedCurrentSha256)
-    })
+    }, true)
   }
 
   private async replaceText(serverId: string, actorUserId: string, path: string, nextBytes: Buffer, expectedSha256: string): Promise<ServerFileRead> {
     const root = await this.serverRoot(serverId)
     const parts = safeParts(path)
-    const reason = this.protectedReason(serverId, parts)
-    if (reason) throw new ServerFilesError('FILE_PROTECTED', reason)
-    if (!TEXT_EXTENSIONS.has(extname(parts.at(-1) ?? '').toLowerCase()) || nextBytes.byteLength > MAX_SERVER_FILE_TEXT_BYTES || decodeText(nextBytes) === null) throw new ServerFilesError('FILE_CONTENT_REJECTED', 'Only valid UTF-8 text files up to 512 KiB can be saved.')
+    const actor = this.fileActor(serverId, actorUserId, 'edit')
+    this.check(serverId, parts, 'edit', actor)
+    const nextText = decodeText(nextBytes)
+    if (nextBytes.byteLength > MAX_SERVER_FILE_TEXT_BYTES || nextText === null || textEditReason(nextText)) throw new ServerFilesError('FILE_CONTENT_REJECTED', 'Only valid UTF-8 text files up to 512 KiB can be saved.')
     const current = await this.openRegular(root, parts, MAX_SERVER_FILE_TEXT_BYTES)
     if (current.stat.size > MAX_SERVER_FILE_TEXT_BYTES) throw new ServerFilesError('FILE_TOO_LARGE', 'Text editing is limited to files up to 512 KiB.')
+    await this.assertMutableFile(current.absolute, current.stat)
     const oldBytes = current.bytes!
     const currentHash = sha256(oldBytes)
     if (currentHash !== expectedSha256) throw new ServerFilesError('FILE_CONFLICT', 'The file changed since it was opened. Reload it before saving.')
-    if (decodeText(oldBytes) === null) throw new ServerFilesError('FILE_BINARY', 'This file does not contain valid UTF-8 text.')
+    const oldText = decodeText(oldBytes)
+    if (oldText === null) throw new ServerFilesError('FILE_BINARY', 'This file does not contain valid UTF-8 text.')
+    if (textEditReason(oldText)) throw new ServerFilesError('FILE_CONTENT_REJECTED', textEditReason(oldText)!)
+    nextBytes = Buffer.from(preserveNewlines(oldText, nextText!), 'utf8')
+    if (nextBytes.byteLength > MAX_SERVER_FILE_TEXT_BYTES) throw new ServerFilesError('FILE_TOO_LARGE', 'Text editing is limited to files up to 512 KiB.')
     const recoveryId = randomUUID()
     const createdAt = new Date(this.now()).toISOString()
     const recoveryDirectory = join(this.recoveryRoot, serverId)
@@ -766,7 +800,7 @@ export class ServerFileService {
       }
       throw error
     }
-    return this.read(serverId, parts.join('/'))
+    return this.read(serverId, parts.join('/'), actorUserId)
   }
 
   private async atomicReplace(root: string, parts: string[], bytes: Buffer, mode: number, expectedHash: string, expectedStat: Awaited<ReturnType<typeof lstat>>): Promise<void> {
@@ -778,18 +812,19 @@ export class ServerFileService {
     const parentParts = parts.slice(0, -1)
     const parent = await this.resolveExisting(root, parentParts, 'directory')
     const temporary = join(parent.absolute, `.mms-file-${randomUUID()}.tmp`)
-    const handle = await open(temporary, 'wx', (mode & 0o666) || 0o600)
-    try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
+    const staged = await writeExclusiveFile(temporary, bytes, (mode & 0o666) || 0o600)
     try {
       const finalRead = await this.openRegular(root, parts, MAX_SERVER_FILE_TEXT_BYTES)
       if (!finalRead.bytes || finalRead.stat.dev !== expectedStat.dev || finalRead.stat.ino !== expectedStat.ino || sha256(finalRead.bytes) !== expectedHash) throw new ServerFilesError('FILE_CONFLICT', 'The file changed while the replacement was staged.')
       const before = await lstat(existing.absolute)
       if (!before.isFile() || before.isSymbolicLink() || before.dev !== existing.stat.dev || before.ino !== existing.stat.ino) throw new ServerFilesError('FILE_CONFLICT', 'The file identity changed before it could be saved.')
       await this.assertSameDirectory(root, parentParts, parent.stat)
+      const currentStage = await lstat(temporary)
+      if (!currentStage.isFile() || currentStage.dev !== staged.dev || currentStage.ino !== staged.ino || currentStage.nlink !== 1) throw new ServerFilesError('FILE_CONFLICT', 'The staged file changed before replacement.')
       await rename(temporary, existing.absolute)
       const directoryHandle = await open(parent.absolute, constants.O_RDONLY)
       try { await directoryHandle.sync() } finally { await directoryHandle.close() }
-    } catch (error) { await rm(temporary, { force: true }); throw error }
+    } finally { await removeSameFile(temporary, staged) }
   }
 
   private async openRegular(root: string, parts: string[], maxBytes: number): Promise<SafeFile> {
@@ -803,9 +838,12 @@ export class ServerFileService {
       const opened = await handle.stat()
       if (!opened.isFile() || opened.dev !== file.stat.dev || opened.ino !== file.stat.ino || opened.nlink > 1) throw new ServerFilesError('FILE_CONFLICT', 'The file changed while it was being opened.')
       if (opened.size > maxBytes) return { absolute: file.absolute, stat: opened }
-      const bytes = await handle.readFile()
-      if (bytes.byteLength > maxBytes) throw new ServerFilesError('FILE_TOO_LARGE', 'The file exceeded its bounded read limit.')
-      return { absolute: file.absolute, stat: opened, bytes }
+      const bytes = await readBoundedHandle(handle, maxBytes)
+      const after = await handle.stat()
+      if (after.nlink !== 1 || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || bytes.length !== opened.size) {
+        throw new ServerFilesError('FILE_CONFLICT', 'The file changed while it was being read.')
+      }
+      return { absolute: file.absolute, stat: after, bytes }
     } finally { await handle.close() }
   }
 
@@ -814,6 +852,9 @@ export class ServerFileService {
     if (!within(root, absolute)) throw new ServerFilesError('FILE_PATH_REJECTED', 'The path leaves the managed server directory.')
     let current = root
     const rootStat = await lstat(root)
+    const mounts = parseLinuxMountInfo(await this.readMountInfo().catch(() => ''))
+    const rootMount = longestMountForPath(root, mounts)
+    if (!rootMount) throw new ServerFilesError('FILE_MOUNT_CHECK_UNAVAILABLE', 'Filesystem boundaries could not be verified.')
     let stat = rootStat
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ServerFilesError('SERVER_DIRECTORY_UNSAFE', 'The managed server directory is unavailable or unsafe.')
     for (let index = 0; index < parts.length; index += 1) {
@@ -823,7 +864,7 @@ export class ServerFileService {
         throw error
       }
       if (stat.isSymbolicLink()) throw new ServerFilesError('FILE_UNSAFE', 'Symbolic links are not followed by the file manager.')
-      if (stat.dev !== rootStat.dev) throw new ServerFilesError('FILE_UNSAFE', 'Mounted folders on another filesystem are not traversed.')
+      if (stat.dev !== rootStat.dev || longestMountForPath(current, mounts)?.mountPoint !== rootMount.mountPoint) throw new ServerFilesError('FILE_UNSAFE', 'Mounted folders are not traversed.')
       if (index < parts.length - 1 && !stat.isDirectory()) throw new ServerFilesError('FILE_NOT_DIRECTORY', 'A parent path segment is not a directory.')
     }
     if (expected === 'file' && !stat.isFile()) throw new ServerFilesError('FILE_NOT_REGULAR', 'The requested path is not a regular file.')
@@ -878,7 +919,7 @@ export class ServerFileService {
   }
 
   private async serverRoot(serverId: string): Promise<string> {
-    const server = this.db.select().from(localServers).where(eq(localServers.id, serverId)).get()
+    const server = this.db.select().from(localServers).where(and(eq(localServers.id, serverId), isNull(localServers.removedAt))).get()
     if (!server) throw new ServerFilesError('SERVER_NOT_FOUND', 'The registered server was not found.')
     if (server.source !== 'created' || !server.managed) throw new ServerFilesError('SERVER_NOT_PANEL_MANAGED', 'Imported folders remain read only in the server file manager.')
     const root = await realpath(this.servers.managedRoot)
@@ -903,8 +944,20 @@ export class ServerFileService {
     return names
   }
 
-  private protectedReason(serverId: string, parts: string[]): string | null {
-    return protectedReason(parts, this.worldFolders(serverId))
+  private fileActor(serverId: string, userId: string, operation: FileOperation): FileActor {
+    const account = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, userId)).get()
+    if (!account?.enabled) throw new ServerFilesError('FILE_PROTECTED', 'File access is unavailable.')
+    const permissions = new ServerAccessService(this.db).permissions(serverId, userId)
+    const viewing = ['list', 'read', 'download'].includes(operation)
+    if (!permissions.viewServer || !permissions.viewFiles || (!viewing && !permissions.manageFiles)) {
+      throw new ServerFilesError('FILE_PROTECTED', 'This file operation is not granted.')
+    }
+    return account.role
+  }
+
+  private check(serverId: string, parts: string[], operation: FileOperation, actor: FileActor): void {
+    const decision = decideFileOperation(parts, operation, actor, this.worldFolders(serverId))
+    if (!decision.allowed) throw new ServerFilesError('FILE_PROTECTED', decision.reason ?? 'This file operation is protected.')
   }
 
   private async assertNoPortableAlias(parent: string, name: string): Promise<void> {
@@ -945,33 +998,55 @@ export class ServerFileService {
     return current
   }
 
-  private async assertTreeSafe(root: string, directory: string, parts: string[], worldFolders: ReadonlySet<string>): Promise<void> {
+  private async assertMutableFile(path: string, stat: Awaited<ReturnType<typeof lstat>>): Promise<void> {
+    if (!stat.isFile() || stat.nlink !== 1 || (Number(stat.mode) & 0o111) !== 0) {
+      throw new ServerFilesError('FILE_PROTECTED', 'Executable or linked files cannot be changed through the file manager.')
+    }
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    try {
+      const current = await handle.stat()
+      if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino || current.nlink !== 1 || (Number(current.mode) & 0o111) !== 0) {
+        throw new ServerFilesError('FILE_CONFLICT', 'The file changed during the operation.')
+      }
+      const header = Buffer.alloc(8)
+      const { bytesRead } = await handle.read(header, 0, header.length, 0)
+      if (hasExecutableHeader(header.subarray(0, bytesRead))) throw new ServerFilesError('FILE_PROTECTED', 'Executable or archive files cannot be changed through the file manager.')
+    } finally { await handle.close() }
+  }
+
+  private async assertTreeSafe(root: string, directory: string, parts: string[], serverId: string, actor: FileActor, operation: 'move' | 'trash' | 'restore', destination?: string[]): Promise<void> {
     let inspected = 0
     const rootDevice = (await lstat(root)).dev
+    const rootMount = longestMountForPath(root, parseLinuxMountInfo(await this.readMountInfo()))
+    if (!rootMount) throw new ServerFilesError('FILE_MOUNT_CHECK_UNAVAILABLE', 'Filesystem boundaries could not be verified.')
     const visit = async (current: string, pathParts: string[], depth: number): Promise<void> => {
       if (depth > 32) throw new ServerFilesError('FILE_TREE_LIMIT', 'Folder operations are limited to 32 nested levels.')
       for (const entry of await readdir(current, { withFileTypes: true })) {
-        inspected += 1
-        if (inspected > 20_000) throw new ServerFilesError('FILE_TREE_LIMIT', 'Folder operations are limited to 20,000 entries.')
-        const childParts = [...pathParts, entry.name]
-        if (childParts.some((part) => part.toLowerCase() === '.mmsmanager')) throw new ServerFilesError('FILE_PROTECTED', 'MMSManager private folders cannot be moved as part of another folder.')
-        const reason = protectedReason(childParts, worldFolders)
-        if (reason) throw new ServerFilesError('FILE_PROTECTED', `This folder contains protected content: ${reason}`)
+        if (++inspected > 20_000) throw new ServerFilesError('FILE_TREE_LIMIT', 'Folder operations are limited to 20,000 entries.')
+        const childParts = safeParts([...pathParts, entry.name].join('/'))
+        this.check(serverId, childParts, operation, actor)
+        if (destination) this.check(serverId, [...destination, ...childParts.slice(parts.length)], operation, actor)
         const child = join(current, entry.name)
         const stat = await lstat(child)
-        if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()) || (stat.isFile() && stat.nlink > 1) || stat.dev !== rootDevice) {
+        const mount = longestMountForPath(child, parseLinuxMountInfo(await this.readMountInfo()))
+        if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()) || (stat.isFile() && stat.nlink > 1) || stat.dev !== rootDevice || mount?.mountPoint !== rootMount.mountPoint) {
           throw new ServerFilesError('FILE_UNSAFE', 'Folder operations do not follow symbolic links, special files, hard links or mounted filesystems.')
         }
         if (stat.isDirectory()) await visit(child, childParts, depth + 1)
+        else await this.assertMutableFile(child, stat)
       }
     }
     await visit(directory, parts, 0)
   }
 
-  private async withMutation<T>(serverId: string, operation: () => Promise<T>): Promise<T> {
+  private async withMutation<T>(serverId: string, operation: () => Promise<T>, allowRunning = false): Promise<T> {
     if (this.mutations.has(serverId)) throw new ServerFilesError('SERVER_FILE_BUSY', 'Another file operation is already in progress.')
     this.mutations.add(serverId)
-    try { return await this.processes.withServerFileMutation(serverId, operation) }
+    try {
+      return allowRunning
+        ? await this.processes.withServerFileMutation(serverId, operation)
+        : await this.processes.withStoppedServerOperation(serverId, operation)
+    }
     catch (error) {
       if (error instanceof Error && 'code' in error && typeof error.code === 'string' && error.code.startsWith('SERVER_')) throw new ServerFilesError(error.code, error.message)
       throw error
@@ -989,9 +1064,48 @@ export class ServerFileService {
 function decodeText(bytes: Buffer): string | null {
   if (bytes.includes(0)) return null
   try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
     return containsDisallowedTextControl(text) ? null : text
   } catch { return null }
+}
+
+async function readBoundedHandle(handle: Awaited<ReturnType<typeof open>>, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let total = 0
+  while (total <= maxBytes) {
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1 - total))
+    const { bytesRead } = await handle.read(chunk)
+    if (!bytesRead) return Buffer.concat(chunks, total)
+    chunks.push(chunk.subarray(0, bytesRead))
+    total += bytesRead
+  }
+  throw new ServerFilesError('FILE_TOO_LARGE', 'The file exceeded its bounded read limit.')
+}
+
+function hasExecutableHeader(bytes: Buffer): boolean {
+  const magic = bytes.subarray(0, 4).toString('hex')
+  return bytes.subarray(0, 2).equals(Buffer.from('#!')) || bytes.subarray(0, 2).equals(Buffer.from('MZ'))
+    || ['7f454c46', '0061736d', '504b0304', 'feedface', 'feedfacf', 'cefaedfe', 'cffaedfe', 'cafebabe', 'bebafeca'].includes(magic)
+}
+
+function isTextExtension(extension: string): boolean {
+  return TEXT_EXTENSIONS.has(extension) || ['.properties', '.snbt', '.json5', '.conf', '.config'].includes(extension)
+}
+
+function newlineKinds(text: string): Set<string> {
+  return new Set(text.match(/\r\n|\r|\n/g) ?? [])
+}
+
+function textEditReason(text: string): string | null {
+  if (text.replace(/^\uFEFF/, '').startsWith('#!')) return 'Executable scripts cannot be edited through the file manager.'
+  if (newlineKinds(text).size > 1) return 'Files with mixed line endings are read only to preserve their format.'
+  return null
+}
+
+function preserveNewlines(original: string, next: string): string {
+  const style = [...newlineKinds(original)][0]
+  const text = original.startsWith('\uFEFF') && !next.startsWith('\uFEFF') ? `\uFEFF${next}` : next
+  return style ? text.replace(/\r\n|\r|\n/g, style) : text
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -999,19 +1113,43 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 async function writePrivateFile(path: string, bytes: Buffer): Promise<void> {
-  const handle = await open(path, 'wx', 0o600)
-  try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
+  await writeExclusiveFile(path, bytes, 0o600)
+}
+
+async function writeExclusiveFile(path: string, bytes: Buffer, mode: number): Promise<Awaited<ReturnType<typeof lstat>>> {
+  const handle = await open(path, 'wx', mode)
+  let stat: Awaited<ReturnType<typeof lstat>> | null = null
+  try {
+    try {
+      stat = await handle.stat()
+      await handle.writeFile(bytes)
+      await handle.sync()
+    } finally { await handle.close() }
+    return stat
+  } catch (error) {
+    if (stat) await removeSameFile(path, stat)
+    throw error
+  }
+}
+
+async function removeSameFile(path: string, expected: Awaited<ReturnType<typeof lstat>>): Promise<void> {
+  try {
+    const current = await lstat(path)
+    if (current.isFile() && current.dev === expected.dev && current.ino === expected.ino) await unlink(path)
+  } catch { /* leave missing or changed paths untouched */ }
 }
 
 async function readPrivateFile(path: string, maxBytes: number): Promise<{ bytes: Buffer }> {
+  if (await realpath(dirname(path)).catch(() => '') !== resolve(dirname(path))) throw new ServerFilesError('FILE_RECOVERY_UNSAFE', 'The private recovery directory is unsafe.')
   const stat = await lstat(path).catch(() => null)
   if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink > 1 || stat.size > maxBytes) throw new ServerFilesError('FILE_RECOVERY_UNSAFE', 'The private recovery copy is missing, linked, or too large.')
   const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
     const opened = await handle.stat()
     if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) throw new ServerFilesError('FILE_RECOVERY_UNSAFE', 'The private recovery copy changed while it was opened.')
-    const bytes = await handle.readFile()
-    if (bytes.byteLength > maxBytes) throw new ServerFilesError('FILE_RECOVERY_UNSAFE', 'The private recovery copy exceeded its size limit.')
+    const bytes = await readBoundedHandle(handle, maxBytes)
+    const after = await handle.stat()
+    if (after.nlink !== 1 || after.size !== opened.size || bytes.length !== opened.size || after.mtimeMs !== opened.mtimeMs) throw new ServerFilesError('FILE_RECOVERY_UNSAFE', 'The private recovery copy changed while being read.')
     return { bytes }
   } finally { await handle.close() }
 }

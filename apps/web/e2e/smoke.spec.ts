@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
@@ -371,29 +373,29 @@ async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides:
   const uploadRequests: Array<{ path: string; body: string }> = []
   const renameRequests: Array<{ path: string; newName: string }> = []
   const moveRequests: Array<{ sourcePath: string; destinationDirectory: string }> = []
-  const safeFileEntry = (name: string, path: string) => ({ name, path, kind: 'file' as const, sizeBytes: fileText.length, modifiedAt: now, contentState: 'editable' as const, reason: null, canDownload: true, canEdit: true, canRename: true, canTrash: true })
+  const safeFileEntry = (name: string, path: string) => ({ name, path, kind: 'file' as const, sizeBytes: fileText.length, modifiedAt: now, contentState: 'editable' as const, reason: null, canRead: true, canDownload: true, canEdit: true, canRename: true, canTrash: true })
   const fileInventory = (path: string) => ({
     serverId, path, breadcrumbs: path.split('/').filter(Boolean).map((name, index, parts) => ({ name, path: parts.slice(0, index + 1).join('/') })),
     entries: path === '' ? [
-      { name: 'config', path: 'config', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canDownload: false, canEdit: false, canRename: true, canTrash: true },
-      { name: 'server.properties', path: 'server.properties', kind: 'file', sizeBytes: 180, modifiedAt: now, contentState: 'protected', reason: 'Use the typed Properties editor for this configuration file.', canDownload: false, canEdit: false, canRename: false, canTrash: false },
-      { name: 'versions', path: 'versions', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canDownload: false, canEdit: false, canRename: false, canTrash: false },
-      { name: 'libraries', path: 'libraries', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canDownload: false, canEdit: false, canRename: false, canTrash: false },
-      { name: '.fabric', path: '.fabric', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canDownload: false, canEdit: false, canRename: false, canTrash: false },
-      { name: 'user_jvm_args.txt', path: 'user_jvm_args.txt', kind: 'file', sizeBytes: 12, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canDownload: false, canEdit: false, canRename: false, canTrash: false },
+      { name: 'config', path: 'config', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canRead: false, canDownload: false, canEdit: false, canRename: true, canTrash: true },
+      { name: 'server.properties', path: 'server.properties', kind: 'file', sizeBytes: 180, modifiedAt: now, contentState: 'protected', reason: 'Use the typed Properties editor for this configuration file.', canRead: false, canDownload: false, canEdit: false, canRename: false, canTrash: false },
+      { name: 'versions', path: 'versions', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canRead: false, canDownload: false, canEdit: false, canRename: false, canTrash: false },
+      { name: 'libraries', path: 'libraries', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canRead: false, canDownload: false, canEdit: false, canRename: false, canTrash: false },
+      { name: '.fabric', path: '.fabric', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canRead: false, canDownload: false, canEdit: false, canRename: false, canTrash: false },
+      { name: 'user_jvm_args.txt', path: 'user_jvm_args.txt', kind: 'file', sizeBytes: 12, modifiedAt: now, contentState: 'protected', reason: 'Minecraft runtime files and loader metadata are protected from generic file operations.', canRead: false, canDownload: false, canEdit: false, canRename: false, canTrash: false },
       ...(fileParent === '' && filePresent ? [safeFileEntry(fileName, fileName)] : []),
-      ...Array.from(uploadedPaths).filter((entry) => !entry.includes('/')).map((entry) => ({ name: entry, path: entry, kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canDownload: false, canEdit: false, canRename: true, canTrash: true })),
+      ...Array.from(uploadedPaths).filter((entry) => !entry.includes('/')).map((entry) => ({ name: entry, path: entry, kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canRead: false, canDownload: false, canEdit: false, canRename: true, canTrash: true })),
     ] : [
       ...(filePresent && path === fileParent ? [safeFileEntry(fileName, `${fileParent ? `${fileParent}/` : ''}${fileName}`)] : []),
-      ...(folderCreated ? [{ name: 'notes', path: 'config/notes', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canDownload: false, canEdit: false, canRename: true, canTrash: true }] : []),
+      ...(folderCreated ? [{ name: 'notes', path: 'config/notes', kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canRead: false, canDownload: false, canEdit: false, canRename: true, canTrash: true }] : []),
       ...Array.from(uploadedPaths).filter((entry) => entry.startsWith(`${path}/`) && !entry.slice(path.length + 1).includes('/')).map((entry) => {
         const name = entry.slice(path.length + 1)
         return uploadedPaths.has(`${entry}/`) || Array.from(uploadedPaths).some((other) => other.startsWith(`${entry}/`))
-          ? { name, path: entry, kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canDownload: false, canEdit: false, canRename: true, canTrash: true }
+          ? { name, path: entry, kind: 'folder', sizeBytes: null, modifiedAt: now, contentState: 'read-only', reason: null, canRead: false, canDownload: false, canEdit: false, canRename: true, canTrash: true }
           : safeFileEntry(name, entry)
       }),
     ],
-    truncated: false, trashCount: fileTrash.length,
+    truncated: false, trashCount: fileTrash.length, canCreate: true, canUpload: true, mutationReason: null,
   })
   await page.route(`**/api/v1/admin/servers/${serverId}/files**`, async (route) => {
     const request = route.request()
@@ -1154,7 +1156,7 @@ test('R8 administrators can grant server permissions with dependent access enabl
   const backupsGroup = page.getByRole('checkbox', { name: 'Backups' })
   await expect(backupsGroup).not.toBeChecked()
   await page.getByRole('button', { name: 'Advanced' }).click()
-  const viewBackups = page.getByRole('checkbox', { name: /View and download backups/ })
+  const viewBackups = page.getByRole('checkbox', { name: /View backup inventory/ })
   const createBackups = page.getByRole('checkbox', { name: /Create backups/ })
   await createBackups.check()
   await expect(viewBackups).toBeChecked()
@@ -1594,7 +1596,7 @@ test('local Paper plugin inventory uploads and disables only acknowledged files'
 test('managed files edit with recovery, trash and restore at desktop and mobile widths', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await signIn(page)
-  const fixture = await mockLocalServer(page)
+  const fixture = await mockLocalServer(page, 'stopped')
   const { serverId } = fixture
   await page.goto(`/servers/${serverId}/files`)
   await expect(page.locator('.local-files-card h3', { hasText: 'Files' })).toBeVisible()
@@ -1614,7 +1616,7 @@ test('managed files edit with recovery, trash and restore at desktop and mobile 
   await expect(editor.getByText('Private recovery copies')).toBeVisible()
   await page.once('dialog', (confirm) => void confirm.accept())
   await editor.getByRole('button', { name: 'Restore', exact: true }).click()
-  await expect(editor.getByRole('textbox', { name: 'Text file contents' })).toHaveValue('Fixture notes from the managed server.\n')
+  await expect(editor.getByRole('textbox', { name: 'Text file contents' })).toHaveText('Fixture notes from the managed server.')
   await editor.getByRole('button', { name: 'Close' }).click()
 
   await page.once('dialog', (confirm) => void confirm.accept())
@@ -1676,7 +1678,7 @@ test('managed files edit with recovery, trash and restore at desktop and mobile 
 test('managed files upload multiple files and preserve selected folder hierarchy', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await signIn(page)
-  const fixture = await mockLocalServer(page)
+  const fixture = await mockLocalServer(page, 'stopped')
   await page.goto(`/servers/${fixture.serverId}/files`)
   await page.getByRole('button', { name: 'config', exact: true }).click()
 
@@ -2862,8 +2864,8 @@ test('administrator reviews a Russian warning before streaming a stopped server 
   await expect(exportButton).toBeVisible()
   await exportButton.click()
   const dialog = page.getByRole('dialog', { name: 'Подготовить архив сервера' })
-  await expect(dialog.getByText(/пароли или личные данные/)).toBeVisible()
-  await expect(dialog.getByText(/База панели, сеансы, секреты приложения/)).toBeVisible()
+  await expect(dialog.getByText(/данные миров, игроков и пользовательские настройки/)).toBeVisible()
+  await expect(dialog.getByText(/Закрытые файлы, отдельные настройки/)).toBeVisible()
   await page.screenshot({ path: screenshotPath('focused-server-export-ru-desktop.png'), fullPage: true, animations: 'disabled' })
   await page.setViewportSize({ width: 390, height: 844 })
   await expectNoHorizontalOverflow(page, 'Russian server export warning at 390px')
@@ -2971,4 +2973,108 @@ test('backup management handles selection, policies, archived copies and Russian
   await page.goto('/backups')
   await expect(page.getByText('Administrator access required')).toBeVisible()
   await expect(page.getByText('Archived fixture')).toHaveCount(0)
+})
+
+test('real file policy opens nested configuration and keeps Member views read only', async ({ page }) => {
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  const root = process.env['MMSMANAGER_SERVER_ROOT']!
+  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  const serverId = randomUUID()
+  const directory = join(root, `file-policy-fixture-${serverId}`)
+  const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
+  db.exec('PRAGMA foreign_keys = ON')
+  let memberId: string | null = null
+  let signedOut = false
+  try {
+    mkdirSync(join(directory, 'Custom World', 'serverconfig'), { recursive: true })
+    mkdirSync(join(directory, 'config'), { recursive: true })
+    writeFileSync(join(directory, 'server.properties'), 'level-name=Custom World\nserver-port=25565\n')
+    writeFileSync(join(directory, 'Custom World', 'serverconfig', 'fixture.toml'), 'enabled = true\n')
+    writeFileSync(join(directory, 'config', 'public.toml'), 'visible = true\n')
+    writeFileSync(join(directory, 'config', '.env'), 'FIXTURE_SECRET=hidden\n')
+    const at = new Date().toISOString()
+    db.prepare(`INSERT INTO local_servers (id, name, directory, source, software, version, min_memory_mb, max_memory_mb, eula, managed, world_folders, created_at, updated_at)
+      VALUES (?, ?, ?, 'created', 'fabric', '1.21.4', 512, 1024, 'accepted', 1, ?, ?, ?)`)
+      .run(serverId, 'File policy fixture', directory, JSON.stringify(['Custom World']), at, at)
+    db.prepare('INSERT INTO local_server_runtime (server_id, status, updated_at, restart_required) VALUES (?, ?, ?, 0)').run(serverId, 'stopped', at)
+    await signIn(page)
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.goto(`/servers/${serverId}/files`)
+    await page.getByRole('button', { name: 'Custom World', exact: true }).click()
+    await page.getByRole('button', { name: 'serverconfig', exact: true }).click()
+    await page.getByRole('button', { name: 'fixture.toml', exact: true }).click()
+    const editor = page.getByRole('dialog', { name: /Edit .*fixture.toml/ })
+    await expect(editor.getByRole('textbox', { name: 'Text file contents' })).toBeVisible()
+    await expect(editor.locator('.cm-lineNumbers')).toBeVisible()
+    await editor.getByRole('button', { name: 'Find in file' }).click()
+    await expect(editor.locator('.cm-search')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await editor.getByRole('textbox', { name: 'Text file contents' }).fill('enabled = false\n')
+    await editor.getByRole('button', { name: 'Save text' }).click()
+    await expect(editor.getByText('Private recovery copies')).toBeVisible()
+    expect(readFileSync(join(directory, 'Custom World', 'serverconfig', 'fixture.toml'), 'utf8')).toBe('enabled = false\n')
+    await page.screenshot({ path: screenshotPath('file-policy-editor-desktop.png'), fullPage: true })
+    await editor.getByRole('textbox', { name: 'Text file contents' }).fill('unsaved = true\n')
+    writeFileSync(join(directory, 'Custom World', 'serverconfig', 'fixture.toml'), 'external = true\n')
+    await editor.getByRole('button', { name: 'Save text' }).click()
+    await expect(editor.getByRole('button', { name: 'Copy unsaved text' })).toBeVisible()
+    await page.once('dialog', (dialog) => void dialog.accept())
+    await editor.getByRole('button', { name: 'Reload file' }).click()
+    await expect(editor.getByRole('textbox', { name: 'Text file contents' })).toHaveText('external = true')
+    await editor.getByRole('button', { name: 'Close' }).click()
+
+    const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'mmsmanager_csrf')?.value
+    if (!csrf) throw new Error('Missing fixture CSRF token.')
+    const password = 'Disposable file member password 84!'
+    const username = `file-${serverId.slice(0, 8)}`
+    const created = await page.request.post('/api/v1/admin/users', {
+      headers: { origin: new URL(page.url()).origin, 'x-mms-csrf': decodeURIComponent(csrf) }, data: { username, displayName: 'File Member', password, role: 'member' },
+    })
+    expect(created.status()).toBe(201)
+    memberId = (await created.json() as { user: { id: string } }).user.id
+    await page.goto(`/servers/${serverId}/access`)
+    await page.getByLabel('Choose member account').selectOption(memberId)
+    await page.getByRole('button', { name: 'Advanced' }).click()
+    await expect(page.getByText('File changes require an Administrator.')).toBeVisible()
+    await page.screenshot({ path: screenshotPath('file-policy-access-desktop.png'), fullPage: true })
+    await page.getByLabel('View and download server files').check()
+    await page.getByRole('button', { name: 'Save permissions' }).click()
+    await expect(page.getByText('Permissions saved and active immediately.')).toBeVisible()
+    await signOut(page); signedOut = true
+    await signIn(page, username, password)
+    await page.goto(`/servers/${serverId}/files`)
+    await expect(page.getByRole('button', { name: 'Custom World', exact: true })).toHaveCount(0)
+    await page.getByRole('button', { name: 'config', exact: true }).click()
+    await page.getByRole('button', { name: 'public.toml', exact: true }).click()
+    const readOnly = page.getByRole('dialog', { name: /View .*public.toml/ })
+    await expect(readOnly.getByRole('textbox', { name: 'Text file contents' })).toBeVisible()
+    await expect(readOnly.getByRole('button', { name: 'Save text' })).toHaveCount(0)
+    await readOnly.getByRole('button', { name: 'Close' }).click()
+    await signOut(page); signedOut = false
+    await signIn(page)
+
+    const csrfAgain = (await page.context().cookies()).find((cookie) => cookie.name === 'mmsmanager_csrf')?.value
+    const language = await page.request.patch('/api/v1/profile/preferences', { headers: { origin: new URL(page.url()).origin, 'x-mms-csrf': decodeURIComponent(csrfAgain ?? '') }, data: { language: 'ru' } })
+    expect(language.status()).toBe(200)
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`/servers/${serverId}/files`)
+    await page.getByRole('button', { name: 'Custom World', exact: true }).click()
+    await page.getByRole('button', { name: 'serverconfig', exact: true }).click()
+    await page.getByRole('button', { name: 'fixture.toml', exact: true }).click()
+    await expect(page.getByRole('dialog').getByRole('textbox', { name: 'Содержимое текстового файла' })).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'Russian file editor mobile')
+    await page.screenshot({ path: screenshotPath('file-policy-editor-russian-mobile.png'), fullPage: true, animations: 'disabled' })
+    await page.getByRole('dialog').getByRole('button', { name: 'Закрыть' }).click()
+    await page.goto(`/servers/${serverId}/access`)
+    await page.locator('.access-editor-toolbar select').selectOption(memberId)
+    await page.locator('.access-mode-switch button').last().click()
+    await expectNoHorizontalOverflow(page, 'Russian file access mobile')
+    await page.screenshot({ path: screenshotPath('file-policy-access-russian-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally {
+    if (signedOut) { await signOut(page).catch(() => undefined); await signIn(page).catch(() => undefined) }
+    db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)
+    if (memberId) db.prepare('DELETE FROM users WHERE id = ?').run(memberId)
+    db.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
 })

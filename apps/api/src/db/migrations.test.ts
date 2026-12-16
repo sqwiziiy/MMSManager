@@ -215,4 +215,34 @@ describe('additive database migrations', () => {
     expect(opened.db.select().from(localServerAutomationJobs).all()).toHaveLength(1)
     expect(opened.db.select().from(localServerRestartSchedules).all()).toHaveLength(0)
   })
+  it('revokes legacy executable and file mutation grants without expanding access', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'mmsmanager-trusted-access-'))
+    const oldMigrations = join(directory, 'before-trusted-management')
+    await mkdir(join(oldMigrations, 'meta'), { recursive: true })
+    const source = fileURLToPath(new URL('../../drizzle/', import.meta.url))
+    const journal = JSON.parse(await readFile(join(source, 'meta', '_journal.json'), 'utf8')) as { version: string; dialect: string; entries: Array<{ idx: number; version: string; when: number; tag: string; breakpoints: boolean }> }
+    const entries = journal.entries.filter((entry) => entry.idx <= 28)
+    for (const entry of entries) await copyFile(join(source, `${entry.tag}.sql`), join(oldMigrations, `${entry.tag}.sql`))
+    await writeFile(join(oldMigrations, 'meta', '_journal.json'), JSON.stringify({ version: journal.version, dialect: journal.dialect, entries }))
+    const path = join(directory, 'state.sqlite')
+    opened = await openDatabase({ path, migrationsFolder: oldMigrations })
+    const admin = randomUUID(), member = randomUUID(), server = randomUUID()
+    const at = '2026-12-16T12:00:00.000Z'
+    await opened.db.insert(users).values([
+      { id: admin, username: 'admin', usernameKey: 'admin', displayName: 'Admin', role: 'administrator', passwordHash: 'fixture', createdAt: at, updatedAt: at, passwordChangedAt: at },
+      { id: member, username: 'member', usernameKey: 'member', displayName: 'Member', role: 'member', passwordHash: 'fixture', createdAt: at, updatedAt: at, passwordChangedAt: at },
+    ]).run()
+    await opened.db.insert(localServers).values({ id: server, name: 'Fixture', directory: '/fixture/server', source: 'created', software: 'vanilla', minMemoryMb: 512, maxMemoryMb: 1024, eula: 'unknown', managed: true, worldFolders: '[]', createdBy: admin, createdAt: at, updatedAt: at }).run()
+    await opened.db.insert(serverAccessGrants).values({ serverId: server, userId: member, viewServer: true, viewFiles: true, manageFiles: true, viewMods: true, manageMods: true, viewSettings: true, manageSettings: true, createdAt: at, updatedAt: at }).run()
+    opened.native.close(); opened = null
+    opened = await openDatabase({ path })
+    expect(opened.db.select().from(serverAccessGrants).where(eq(serverAccessGrants.userId, member)).get()).toMatchObject({
+      viewServer: true, viewFiles: true, manageFiles: false, viewMods: true, manageMods: false, manageSettings: true,
+    })
+    expect(opened.native.prepare("SELECT action, detail FROM local_server_events WHERE server_id = ? AND action = 'server-access-trusted-management-revoked'").all(server)).toEqual([
+      { action: 'server-access-trusted-management-revoked', detail: JSON.stringify({ memberUserId: member, manageFiles: 1, manageMods: 1 }) },
+    ])
+    expect(opened.native.pragma('integrity_check', { simple: true })).toBe('ok')
+  })
+
 })

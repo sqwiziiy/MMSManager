@@ -161,8 +161,8 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
               {backup.deletionPending && <Badge tone="warn">{translateText('Deletion pending', currentLocale())}</Badge>}
               <Badge tone={backup.kind === 'manual' ? 'good' : 'neutral'}>{translateText(backup.kind === 'manual' ? 'Manual' : 'Pre-restore safety', currentLocale())}</Badge>
               <div className="local-backup-row-actions">
-                <Button className="local-row-icon-action" icon={ArrowDownToLine} title={translateText('Download', currentLocale())} aria-label={`${translateText('Download', currentLocale())} ${serverName}`} disabled={busy || backup.deletionPending} onClick={() => void download(backup)} />
-                <Button className="local-row-icon-action" icon={RotateCcw} title={translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} aria-label={`${translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} ${serverName}`} disabled={busy || backup.deletionPending} onClick={() => void openPreview(backup.id)} />
+                {isAdmin && <><Button className="local-row-icon-action" icon={ArrowDownToLine} title={translateText('Download', currentLocale())} aria-label={`${translateText('Download', currentLocale())} ${serverName}`} disabled={busy || backup.deletionPending} onClick={() => void download(backup)} />
+                <Button className="local-row-icon-action" icon={RotateCcw} title={translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} aria-label={`${translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} ${serverName}`} disabled={busy || backup.deletionPending} onClick={() => void openPreview(backup.id)} /></>}
               </div>
             </article>)}
             {truncated && <p className="data-note">Showing the 500 most recent snapshots. Storage usage includes all retained backups.</p>}
