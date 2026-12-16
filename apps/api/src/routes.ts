@@ -8,6 +8,10 @@ import { createReadStream } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 import {
+  FILE_LIMIT_HARD_CAPS,
+  fileLimitsSchema,
+  worldRenameRequestSchema,
+  worldRenameResultSchema,
   adminUsersSchema,
   auditRecordsSchema,
   activityQuerySchema,
@@ -40,6 +44,10 @@ import {
   serverAccessAdminResultSchema,
   serverAccessSelfResultSchema,
   serverAccessUpdateSchema,
+  serverFileAccessSchema,
+  serverFileAccessUpdateSchema,
+  serverFileAccessQuerySchema,
+  serverFileAccessUserParamsSchema,
   serverCommandSchema,
   serverConsoleQuerySchema,
   serverConsoleResponseSchema,
@@ -147,6 +155,8 @@ import { AuthFailure, AuthService } from './auth/service.js'
 import type { SessionPrincipal } from './auth/service.js'
 import { AvatarStore, InvalidAvatarError, MAX_AVATAR_BYTES } from './auth/avatar-store.js'
 import { ServerAccessError, ServerAccessService } from './auth/server-access.js'
+import { FileAccessError, ServerFileAccessService } from './auth/file-access.js'
+import { FileLimitsError, FileLimitsService } from './servers/file-limits.js'
 import type { ServerCapability } from './auth/server-access.js'
 import { JavaRuntimeError, JavaRuntimeRegistry } from './servers/java.js'
 import { ServerInventoryError, ServerRegistry } from './servers/registry.js'
@@ -156,11 +166,12 @@ import { ServerPropertiesError, ServerPropertiesManager } from './servers/proper
 import { ServerStatusError, ServerStatusService } from './servers/status.js'
 import { MAX_MOD_JAR_BYTES, ServerModsError, ServerModsService } from './servers/mods.js'
 import {
-  MAX_SERVER_FILE_UPLOAD_BATCH_BYTES, MAX_SERVER_FILE_UPLOAD_BYTES, MAX_SERVER_FILE_UPLOAD_COUNT,
+  MAX_SERVER_FILE_UPLOAD_COUNT,
   MAX_SERVER_FILE_UPLOAD_DIRECTORY_COUNT, MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES, ServerFileService,
   ServerFilesError, type ServerFileUploadManifest,
 } from './servers/files.js'
 import { ServerWorldService, ServerWorldsError } from './servers/worlds.js'
+import { ServerWorldOperations, WorldOperationError } from './servers/world-operations.js'
 import { ServerHistoryService } from './servers/history.js'
 import { backupPolicySchema, backupPolicyPreviewSchema, backupDeleteRequestSchema, backupInventorySchema, backupInventoryQuerySchema } from '@mmsmanager/shared'
 import { ServerBackupError, ServerBackupService } from './servers/backups.js'
@@ -313,13 +324,17 @@ export async function createApiApp(options: {
   await processes.prepare()
   const runtimeSettings = new ServerRuntimeSettingsService(options.db, options.servers, processes, options.javaRuntimes, options.now)
   const serverAccess = new ServerAccessService(options.db, options.now)
-  const properties = new ServerPropertiesManager(options.db, options.servers, options.now)
+  const fileAccess = new ServerFileAccessService(options.db, options.now, options.servers.managedRoot)
+  const fileLimits = new FileLimitsService(options.db, options.now)
+  const properties = new ServerPropertiesManager(options.db, options.servers, processes, options.now)
   const serverStatus = new ServerStatusService(options.db, options.now, undefined, options.servers)
   serverStatus.configurePollInterval(options.monitoringConfig?.get().statusPollMs ?? DEFAULT_MONITORING_SETTINGS.statusPollMs)
   const mods = new ServerModsService(options.db, options.servers, processes, options.now)
   const files = new ServerFileService(options.db, options.servers, processes, options.now)
   const backups = new ServerBackupService(options.db, options.servers, processes, options.now)
   await backups.prepare()
+  const worldOperations = new ServerWorldOperations(options.db, options.servers, processes, backups, options.now)
+  await worldOperations.prepare()
   const software = new ServerSoftwareService(options.db, options.servers, processes, backups, installs, options.now)
   const removals = new ServerRemovalService(options.db, options.servers, processes, options.now)
   await removals.prepare()
@@ -453,6 +468,9 @@ export async function createApiApp(options: {
       return reply.code(status).send({ error: { code: error.code, message: error.message } })
     }
     if (error instanceof ServerAccessError) return reply.code(error.code === 'SERVER_ACCESS_NOT_FOUND' || error.code === 'ACCESS_USER_NOT_FOUND' ? 404 : 400).send({ error: { code: error.code, message: error.message } })
+    if (error instanceof FileAccessError) return reply.code(error.code === 'FILE_ACCESS_NOT_FOUND' ? 404 : error.code === 'FILE_ACCESS_FORBIDDEN' ? 403 : error.code === 'FILE_ACCESS_CONFLICT' ? 409 : 400).send({ error: { code: error.code, message: error.message } })
+    if (error instanceof FileLimitsError) return reply.code(403).send({ error: { code: error.code, message: error.message } })
+    if (error instanceof WorldOperationError) return reply.code(error.code === 'WORLD_FORBIDDEN' ? 403 : error.code === 'WORLD_NOT_FOUND' ? 404 : 409).send({ error: { code: error.code, message: error.message } })
     if (error instanceof NotificationError) return reply.code(404).send({ error: { code: error.code, message: error.message } })
     if (error instanceof ActivityFeedError) return reply.code(400).send({ error: { code: error.code, message: error.message } })
     if (error instanceof ServerTemplateError) {
@@ -488,7 +506,7 @@ export async function createApiApp(options: {
       return reply.code(status).send({ error: { code: error.code, message: error.message } })
     }
     if (error instanceof ServerPropertiesError) {
-      const status = error.code.endsWith('_NOT_FOUND') ? 404
+      const status = error.code === 'PROPERTY_ACCESS_FORBIDDEN' ? 403 : error.code.endsWith('_NOT_FOUND') ? 404
         : error.code.endsWith('_BUSY') || error.code.includes('_CONFLICT') || error.code.includes('_CHECKSUM_FAILED') || error.code.includes('_ROLLBACK_FAILED') || error.code.startsWith('ONLINE_MODE_') ? 409
           : error.code.endsWith('_UNAVAILABLE') ? 503 : 400
       return reply.code(status).send({ error: { code: error.code, message: error.message } })
@@ -804,6 +822,17 @@ export async function createApiApp(options: {
     serverAccess.update(request.principal!, params.serverId, input.userId, input.permissions)
     return serverAccessAdminResultSchema.parse({ users: serverAccess.listForAdmin(params.serverId) })
   })
+  app.get('/api/v1/admin/servers/:serverId/access/files/:userId', { preHandler: requireAdmin }, async (request) => {
+    const params = parse(serverFileAccessUserParamsSchema, request.params)
+    const query = parse(serverFileAccessQuerySchema, request.query)
+    return serverFileAccessSchema.parse(fileAccess.get(params.serverId, params.userId, query.path))
+  })
+  app.put('/api/v1/admin/servers/:serverId/access/files/:userId', { preHandler: requireAdminMutation }, async (request) => {
+    const params = parse(serverFileAccessUserParamsSchema, request.params)
+    const input = parse(serverFileAccessUpdateSchema, request.body)
+    fileAccess.update(params.serverId, params.userId, request.principal!.userId, input)
+    return serverFileAccessSchema.parse(fileAccess.get(params.serverId, params.userId, ''))
+  })
   app.post('/api/v1/admin/servers/import/inspect', { preHandler: requireAdminMutation }, async (request) => {
     const input = parse(serverImportRequestSchema, request.body)
     return serverImportPreviewSchema.parse(await options.servers.inspect(input.path))
@@ -1085,11 +1114,13 @@ export async function createApiApp(options: {
     const query = parse(serverFileReadQuerySchema, request.query)
     const download = await files.download(params.serverId, query.path, request.principal!.userId)
     reply.header('content-type', 'application/octet-stream')
-    reply.header('content-length', String(download.bytes.byteLength))
-    reply.header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(download.name)}`)
+    reply.header('content-length', String(download.sizeBytes))
+    const encodedName = encodeURIComponent(download.name).replace(/[!'()*]/g, (character) => '%' + character.charCodeAt(0).toString(16).toUpperCase())
+    reply.header('content-disposition', `attachment; filename="server-file"; filename*=UTF-8''${encodedName}`)
     reply.header('cache-control', 'private, no-store')
     reply.header('x-content-type-options', 'nosniff')
-    return reply.send(download.bytes)
+    reply.raw.once('close', () => { if (!reply.raw.writableEnded) download.cancel() })
+    return reply.send(download.stream)
   })
   app.get('/api/v1/admin/servers/:serverId/export.zip', { preHandler: requireAdmin }, async (request, reply) => {
     const params = parse(localServerIdSchema, request.params)
@@ -1105,14 +1136,14 @@ export async function createApiApp(options: {
   app.post('/api/v1/admin/servers/:serverId/files/upload', { preHandler: requireServerCapability('manageFiles', true) }, async (request, reply) => {
     const params = parse(localServerIdSchema, request.params)
     const query = parse(serverFilePathQuerySchema, request.query)
-    const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: MAX_SERVER_FILE_UPLOAD_BYTES } })
+    const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: fileLimits.get().uploadBytes } })
     if (!part) throw new InvalidRequestError('A file is required.')
     const inventory = await files.upload(params.serverId, request.principal!.userId, query.path, part.filename, part.file, () => part.file.truncated)
     return reply.code(201).send(serverFileListSchema.parse(inventory))
   })
   app.post('/api/v1/admin/servers/:serverId/files/upload-batch', {
     preHandler: requireServerCapability('manageFiles', true),
-    bodyLimit: MAX_SERVER_FILE_UPLOAD_BATCH_BYTES + MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES + 256 * 1024,
+    bodyLimit: FILE_LIMIT_HARD_CAPS.batchBytes + MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES + 256 * 1024,
   }, async (request, reply) => {
     const params = parse(localServerIdSchema, request.params)
     const query = parse(serverFilePathQuerySchema, request.query)
@@ -1122,7 +1153,7 @@ export async function createApiApp(options: {
         fields: 1,
         files: MAX_SERVER_FILE_UPLOAD_COUNT,
         parts: MAX_SERVER_FILE_UPLOAD_COUNT + 1,
-        fileSize: MAX_SERVER_FILE_UPLOAD_BYTES,
+        fileSize: fileLimits.get().uploadBytes,
         fieldSize: MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES,
       },
     })
@@ -1188,7 +1219,7 @@ export async function createApiApp(options: {
       throw error
     }
   })
-  app.post('/api/v1/admin/servers/:serverId/files/create', { preHandler: requireServerCapability('manageFiles', true) }, async (request, reply) => {
+  app.post('/api/v1/admin/servers/:serverId/files/create', { preHandler: requireServerCapability('manageFiles', true), bodyLimit: FILE_LIMIT_HARD_CAPS.textBytes * 6 + 64 * 1024 }, async (request, reply) => {
     const params = parse(localServerIdSchema, request.params)
     const input = parse(serverFileCreateSchema, request.body)
     return reply.code(201).send(serverFileListSchema.parse(await files.create(params.serverId, request.principal!.userId, input.path, input.kind, input.text ?? '')))
@@ -1218,7 +1249,7 @@ export async function createApiApp(options: {
     parse(serverFileTrashRestoreSchema, { id: params.id })
     return serverFileListSchema.parse(await files.restoreTrash(params.serverId, request.principal!.userId, params.id))
   })
-  app.put('/api/v1/admin/servers/:serverId/files', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
+  app.put('/api/v1/admin/servers/:serverId/files', { preHandler: requireServerCapability('manageFiles', true), bodyLimit: FILE_LIMIT_HARD_CAPS.textBytes * 6 + 64 * 1024 }, async (request) => {
     const params = parse(localServerIdSchema, request.params)
     const input = parse(serverFileWriteSchema, request.body)
     return serverFileReadSchema.parse(await files.writeText(params.serverId, request.principal!.userId, input.path, input.text, input.expectedSha256))
@@ -1236,6 +1267,13 @@ export async function createApiApp(options: {
   app.get('/api/v1/admin/servers/:serverId/worlds', { preHandler: requireServerCapability('viewWorlds') }, async (request) => {
     const params = parse(localServerIdSchema, request.params)
     return serverWorldsResultSchema.parse({ worlds: await worlds.get(params.serverId) })
+  })
+  app.post('/api/v1/admin/servers/:serverId/worlds/rename', { preHandler: requireAdminMutation }, async (request, reply) => {
+    const params = parse(localServerIdSchema, request.params)
+    const input = parse(worldRenameRequestSchema, request.body)
+    const controller = new AbortController()
+    reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+    return worldRenameResultSchema.parse(await worldOperations.renameWorld(params.serverId, request.principal!.userId, input.source, input.destination, input.confirmation, controller.signal))
   })
   app.get('/api/v1/admin/java', { preHandler: requireAdmin }, async () => javaRuntimeListSchema.parse({
     runtimes: options.javaRuntimes.list(),
@@ -1299,6 +1337,10 @@ export async function createApiApp(options: {
     serverStatus.configurePollInterval(settings.statusPollMs)
     options.onMonitoringSettingsChanged?.(settings)
     return monitoringSettingsSchema.parse(settings)
+  })
+  app.get('/api/v1/admin/file-limits', { preHandler: requireAdmin }, async () => fileLimits.get())
+  app.patch('/api/v1/admin/file-limits', { preHandler: requireAdminMutation }, async (request) => {
+    return fileLimits.update(request.principal!.userId, parse(fileLimitsSchema, request.body))
   })
   app.get('/api/v1/admin/backup-settings', { preHandler: requireAdmin }, async () => backupSettingsResultSchema.parse(await backups.settingsOverview()))
   app.patch('/api/v1/admin/backup-settings', { preHandler: requireAdminMutation }, async (request) => {

@@ -261,6 +261,21 @@ export const backupSettingsResultSchema = backupSettingsSchema.extend({
   storageUsedBytes: z.number().int().nonnegative(),
   storageAvailableBytes: z.number().int().nonnegative().nullable(),
 }).strict()
+export const FILE_LIMIT_HARD_CAPS = {
+  textBytes: 2 * 1024 ** 2, downloadBytes: 1024 ** 3,
+  uploadBytes: 256 * 1024 ** 2, batchBytes: 1024 ** 3,
+} as const
+export const fileLimitsSchema = z.object({
+  textBytes: z.number().int().min(1024).max(FILE_LIMIT_HARD_CAPS.textBytes),
+  downloadBytes: z.number().int().min(1024).max(FILE_LIMIT_HARD_CAPS.downloadBytes),
+  uploadBytes: z.number().int().min(1024).max(FILE_LIMIT_HARD_CAPS.uploadBytes),
+  batchBytes: z.number().int().min(1024).max(FILE_LIMIT_HARD_CAPS.batchBytes),
+}).strict().refine((value) => value.batchBytes >= value.uploadBytes, { message: 'The batch limit must be at least the per-file upload limit.' })
+export type FileLimits = z.infer<typeof fileLimitsSchema>
+export const DEFAULT_FILE_LIMITS: FileLimits = {
+  textBytes: 512 * 1024, downloadBytes: 16 * 1024 ** 2,
+  uploadBytes: 64 * 1024 ** 2, batchBytes: 256 * 1024 ** 2,
+}
 export const DEFAULT_MONITORING_SETTINGS: z.infer<typeof monitoringSettingsSchema> = {
   fastSampleMs: 1_000,
   historySaveMs: 10_000,
@@ -500,6 +515,23 @@ export const serverAccessUpdateSchema = z.object({ userId: z.string().uuid(), pe
 export const serverAccessSelfResultSchema = z.object({
   administrator: z.boolean(), permissions: serverAccessPermissionsSchema,
 }).strict()
+export const fileAccessOperationSchema = z.enum(['list', 'read', 'download', 'edit', 'create', 'upload', 'move', 'rename', 'trash', 'restore'])
+export const memberFileOperationSchema = z.enum(['list', 'read', 'download'])
+export const fileAccessRuleSchema = z.object({
+  operation: memberFileOperationSchema, path: z.string().max(2048), scope: z.enum(['file', 'subtree']), effect: z.enum(['allow', 'deny']),
+}).strict()
+export const serverFileAccessUpdateSchema = z.object({
+  revision: z.number().int().nonnegative(), operations: z.array(memberFileOperationSchema).max(3), rules: z.array(fileAccessRuleSchema).max(100),
+}).strict()
+export const serverFileAccessSchema = serverFileAccessUpdateSchema.extend({
+  revoked: z.object({ files: z.boolean(), mods: z.boolean() }).strict(),
+  effective: z.array(z.object({
+    operation: fileAccessOperationSchema, allowed: z.boolean(), source: z.enum(['explicit', 'inherited', 'none', 'protected']),
+    matchedPath: z.string().max(2048).nullable(), reason: z.string().max(180).nullable(),
+  }).strict()).length(10),
+}).strict()
+export const serverFileAccessQuerySchema = z.object({ path: z.string().max(2048).default('') }).strict()
+export const serverFileAccessUserParamsSchema = z.object({ serverId: z.string().uuid(), userId: z.string().uuid() }).strict()
 export const serverImportRequestSchema = z.object({
   path: z.string().trim().min(1).max(1024),
 }).strict()
@@ -863,18 +895,19 @@ export const serverFileListSchema = z.object({
   canCreate: z.boolean(),
   canUpload: z.boolean(),
   mutationReason: z.string().max(180).nullable(),
+  limits: fileLimitsSchema.optional(),
 }).strict()
 export const serverFileReadSchema = z.object({
   path: z.string().max(2048),
   sizeBytes: z.number().int().nonnegative(),
   modifiedAt: z.string().datetime({ offset: true }),
   sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
-  text: z.string().max(524288).nullable(),
+  text: z.string().max(FILE_LIMIT_HARD_CAPS.textBytes).nullable(),
   contentState: z.enum(['editable', 'read-only', 'binary', 'oversized', 'protected', 'unsafe']),
   reason: z.string().max(180).nullable(),
 }).strict()
-export const serverFileWriteSchema = z.object({ path: z.string().min(1).max(2048), text: z.string().max(524288), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()
-export const serverFileCreateSchema = z.object({ path: z.string().min(1).max(2048), kind: z.enum(['file', 'folder']), text: z.string().max(524288).optional() }).strict().refine((value) => value.kind === 'file' || value.text === undefined)
+export const serverFileWriteSchema = z.object({ path: z.string().min(1).max(2048), text: z.string().max(FILE_LIMIT_HARD_CAPS.textBytes), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()
+export const serverFileCreateSchema = z.object({ path: z.string().min(1).max(2048), kind: z.enum(['file', 'folder']), text: z.string().max(FILE_LIMIT_HARD_CAPS.textBytes).optional() }).strict().refine((value) => value.kind === 'file' || value.text === undefined)
 export const serverFileRenameSchema = z.object({ path: z.string().min(1).max(2048), newName: z.string().min(1).max(255) }).strict()
 export const serverFileMoveSchema = z.object({ sourcePath: z.string().min(1).max(2048), destinationDirectory: z.string().max(2048) }).strict()
 export const serverFileTrashSchema = z.object({
@@ -914,6 +947,14 @@ export const serverWorldsSchema = z.object({
   reason: z.string().max(300).nullable(),
 }).strict()
 export const serverWorldsResultSchema = z.object({ worlds: serverWorldsSchema }).strict()
+export const worldRenameRequestSchema = z.object({
+  source: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+  destination: z.string().regex(/^world(?:[-_][A-Za-z0-9][A-Za-z0-9_-]{0,47})?$/i),
+  confirmation: z.string().max(160),
+}).strict()
+export const worldRenameResultSchema = z.object({
+  operationId: z.string().uuid(), safetyBackupId: z.string().uuid(), sourcePath: z.string(), destinationPath: z.string(),
+}).strict()
 
 export const serverBackupSchema = z.object({
   id: z.string().uuid(),
@@ -1276,6 +1317,11 @@ export type UnregisteredServer = z.infer<typeof unregisteredServerSchema>
 export type LocalServerSummary = z.infer<typeof localServerSummarySchema>
 export type ServerMetadataUpdate = z.infer<typeof serverMetadataUpdateSchema>
 export type ServerAccessPermissions = z.infer<typeof serverAccessPermissionsSchema>
+export type FileAccessOperation = z.infer<typeof fileAccessOperationSchema>
+export type MemberFileOperation = z.infer<typeof memberFileOperationSchema>
+export type FileAccessRule = z.infer<typeof fileAccessRuleSchema>
+export type ServerFileAccess = z.infer<typeof serverFileAccessSchema>
+export type ServerFileAccessUpdate = z.infer<typeof serverFileAccessUpdateSchema>
 export type ServerAccessGrantUser = z.infer<typeof serverAccessGrantUserSchema>
 export type ServerImportPreview = z.infer<typeof serverImportPreviewSchema>
 export type ServerZipImportPreview = z.infer<typeof serverZipImportPreviewSchema>

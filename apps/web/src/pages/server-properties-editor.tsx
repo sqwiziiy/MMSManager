@@ -33,7 +33,7 @@ const riskKey = (key: string) => key === 'level-name' ? 'levelName' : ['generate
 function t(value: string): string { return translateText(value, currentLocale()) }
 function labelTitle(value: string): string { return value.replaceAll('-', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()) }
 
-export function ServerPropertiesEditor({ serverId, managed, runtimeStatus, serverPort, processPort, canEdit = true, canRestore = false }: { serverId: string; managed: boolean; runtimeStatus: string; serverPort: number | null; processPort: number | null; canEdit?: boolean; canRestore?: boolean }) {
+export function ServerPropertiesEditor({ serverId, managed, runtimeStatus, serverPort, processPort, canEdit = true, canEditAdvanced = false, canRestore = false }: { serverId: string; managed: boolean; runtimeStatus: string; serverPort: number | null; processPort: number | null; canEdit?: boolean; canEditAdvanced?: boolean; canRestore?: boolean }) {
   const [properties, setProperties] = useState<ServerPropertiesResponse | null>(null)
   const [draft, setDraft] = useState<ServerPropertySettings | null>(null)
   const [advancedDraft, setAdvancedDraft] = useState<Record<string, string>>({})
@@ -176,12 +176,13 @@ export function ServerPropertiesEditor({ serverId, managed, runtimeStatus, serve
         })}</div> : <div className="local-files-empty">{t('No basic settings match this search.')}</div>}
       </div>}
       {section === 'advanced' && <div className="properties-section"><div className="properties-section-heading"><div><h4>{t('Advanced properties')}</h4><p>{t('Typed settings supported by the detected server software and version.')}</p></div><Badge>{t('Catalog')} · <span data-no-translate>{properties.serverSoftware} {properties.serverVersion}</span></Badge></div>
-        {canEdit && <div className="properties-add-row"><label><span>{t('Add catalog setting')}</span><select aria-label={t('Add catalog setting')} value={extraKey} disabled={temporarilyLocked} onChange={(event) => setExtraKey(event.target.value)}><option value="">{t('Choose a supported property')}</option>{addable.map((item) => <option key={item.key} value={item.key}>{t(item.label)} · {item.key}</option>)}</select></label><Button type="button" icon={Plus} disabled={!extraKey || temporarilyLocked} onClick={addCatalogProperty}>{t('Add setting')}</Button></div>}
+        {canEdit && !canEditAdvanced && <p className="field-hint">{t('Advanced properties require an Administrator.')}</p>}
+        {canEdit && canEditAdvanced && <div className="properties-add-row"><label><span>{t('Add catalog setting')}</span><select aria-label={t('Add catalog setting')} value={extraKey} disabled={temporarilyLocked} onChange={(event) => setExtraKey(event.target.value)}><option value="">{t('Choose a supported property')}</option>{addable.map((item) => <option key={item.key} value={item.key}>{t(item.label)} · {item.key}</option>)}</select></label><Button type="button" icon={Plus} disabled={!extraKey || temporarilyLocked} onClick={addCatalogProperty}>{t('Add setting')}</Button></div>}
         {categories.map((category) => <section className="properties-category" key={category}><h5>{t(categoryLabels[category] ?? category)}</h5><div className="local-properties-grid">{filteredCatalog.filter((item) => item.category === category).map((item) => {
           const supported = serverPropertyAvailable(item, properties.serverSoftware, properties.serverVersion)
           const present = properties.presentKeys.includes(item.key)
           const value = advancedDraft[item.key] ?? properties.advancedProperties[item.key] ?? (item.key === 'server-port' && properties.portStatus !== 'valid' ? '' : item.defaultValue)
-          const disabled = !canEdit || !supported || temporarilyLocked
+          const disabled = !canEdit || !canEditAdvanced || !supported || temporarilyLocked
           const pending = advancedDraft[item.key] !== undefined && advancedDraft[item.key] !== properties.advancedProperties[item.key]
           return <div className={'field properties-field' + (!supported ? ' unsupported' : '')} key={item.key}><div className="properties-field-heading"><label className="field-label" htmlFor={'catalog-' + item.key}>{t(item.label)}</label><small>{!supported ? t('Unsupported here') : pending ? t('Pending edit') : present ? t('Saved in file') : t('Inherited default')}</small></div>
             <code className="property-key">{item.key}</code><span className="field-hint properties-description">{t(item.description)}</span>

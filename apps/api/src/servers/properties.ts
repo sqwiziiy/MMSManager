@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { chmod, lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { and, desc, eq } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
-import { localServerPropertiesBackups, localServerRuntime, localServerEvents, localServers } from '../db/schema.js'
+import { localServerPropertiesBackups, localServerRuntime, localServerEvents, localServers, users } from '../db/schema.js'
+import { ServerAccessService } from '../auth/server-access.js'
+import type { ServerProcessManager } from './processes.js'
 import type { ServerPropertiesResponse, ServerPropertiesRestorePreview, ServerPropertiesUpdate, ServerPropertySettings } from '@mmsmanager/shared'
 import { serverPropertySettingsSchema } from '@mmsmanager/shared'
 import { serverPropertiesCatalog, serverPropertyAvailable } from '@mmsmanager/shared'
@@ -56,6 +59,25 @@ const RESOURCE_PACK_KEYS = new Set(['resource-pack', 'resource-pack-sha1', 'reso
 
 export class ServerPropertiesError extends Error {
   constructor(readonly code: string, message: string) { super(message) }
+}
+
+async function readStablePropertiesFile(handle: FileHandle, path: string, before: Awaited<ReturnType<typeof lstat>>, code: string): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(65_537)
+  let length = 0
+  while (length < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length)
+    if (!bytesRead) break
+    length += bytesRead
+  }
+  const after = await handle.stat()
+  const current = await lstat(path).catch(() => null)
+  if (length !== before.size || length > 65_536 || !current?.isFile() || current.isSymbolicLink()
+    || after.nlink !== 1 || current.nlink !== 1 || after.dev !== before.dev || after.ino !== before.ino
+    || current.dev !== before.dev || current.ino !== before.ino || after.size !== before.size || current.size !== before.size
+    || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs || current.mtimeMs !== before.mtimeMs || current.ctimeMs !== before.ctimeMs) {
+    throw new ServerPropertiesError(code, 'The properties file changed or is unsafe.')
+  }
+  return buffer.subarray(0, length)
 }
 
 function unescapeValue(raw: string): string {
@@ -207,6 +229,7 @@ export class ServerPropertiesManager {
   constructor(
     private readonly db: AppDatabase,
     private readonly servers: ServerRegistry,
+    private readonly processes: Pick<ServerProcessManager, 'withServerFileMutation'>,
     private readonly now: () => number = Date.now,
     private readonly isPortAvailable: (port: number) => Promise<boolean> = isLoopbackPortAvailable,
   ) {
@@ -240,6 +263,18 @@ export class ServerPropertiesManager {
   }
 
   async update(serverId: string, actorUserId: string, update: ServerPropertiesUpdate, options: {
+    expectedSha256: string
+    advancedProperties?: Record<string, string>
+    confirmOnlineModeChange?: boolean
+    confirmLevelNameChange?: boolean
+    confirmWorldGenerationChange?: boolean
+    confirmResourcePackChange?: boolean
+    confirmGamePortChange?: boolean
+  }): Promise<ServerPropertiesResponse> {
+    return this.processes.withServerFileMutation(serverId, () => this.updateLocked(serverId, actorUserId, update, options))
+  }
+
+  private async updateLocked(serverId: string, actorUserId: string, update: ServerPropertiesUpdate, options: {
     expectedSha256: string
     advancedProperties?: Record<string, string>
     confirmOnlineModeChange?: boolean
@@ -295,6 +330,14 @@ export class ServerPropertiesManager {
       || Object.keys(changedAdvanced).length > 0
     if (!changed) return this.get(serverId)
 
+    const authorize = () => {
+      const actor = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, actorUserId)).get()
+      const access = new ServerAccessService(this.db).permissions(serverId, actorUserId)
+      if (!actor?.enabled || !access.viewServer || !access.manageSettings || (Object.keys(changedAdvanced).length && actor.role !== 'administrator')) {
+        throw new ServerPropertiesError('PROPERTY_ACCESS_FORBIDDEN', 'Advanced properties require an Administrator. Server settings access must remain granted.')
+      }
+    }
+    authorize()
     const nextText = updateLines(original.text, update, changedAdvanced)
     if (Buffer.byteLength(nextText, 'utf8') > 65_536) throw new ServerPropertiesError('PROPERTIES_FILE_TOO_LARGE', 'The edited server.properties would exceed the supported 64 KiB limit.')
     const id = randomUUID()
@@ -316,7 +359,8 @@ export class ServerPropertiesManager {
       await backupHandle.sync()
     } finally { await backupHandle.close() }
 
-    await this.atomicReplaceProperties(propertiesPath, Buffer.from(nextText, 'utf8'), original.bytes, original.stat, originalSha256)
+    authorize()
+    await this.atomicReplaceProperties(propertiesPath, Buffer.from(nextText, 'utf8'), original.bytes, original.stat, originalSha256, authorize)
 
     this.db.insert(localServerPropertiesBackups).values({ id, serverId, actorUserId, fileName: backupFile, sha256, createdAt }).run()
     await this.servers.refreshPortConfigurations(true)
@@ -416,6 +460,15 @@ export class ServerPropertiesManager {
   }
 
   async restore(serverId: string, actorUserId: string, backupId: string, expectedCurrentSha256: string): Promise<{ properties: ServerPropertiesResponse; recoveryBackupId: string | null }> {
+    return this.processes.withServerFileMutation(serverId, () => this.restoreLocked(serverId, actorUserId, backupId, expectedCurrentSha256))
+  }
+
+  private async restoreLocked(serverId: string, actorUserId: string, backupId: string, expectedCurrentSha256: string): Promise<{ properties: ServerPropertiesResponse; recoveryBackupId: string | null }> {
+    const authorize = () => {
+      const actor = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, actorUserId)).get()
+      if (actor?.role !== 'administrator' || !actor.enabled) throw new ServerPropertiesError('PROPERTY_ACCESS_FORBIDDEN', 'Properties recovery requires an Administrator.')
+    }
+    authorize()
     const server = this.serverRow(serverId)
     const path = await this.propertiesPath(server)
     const row = this.db.select().from(localServerPropertiesBackups)
@@ -445,7 +498,7 @@ export class ServerPropertiesManager {
     const restoreSha256 = createHash('sha256').update(restoreBytes).digest('hex')
     const occurredAt = new Date(this.now()).toISOString()
     try {
-      await this.atomicReplaceProperties(path, restoreBytes, current.bytes, current.stat, currentSha256)
+      await this.atomicReplaceProperties(path, restoreBytes, current.bytes, current.stat, currentSha256, authorize)
       await this.servers.refreshPortConfigurations(true)
       this.db.transaction((tx) => {
         const restartRequired = runtime?.status === 'running' || runtime?.restartRequired === true
@@ -486,14 +539,13 @@ export class ServerPropertiesManager {
 
   private async readProperties(path: string): Promise<{ bytes: Buffer; text: string; stat: Awaited<ReturnType<typeof lstat>> }> {
     const stat = await lstat(path).catch(() => null)
-    if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > 65_536) throw new ServerPropertiesError('PROPERTIES_FILE_UNSAFE', 'A regular server.properties file under 64 KiB is required.')
+    if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 65_536) throw new ServerPropertiesError('PROPERTIES_FILE_UNSAFE', 'A regular, unlinked server.properties file under 64 KiB is required.')
     let file
     try { file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW) } catch { throw new ServerPropertiesError('PROPERTIES_FILE_UNSAFE', 'The server.properties file could not be opened safely.') }
     try {
       const openedStat = await file.stat()
-      if (!openedStat.isFile() || openedStat.size > 65_536) throw new ServerPropertiesError('PROPERTIES_FILE_UNSAFE', 'The server.properties file changed while it was being opened.')
-      const bytes = await file.readFile()
-      if (bytes.byteLength > 65_536) throw new ServerPropertiesError('PROPERTIES_FILE_TOO_LARGE', 'The server.properties file is larger than the supported 64 KiB limit.')
+      if (!openedStat.isFile() || openedStat.nlink !== 1 || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size > 65_536) throw new ServerPropertiesError('PROPERTIES_FILE_UNSAFE', 'The server.properties file changed while it was being opened.')
+      const bytes = await readStablePropertiesFile(file, path, openedStat, 'PROPERTIES_FILE_UNSAFE')
       return { bytes, text: bytes.toString('utf8'), stat: openedStat }
     } finally { await file.close() }
   }
@@ -515,8 +567,7 @@ export class ServerPropertiesManager {
     try {
       const opened = await handle.stat()
       if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink > 1 || opened.size > 65_536) throw new ServerPropertiesError('PROPERTY_BACKUP_UNAVAILABLE', 'The selected properties recovery copy changed while it was opened.')
-      const bytes = await handle.readFile()
-      if (bytes.byteLength > 65_536) throw new ServerPropertiesError('PROPERTY_BACKUP_UNAVAILABLE', 'The selected properties recovery copy exceeds its size limit.')
+      const bytes = await readStablePropertiesFile(handle, backupPath, opened, 'PROPERTY_BACKUP_UNAVAILABLE')
       return { bytes, checksumValid: createHash('sha256').update(bytes).digest('hex') === expectedSha256 }
     } finally { await handle.close() }
   }
@@ -541,7 +592,7 @@ export class ServerPropertiesManager {
     return id
   }
 
-  private async atomicReplaceProperties(path: string, bytes: Buffer, expectedBytes: Buffer, expectedStat: Awaited<ReturnType<typeof lstat>>, expectedSha256: string): Promise<void> {
+  private async atomicReplaceProperties(path: string, bytes: Buffer, expectedBytes: Buffer, expectedStat: Awaited<ReturnType<typeof lstat>>, expectedSha256: string, authorize?: () => void): Promise<void> {
     const snapshot = await this.readProperties(path)
     if (snapshot.stat.dev !== expectedStat.dev || snapshot.stat.ino !== expectedStat.ino || createHash('sha256').update(snapshot.bytes).digest('hex') !== expectedSha256) {
       throw new ServerPropertiesError('PROPERTY_RESTORE_CONFLICT', 'server.properties changed while the restore was staged.')
@@ -553,6 +604,7 @@ export class ServerPropertiesManager {
       const latest = await this.readProperties(path)
       if (latest.stat.dev !== expectedStat.dev || latest.stat.ino !== expectedStat.ino || createHash('sha256').update(latest.bytes).digest('hex') !== expectedSha256) throw new ServerPropertiesError('PROPERTY_RESTORE_CONFLICT', 'server.properties changed while the restore was staged.')
       if (!expectedBytes.equals(latest.bytes)) throw new ServerPropertiesError('PROPERTY_RESTORE_CONFLICT', 'server.properties contents changed while the restore was staged.')
+      authorize?.()
       await rename(temporary, path)
       const directoryHandle = await open(dirname(path), constants.O_RDONLY)
       try { await directoryHandle.sync() } finally { await directoryHandle.close() }

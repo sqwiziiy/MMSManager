@@ -7,7 +7,7 @@ import { and, desc, eq, sql } from 'drizzle-orm'
 import { backupSettingsSchema, DEFAULT_BACKUP_SETTINGS } from '@mmsmanager/shared'
 import type { BackupSettings } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
-import { backupDeletions, serverBackupPolicies, backupSettings as backupSettingsTable, localServerBackupRestores, localServerBackups, localServerEvents, localServerRuntime, localServers, users } from '../db/schema.js'
+import { backupDeletions, serverBackupPolicies, backupSettings as backupSettingsTable, localServerBackupRestores, localServerBackups, localServerEvents, localServerRuntime, localServerWorldOperations, localServers, users } from '../db/schema.js'
 import type { ServerProcessManager } from './processes.js'
 import type { ServerRegistry } from './registry.js'
 
@@ -267,7 +267,9 @@ export class ServerBackupService {
         if (this.readers.has(backupId)) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is currently in use.')
         const reference = this.db.select().from(localServerBackupRestores)
           .where(sql`${localServerBackupRestores.backupId} = ${backupId} OR ${localServerBackupRestores.safetyBackupId} = ${backupId}`).get()
-        if (reference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is retained by a restore record and cannot be deleted safely.')
+        const worldReference = this.db.select({ id: localServerWorldOperations.id }).from(localServerWorldOperations)
+          .where(eq(localServerWorldOperations.safetyBackupId, backupId)).get()
+        if (reference || worldReference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is retained by a recovery record and cannot be deleted safely.')
         this.requireNoSoftwareReference(serverId, backupId)
         const at = new Date(this.now()).toISOString()
         this.db.insert(backupDeletions).values({ backupId, serverId, actorUserId, createdAt: at }).onConflictDoNothing().run()
@@ -305,6 +307,26 @@ export class ServerBackupService {
     })
   }
 
+  /** The caller must hold the stopped-server operation lock through verification and mutation. */
+  async createWorldSafetyLocked(serverId: string, actorUserId: string, signal?: AbortSignal): Promise<string> {
+    const server = await this.safeServerDirectory(serverId)
+    const snapshot = await this.createSnapshot(server, actorUserId, 'pre-restore', 'system', { signal })
+    return snapshot.id
+  }
+
+  async verifyWorldSafetyLocked(serverId: string, backupId: string, worldPath: string): Promise<BackupManifest> {
+    const row = this.backupRow(serverId, backupId)
+    if (row.kind !== 'pre-restore' || row.origin !== 'system') throw new ServerBackupError('WORLD_SAFETY_INVALID', 'A system safety snapshot is required.')
+    const { manifest } = await this.verifyBackup(row, null)
+    const privateInternal = (entry: ExcludedEntry) => entry.reason === 'private-system-data' && entry.path.startsWith('.mmsmanager/')
+    if (!Array.isArray(manifest.userExclusions) || manifest.userExclusions.length || manifest.excludedPathsTruncated
+      || manifest.excludedCount !== manifest.excluded.length || manifest.excluded.some((entry) => !privateInternal(entry))
+      || !manifest.worldPaths.includes(worldPath)) {
+      throw new ServerBackupError('WORLD_SAFETY_INCOMPLETE', 'The safety snapshot must include the complete world and all server data except private panel storage, without user exclusions.')
+    }
+    return manifest
+  }
+
   async policyPreview(serverId: string) {
     return this.processes.withStoppedServerOperation(serverId, async () => {
       const server = await this.safeServerDirectory(serverId)
@@ -325,7 +347,9 @@ export class ServerBackupService {
     if (row.directoryName !== backupId) throw new ServerBackupError('BACKUP_UNSAFE', 'Invalid private backup directory.')
     const reference = this.db.select().from(localServerBackupRestores)
       .where(sql`${localServerBackupRestores.backupId} = ${backupId} OR ${localServerBackupRestores.safetyBackupId} = ${backupId}`).get()
-    if (reference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'A restore record still references this backup.')
+    const worldReference = this.db.select({ id: localServerWorldOperations.id }).from(localServerWorldOperations)
+      .where(eq(localServerWorldOperations.safetyBackupId, backupId)).get()
+    if (reference || worldReference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'A recovery record still references this backup.')
     this.requireNoSoftwareReference(serverId, backupId)
     const root = resolve(this.backupRoot)
     const rootStat = await lstat(root)

@@ -2295,6 +2295,7 @@ html:lang(ru) .activity-feed-copy small { text-transform: none; }
 .local-worlds-level > strong { overflow: hidden; color: var(--text); font: 10px 'DM Mono', monospace; text-overflow: ellipsis; white-space: nowrap; }
 .local-world-list { display: grid; gap: 7px; }
 .local-world-row { min-width: 0; display: grid; grid-template-columns: 30px minmax(150px, 1fr) auto minmax(86px, .55fr) minmax(130px, .8fr) minmax(80px, .45fr); align-items: center; gap: 9px; padding: 10px; border: 1px solid var(--line-quiet); border-radius: 8px; background: var(--surface); }
+.local-world-row > .button { grid-column: 2 / -1; justify-self: end; }
 .local-world-icon { width: 28px; height: 28px; display: grid; place-items: center; color: var(--accent-strong); border: 1px solid var(--accent-border); border-radius: 7px; background: var(--accent-soft); }
 .local-world-primary { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .local-world-primary strong { overflow: hidden; color: var(--text-secondary); font: 10px 'DM Mono', monospace; text-overflow: ellipsis; }
@@ -2690,3 +2691,31 @@ html:lang(ru) .activity-feed-copy small { text-transform: none; }
 .file-code-surface .cm-search { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .file-code-surface .cm-search input[type="checkbox"] { margin: 0 3px; }
 .file-code-surface .cm-search label { display: inline-flex; align-items: center; }
+
+.file-access-editor { grid-column: 1 / -1; display: grid; gap: 14px; min-width: 0; }
+.file-access-heading, .file-access-note, .file-access-preview h4 { display: flex; align-items: flex-start; gap: 9px; }
+.file-access-heading > svg, .file-access-note > svg, .file-access-preview h4 > svg { flex: 0 0 auto; color: var(--accent); }
+.file-access-heading h3, .file-access-heading p, .file-access-preview h4, .file-access-rules p { margin: 0; }
+.file-access-heading p, .file-access-rules p, .file-access-results small { color: var(--text-muted); font-size: 12px; }
+.file-access-note { flex-wrap: wrap; padding: 10px 12px; background: var(--surface-raised); border: 1px solid var(--line); border-radius: 8px; color: var(--text-secondary); font-size: 12px; }
+.file-access-operations, .file-access-rules { min-width: 0; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.file-access-operations { display: flex; flex-wrap: wrap; gap: 12px; }
+.file-access-operations label, .file-access-actions { display: flex; align-items: center; gap: 8px; }
+.file-access-rules { display: grid; gap: 10px; }
+.file-access-rule { display: grid; grid-template-columns: minmax(95px, 1fr) minmax(130px, 2fr) minmax(120px, 1.4fr) minmax(85px, 1fr) auto; gap: 8px; align-items: end; padding: 9px; background: var(--surface-raised); border-radius: 8px; }
+.file-access-rule label, .file-access-preview label { display: grid; gap: 4px; min-width: 0; color: var(--text-secondary); font-size: 12px; }
+.file-access-rule input, .file-access-rule select, .file-access-preview input { width: 100%; min-width: 0; min-height: 37px; padding: 0 10px; color: var(--text); border: 1px solid var(--line); border-radius: 7px; background: var(--surface-input); font-size: 12px; color-scheme: dark; }
+.file-access-operations input[type="checkbox"] { accent-color: var(--accent); }
+.world-rename-warning { display: flex; align-items: flex-start; gap: 9px; }
+.world-rename-warning svg { flex: 0 0 auto; }
+.file-access-actions { flex-wrap: wrap; }
+.file-access-preview { display: grid; gap: 9px; border-top: 1px solid var(--line); padding-top: 12px; }
+.file-access-preview > .button { justify-self: start; }
+.file-access-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.file-access-results > div { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px; background: var(--surface-raised); border-radius: 7px; min-width: 0; }
+.file-access-results small { flex: 1 1 100%; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .file-access-rule { grid-template-columns: minmax(0, 1fr); }
+  .file-access-results { grid-template-columns: minmax(0, 1fr); }
+  .file-access-actions { align-items: stretch; flex-direction: column; }
+}

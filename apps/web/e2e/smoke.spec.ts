@@ -203,6 +203,12 @@ async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides:
   const allAccess = { viewServer: true, viewLogs: true, sendConsoleCommands: false, controlLifecycle: false, startServer: true, stopServer: true, restartServer: true, viewPlayers: true, moderatePlayers: true, viewMods: true, manageMods: true, viewFiles: true, manageFiles: true, viewSettings: true, manageSettings: true, viewWorlds: true, viewBackups: true, createBackups: true }
   await page.route(`**/api/v1/servers/${serverId}/access`, (route) => route.fulfill({ json: { administrator: true, permissions: allAccess } }))
   await page.route(`**/api/v1/admin/servers/${serverId}/access`, (route) => route.fulfill({ json: { users: [] } }))
+  await page.route(`**/api/v1/admin/servers/${serverId}/access/files/**`, (route) => route.fulfill({ json: {
+    revision: 0, operations: [], rules: [], revoked: { files: false, mods: false },
+    effective: ['list', 'read', 'download', 'edit', 'create', 'upload', 'move', 'rename', 'trash', 'restore'].map((operation, index) => ({
+      operation, allowed: false, source: index < 3 ? 'none' : 'protected', matchedPath: null, reason: 'No matching path rule grants this operation.',
+    })),
+  } }))
   await page.route('**/api/v1/admin/servers', (route) => route.fulfill({ json: { servers: [{ ...server, directory: '/tmp/mmsmanager-e2e/local-fixture', javaPath: '/tmp/fake-java' }], managedRoot: '/tmp/mmsmanager-e2e/servers', importRoots: ['/tmp/mmsmanager-e2e/servers'] } }))
   await page.route('**/api/v1/admin/java', (route) => route.fulfill({ json: { runtimes: [
     { path: '/tmp/mmsmanager-e2e-java-21', version: '21.0.4', major: 21, vendor: 'Temurin', source: 'discovered' },
@@ -3040,6 +3046,20 @@ test('real file policy opens nested configuration and keeps Member views read on
     await page.getByLabel('View and download server files').check()
     await page.getByRole('button', { name: 'Save permissions' }).click()
     await expect(page.getByText('Permissions saved and active immediately.')).toBeVisible()
+    const fileAccess = page.locator('.file-access-editor')
+    await fileAccess.getByRole('checkbox', { name: 'List folders' }).check()
+    await fileAccess.getByRole('checkbox', { name: 'Read text' }).check()
+    await fileAccess.getByRole('button', { name: 'Add path rule' }).click()
+    await fileAccess.getByRole('button', { name: 'Add path rule' }).click()
+    const readRule = fileAccess.locator('.file-access-rule').nth(1)
+    await readRule.getByLabel('Operation').selectOption('read')
+    await readRule.getByLabel('Path').fill('config/public.toml')
+    await readRule.getByLabel('Scope').selectOption('file')
+    await fileAccess.getByRole('button', { name: 'Save file access' }).click()
+    await expect(fileAccess.getByText('File access saved and active immediately.')).toBeVisible()
+    await fileAccess.getByLabel('Path', { exact: true }).last().fill('config/public.toml')
+    await fileAccess.getByRole('button', { name: 'Check access' }).click()
+    await expect(fileAccess.getByText('Explicit rule', { exact: false }).first()).toBeVisible()
     await signOut(page); signedOut = true
     await signIn(page, username, password)
     await page.goto(`/servers/${serverId}/files`)
@@ -3076,5 +3096,65 @@ test('real file policy opens nested configuration and keeps Member views read on
     if (memberId) db.prepare('DELETE FROM users WHERE id = ?').run(memberId)
     db.close()
     rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('real world rename requires a safety confirmation and file limits persist', async ({ page }) => {
+  test.setTimeout(120_000)
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  const root = process.env['MMSMANAGER_SERVER_ROOT']!
+  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  const serverId = randomUUID()
+  const directory = join(root, 'world-fixture-' + serverId)
+  const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
+  db.exec('PRAGMA foreign_keys = ON')
+  let originalLimits: unknown
+  let headers: Record<string, string> = {}
+  try {
+    mkdirSync(join(directory, 'world', 'region'), { recursive: true })
+    writeFileSync(join(directory, 'world', 'level.dat'), 'fixture-level')
+    writeFileSync(join(directory, 'world', 'region', 'r.0.0.mca'), 'fixture-region')
+    writeFileSync(join(directory, 'server.properties'), 'level-name=world\nserver-port=25565\n')
+    const at = new Date().toISOString()
+    db.prepare(`INSERT INTO local_servers (id, name, directory, source, software, version, min_memory_mb, max_memory_mb, eula, managed, world_folders, created_at, updated_at)
+      VALUES (?, ?, ?, 'created', 'vanilla', '1.21.4', 512, 1024, 'accepted', 1, '[]', ?, ?)`).run(serverId, 'World fixture', directory, at, at)
+    db.prepare('INSERT INTO local_server_runtime (server_id, status, updated_at, restart_required) VALUES (?, ?, ?, 0)').run(serverId, 'stopped', at)
+    await signIn(page)
+    const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'mmsmanager_csrf')?.value
+    if (!csrf) throw new Error('Missing fixture CSRF token.')
+    headers = { origin: new URL(page.url()).origin, 'x-mms-csrf': decodeURIComponent(csrf) }
+    await page.request.patch('/api/v1/profile/preferences', { headers, data: { language: 'en' } })
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.goto(`/servers/${serverId}/worlds`)
+    const row = page.locator('.local-world-row').filter({ has: page.getByText('world', { exact: true }) }).first()
+    await row.getByRole('button', { name: 'Rename world folder' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Rename world folder' })
+    await dialog.getByLabel('New world folder name').fill('world-copy')
+    await expect(dialog.getByRole('button', { name: 'Rename world folder' })).toBeDisabled()
+    await dialog.getByLabel('Type the confirmation').fill('RENAME world TO world-copy')
+    await page.screenshot({ path: screenshotPath('world-rename-desktop.png'), fullPage: true, animations: 'disabled' })
+    await dialog.getByRole('button', { name: 'Rename world folder' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'World renamed. Safety snapshot' })).toBeVisible({ timeout: 30_000 })
+    expect(readFileSync(join(directory, 'world-copy', 'level.dat'), 'utf8')).toBe('fixture-level')
+    await page.goto('/settings')
+    await page.getByRole('button', { name: 'File limits' }).click()
+    const textLimit = page.getByLabel('Text editing limit')
+    await expect(textLimit).toHaveValue('512')
+    originalLimits = await (await page.request.get('/api/v1/admin/file-limits')).json()
+    await textLimit.fill('1024')
+    await page.getByRole('button', { name: 'Save file limits' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'File limits were saved.' })).toBeVisible()
+    expect(await (await page.request.get('/api/v1/admin/file-limits')).json()).toMatchObject({ textBytes: 1024 * 1024 })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expectNoHorizontalOverflow(page, 'File limits mobile')
+    await page.screenshot({ path: screenshotPath('file-limits-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally {
+    if (originalLimits && Object.keys(headers).length) await page.request.patch('/api/v1/admin/file-limits', { headers, data: originalLimits })
+    db.prepare('DELETE FROM local_server_world_operations WHERE server_id = ?').run(serverId)
+    db.prepare('DELETE FROM local_server_backups WHERE server_id = ?').run(serverId)
+    db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)
+    db.close()
+    rmSync(directory, { recursive: true, force: true })
+    rmSync(join(data, 'server-backups', serverId), { recursive: true, force: true })
   }
 })

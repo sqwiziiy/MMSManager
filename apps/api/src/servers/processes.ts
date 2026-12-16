@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { asc, count, desc, eq, gt, isNull, lt, max, min, and, sql } from 'drizzle-orm'
 import type { FileHandle } from 'node:fs/promises'
 import type { AppDatabase } from '../db/client.js'
-import { localServerBackupRestores, localServerConsoleEntries, localServerEvents, localServerRemovalOperations, localServerRuntime, localServerSessions, localServers } from '../db/schema.js'
+import { localServerBackupRestores, localServerConsoleEntries, localServerEvents, localServerRemovalOperations, localServerRuntime, localServerSessions, localServerWorldOperations, localServers } from '../db/schema.js'
 import { jvmOptionsSchema } from '@mmsmanager/shared'
 import type { ServerRuntime, ServerConsoleEntry, ServerConsoleSession, ServerPlayerList, ServerPlayerAction, ServerPlayerActionResult } from '@mmsmanager/shared'
 import type { ServerRegistry } from './registry.js'
@@ -160,6 +160,12 @@ export class ServerProcessManager {
   private bootId = ''
   private rawLogQueue: Promise<void> = Promise.resolve()
   private totalRawLogBytes = 0
+
+  private requireNoPendingWorldOperation(serverId: string): void {
+    const pending = this.db.select({ id: localServerWorldOperations.id }).from(localServerWorldOperations)
+      .where(and(eq(localServerWorldOperations.serverId, serverId), sql`${localServerWorldOperations.status} IN ('prepared', 'recovery-required')`)).get()
+    if (pending) throw new ServerProcessError('SERVER_WORLD_RECOVERY_REQUIRED', 'A world operation needs recovery before this server can be changed or started.')
+  }
 
   constructor(
     private readonly db: AppDatabase,
@@ -406,7 +412,14 @@ export class ServerProcessManager {
 
   /** Serializes safe server-file changes against start/stop and proves the running child is owned here. */
   async withServerFileMutation<T>(serverId: string, operation: (running: boolean) => Promise<T>): Promise<T> {
+    const { running, release } = this.acquireServerFileOperation(serverId)
+    try { return await operation(running) } finally { release() }
+  }
+
+  /** Holds the file-operation lock until the caller closes its stream. */
+  acquireServerFileOperation(serverId: string): { running: boolean; release: () => void } {
     if (this.lifecycleOperations.has(serverId) || this.starting.has(serverId) || this.fileMutations.has(serverId)) throw new ServerProcessError('SERVER_FILE_BUSY', 'Another server lifecycle or file operation is already in progress.')
+    this.requireNoPendingWorldOperation(serverId)
     const server = this.serverRow(serverId)
     this.requirePanelManaged(server)
     const runtime = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
@@ -417,7 +430,12 @@ export class ServerProcessManager {
       throw new ServerProcessError('SERVER_FILE_BUSY', `File changes are unavailable while the server is ${runtime?.status ?? 'unavailable'}.`)
     }
     this.fileMutations.add(serverId)
-    try { return await operation(running) } finally { this.fileMutations.delete(serverId) }
+    let released = false
+    return { running, release: () => {
+      if (released) return
+      released = true
+      this.fileMutations.delete(serverId)
+    } }
   }
 
   /** Holds the shared start/file-operation lock and permits archive work only for a known stopped managed server. */
@@ -427,8 +445,9 @@ export class ServerProcessManager {
   }
 
   /** Holds the stopped-server lock until a streaming caller explicitly releases it. */
-  async acquireStoppedServerOperation(serverId: string, allowPendingRestore = false): Promise<() => void> {
+  async acquireStoppedServerOperation(serverId: string, allowPendingRestore = false, allowPendingWorld = false): Promise<() => void> {
     if (this.lifecycleOperations.has(serverId) || this.starting.has(serverId) || this.fileMutations.has(serverId)) throw new ServerProcessError('SERVER_FILE_BUSY', 'Another server lifecycle or file operation is already in progress.')
+    if (!allowPendingWorld) this.requireNoPendingWorldOperation(serverId)
     const server = this.serverRow(serverId)
     this.requirePanelManaged(server)
     this.fileMutations.add(serverId)
@@ -462,6 +481,7 @@ export class ServerProcessManager {
     if (this.lifecycleOperations.has(serverId) || this.starting.has(serverId) || this.fileMutations.has(serverId)) {
       throw new ServerProcessError('SERVER_OPERATION_BUSY', 'A server start, process, file, backup, or restore operation is still active.')
     }
+    this.requireNoPendingWorldOperation(serverId)
     const server = this.serverRow(serverId)
     if (server.removedAt) throw new ServerProcessError('SERVER_NOT_FOUND', 'This server has already been removed from the active inventory.')
     if (mode === 'permanent' && (server.source !== 'created' || !server.managed)) {
@@ -513,6 +533,7 @@ export class ServerProcessManager {
     if (this.fileMutations.has(serverId)) throw new ServerProcessError('SERVER_FILE_BUSY', 'A server file operation is in progress.')
     if (this.starting.has(serverId)) throw new ServerProcessError('SERVER_ALREADY_STARTING', 'A start request is already being processed for this server.')
     if (this.lifecycleOperations.has(serverId)) throw new ServerProcessError('SERVER_OPERATION_BUSY', 'Another lifecycle operation is already in progress for this server.')
+    this.requireNoPendingWorldOperation(serverId)
     this.lifecycleOperations.add(serverId)
     this.starting.add(serverId)
     try {

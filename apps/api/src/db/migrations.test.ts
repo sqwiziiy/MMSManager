@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { eq } from 'drizzle-orm'
 import { openDatabase } from './client.js'
-import { backupSettings, localServerAutomation, localServerAutomationJobs, localServerConsoleEntries, localServerRestartJobs, localServerRestartSchedules, localServers, machineSamples, machines, serverAccessGrants, sessions, users } from './schema.js'
+import { backupSettings, fileLimitSettings, localServerAutomation, localServerAutomationJobs, localServerConsoleEntries, localServerRestartJobs, localServerRestartSchedules, localServers, machineSamples, machines, serverAccessGrants, serverFileAccess, sessions, users } from './schema.js'
 
 describe('additive database migrations', () => {
   let directory: string | null = null
@@ -242,6 +242,11 @@ describe('additive database migrations', () => {
     expect(opened.native.prepare("SELECT action, detail FROM local_server_events WHERE server_id = ? AND action = 'server-access-trusted-management-revoked'").all(server)).toEqual([
       { action: 'server-access-trusted-management-revoked', detail: JSON.stringify({ memberUserId: member, manageFiles: 1, manageMods: 1 }) },
     ])
+    const scoped = opened.db.select().from(serverFileAccess).where(eq(serverFileAccess.userId, member)).get()
+    expect(scoped).toMatchObject({ serverId: server, revision: 1 })
+    expect(JSON.parse(scoped!.operations)).toEqual(['list', 'read', 'download'])
+    expect(JSON.parse(scoped!.rules)).toEqual(['list', 'read', 'download'].map((operation) => ({ operation, path: '', scope: 'subtree', effect: 'allow' })))
+    expect(opened.db.select().from(fileLimitSettings).get()).toMatchObject({ id: 1, textBytes: 524288, downloadBytes: 16777216, uploadBytes: 67108864, batchBytes: 268435456 })
     expect(opened.native.pragma('integrity_check', { simple: true })).toBe('ok')
   })
 

@@ -358,6 +358,12 @@ describe('authenticated local API', () => {
 
     const readOnly = await saveGrant(scoped({ viewLogs: true, viewPlayers: true, viewFiles: true, viewSettings: true, viewBackups: true }))
     expect(readOnly.statusCode).toBe(200)
+    const fileRules = await app.inject({ method: 'PUT', url: `${route}/files/${member.id}`, headers: adminHeaders, payload: {
+      revision: 0, operations: ['list', 'read', 'download'],
+      rules: ['list', 'read', 'download'].map((operation) => ({ operation, path: '', scope: 'subtree', effect: 'allow' })),
+    } })
+    expect(fileRules.statusCode, fileRules.body).toBe(200)
+    expect((await app.inject({ method: 'GET', url: `${route}/files/${member.id}`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(403)
     expect((await app.inject({ method: 'GET', url: `/api/v1/servers/${serverId}/console`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(200)
     expect((await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${serverId}/files`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(200)
     expect((await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${serverId}/files/read?path=notes.txt`, headers: { ...requestHeaders, cookie: memberCookie } })).json()).toMatchObject({ text: 'Fixture file content\n' })
@@ -972,10 +978,12 @@ describe('authenticated local API', () => {
     const onlineModeConfirmationMissing = await app.inject({ method: 'PATCH', url: `/api/v1/admin/servers/${id}/properties`, headers: adminHeaders, payload: { onlineMode: false, expectedSha256: propertiesHash } })
     expect(onlineModeConfirmationMissing.statusCode).toBe(409)
     expect(onlineModeConfirmationMissing.json()).toMatchObject({ error: { code: 'ONLINE_MODE_CONFIRMATION_REQUIRED' } })
+    const beforeUnownedProcess = await readFile(join(managedDirectory, 'server.properties'), 'utf8')
     await opened.db.update(localServerRuntime).set({ status: 'running', updatedAt: now }).where(eq(localServerRuntime.serverId, id)).run()
     const onlineModeRunning = await app.inject({ method: 'PATCH', url: `/api/v1/admin/servers/${id}/properties`, headers: adminHeaders, payload: { onlineMode: false, confirmOnlineModeChange: true, expectedSha256: propertiesHash } })
     expect(onlineModeRunning.statusCode).toBe(409)
-    expect(onlineModeRunning.json()).toMatchObject({ error: { code: 'ONLINE_MODE_REQUIRES_STOPPED' } })
+    expect(onlineModeRunning.json()).toMatchObject({ error: { code: 'PROCESS_NOT_OWNED' } })
+    expect(await readFile(join(managedDirectory, 'server.properties'), 'utf8')).toBe(beforeUnownedProcess)
     await opened.db.update(localServerRuntime).set({ status: 'stopped', updatedAt: now }).where(eq(localServerRuntime.serverId, id)).run()
     const onlineModeSaved = await app.inject({ method: 'PATCH', url: `/api/v1/admin/servers/${id}/properties`, headers: adminHeaders, payload: { onlineMode: false, confirmOnlineModeChange: true, expectedSha256: propertiesHash } })
     expect(onlineModeSaved.statusCode).toBe(200)

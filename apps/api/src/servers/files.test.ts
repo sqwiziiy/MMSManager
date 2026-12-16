@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
+import { once } from 'node:events'
+import { vi } from 'vitest'
 import { eq } from 'drizzle-orm'
 import yauzl from 'yauzl'
 import { localServerEvents, localServerFileRecoveries, localServerFileTrash, localServerRuntime, localServers, serverAccessGrants, users } from '../db/schema.js'
@@ -11,6 +13,15 @@ import { openDatabase } from '../db/client.js'
 import { ServerRegistry } from './registry.js'
 import { ServerProcessManager } from './processes.js'
 import { ServerFileService } from './files.js'
+import { ServerFileAccessService } from '../auth/file-access.js'
+import { FileLimitsService } from './file-limits.js'
+import { DEFAULT_FILE_LIMITS, fileLimitsSchema } from '@mmsmanager/shared'
+
+async function downloadBytes(download: Awaited<ReturnType<ServerFileService['download']>>): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  for await (const chunk of download.stream) chunks.push(Buffer.from(chunk as Uint8Array))
+  return Buffer.concat(chunks)
+}
 
 describe('managed server file manager', () => {
   let temp: string
@@ -73,12 +84,14 @@ describe('managed server file manager', () => {
     await service.create(managedId, userId, 'notes/new.txt', 'file', 'created text\n')
     const uploaded = await service.upload(managedId, userId, 'config', 'uploaded.txt', Readable.from([Buffer.from('uploaded safely\n')]), () => false)
     expect(uploaded.entries.map((item) => item.name)).toContain('uploaded.txt')
-    await expect(service.download(managedId, 'config/uploaded.txt', userId)).resolves.toMatchObject({ name: 'uploaded.txt', bytes: Buffer.from('uploaded safely\n') })
+    const download = await service.download(managedId, 'config/uploaded.txt', userId)
+    expect(download.name).toBe('uploaded.txt')
+    expect(await downloadBytes(download)).toEqual(Buffer.from('uploaded safely\n'))
     await expect(service.upload(managedId, userId, 'config', 'uploaded.txt', Readable.from([Buffer.from('replace')]), () => false)).rejects.toMatchObject({ code: 'FILE_ALREADY_EXISTS' })
     await expect(service.upload(managedId, userId, 'config', 'fake.sh', Readable.from([Buffer.from('echo unsafe')]), () => false)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
     const binaryImage = Buffer.from([0x00, 0xff, 0x10])
     await service.upload(managedId, userId, 'config', 'fake.png', Readable.from([binaryImage]), () => false)
-    await expect(service.download(managedId, 'config/fake.png', userId)).resolves.toMatchObject({ bytes: binaryImage })
+    expect(await downloadBytes(await service.download(managedId, 'config/fake.png', userId))).toEqual(binaryImage)
     await service.rename(managedId, userId, 'notes/new.txt', 'renamed.txt')
     const moved = await service.move(managedId, userId, 'notes/renamed.txt', 'config')
     expect(moved.path).toBe('notes')
@@ -178,6 +191,10 @@ describe('managed server file manager', () => {
     const at = new Date().toISOString()
     await opened.db.insert(users).values({ id: member, username: 'member', usernameKey: 'member', displayName: 'Member', role: 'member', passwordHash: 'fixture', createdAt: at, updatedAt: at, passwordChangedAt: at }).run()
     await opened.db.insert(serverAccessGrants).values({ serverId: managedId, userId: member, viewServer: true, viewFiles: true, manageFiles: true, createdAt: at, updatedAt: at }).run()
+    new ServerFileAccessService(opened.db, Date.now, registry.managedRoot).update(managedId, member, userId, {
+      revision: 0, operations: ['list', 'read', 'download'],
+      rules: (['list', 'read', 'download'] as const).map((operation) => ({ operation, path: '', scope: 'subtree', effect: 'allow' })),
+    })
     await writeFile(join(serverDirectory, 'config', '.env'), 'private')
     await writeFile(join(serverDirectory, 'config', 'api-token.json'), 'private')
     await mkdir(join(serverDirectory, 'world', 'serverconfig'), { recursive: true })
@@ -213,6 +230,137 @@ describe('managed server file manager', () => {
     expect(await service.listRecoveries(managedId, 'readme.txt', userId)).toHaveLength(0)
   })
 
+  it('streams bounded downloads while holding the lifecycle lock and releases it on cancellation', async () => {
+    const bytes = Buffer.alloc(180_000, 0x61)
+    await writeFile(join(serverDirectory, 'large.txt'), bytes)
+    const download = await service.download(managedId, 'large.txt', userId)
+    expect(download.sizeBytes).toBe(bytes.length)
+    await expect(processes.withStoppedServerOperation(managedId, async () => true)).rejects.toMatchObject({ code: 'SERVER_FILE_BUSY' })
+    await expect(service.rename(managedId, userId, 'large.txt', 'other.txt')).rejects.toMatchObject({ code: 'SERVER_FILE_BUSY' })
+    const iterator = download.stream[Symbol.asyncIterator]()
+    const first = await iterator.next()
+    expect((first.value as Buffer).byteLength).toBeLessThanOrEqual(64 * 1024)
+    const closed = once(download.stream, 'close')
+    download.cancel()
+    await closed
+    await vi.waitFor(() => {
+      const { release } = processes.acquireServerFileOperation(managedId)
+      release()
+    })
+    expect(await downloadBytes(await service.download(managedId, 'large.txt', userId))).toEqual(bytes)
+  })
+
+  it('enforces persisted limits at boundaries and rejects invalid settings without side effects', async () => {
+    const limits = new FileLimitsService(opened.db)
+    expect(limits.get()).toEqual(DEFAULT_FILE_LIMITS)
+    const small = { textBytes: 1024, downloadBytes: 1024, uploadBytes: 1024, batchBytes: 2048 }
+    expect(fileLimitsSchema.safeParse({ ...small, batchBytes: 1023 }).success).toBe(false)
+    expect(fileLimitsSchema.safeParse({ ...small, textBytes: Number.MAX_SAFE_INTEGER }).success).toBe(false)
+    expect(fileLimitsSchema.safeParse({ ...small, downloadBytes: Infinity }).success).toBe(false)
+    expect(() => limits.update(randomUUID(), small)).toThrow('Administrator')
+    expect(limits.update(userId, small)).toEqual(small)
+    expect(new FileLimitsService(opened.db).get()).toEqual(small)
+    await writeFile(join(serverDirectory, 'boundary.txt'), Buffer.alloc(1024, 0x61))
+    await writeFile(join(serverDirectory, 'too-large.txt'), Buffer.alloc(1025, 0x61))
+    expect((await service.read(managedId, 'boundary.txt', userId)).text).toHaveLength(1024)
+    expect((await service.read(managedId, 'too-large.txt', userId)).contentState).toBe('oversized')
+    expect(await downloadBytes(await service.download(managedId, 'boundary.txt', userId))).toHaveLength(1024)
+    await expect(service.download(managedId, 'too-large.txt', userId)).rejects.toMatchObject({ code: 'FILE_TOO_LARGE' })
+    await expect(service.upload(managedId, userId, 'config', 'over.txt', Readable.from([Buffer.alloc(1025, 0x61)]), () => false)).rejects.toMatchObject({ code: 'FILE_TOO_LARGE' })
+    await expect(lstat(join(serverDirectory, 'config', 'over.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('rejects renamed executable content and a download revoked before streaming', async () => {
+    const member = randomUUID()
+    const at = new Date().toISOString()
+    await opened.db.insert(users).values({ id: member, username: 'stream-member', usernameKey: 'stream-member', displayName: 'Member', role: 'member', passwordHash: 'fixture', createdAt: at, updatedAt: at, passwordChangedAt: at }).run()
+    await opened.db.insert(serverAccessGrants).values({ serverId: managedId, userId: member, viewServer: true, viewFiles: true, createdAt: at, updatedAt: at }).run()
+    const access = new ServerFileAccessService(opened.db, Date.now, registry.managedRoot)
+    access.update(managedId, member, userId, { revision: 0, operations: ['list', 'read', 'download'], rules: ['list', 'read', 'download'].map((operation) => ({ operation: operation as 'list' | 'read' | 'download', path: '', scope: 'subtree', effect: 'allow' })) })
+    await writeFile(join(serverDirectory, 'config', 'renamed.txt'), Buffer.from('504b030400000000', 'hex'))
+    await symlink(outside, join(serverDirectory, 'config', 'linked.txt'))
+    await link(outside, join(serverDirectory, 'config', 'hard.txt'))
+    const names = (await service.list(managedId, 'config', member)).entries.map((entry) => entry.name)
+    for (const name of ['renamed.txt', 'linked.txt', 'hard.txt']) expect(names).not.toContain(name)
+    await expect(service.read(managedId, 'config/renamed.txt', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    await expect(service.download(managedId, 'config/renamed.txt', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    const download = await service.download(managedId, 'readme.txt', member)
+    access.update(managedId, member, userId, { revision: 1, operations: [], rules: [] })
+    await expect(downloadBytes(download)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+  })
+
+  it('enforces explicit scoped reads, inherited denies and live revocation without leaking names', async () => {
+    const member = randomUUID()
+    const other = randomUUID()
+    const at = new Date().toISOString()
+    await opened.db.insert(users).values([member, other].map((id, index) => ({
+      id, username: 'scope-' + index, usernameKey: 'scope-' + index, displayName: 'Scope', role: 'member' as const,
+      passwordHash: 'fixture', createdAt: at, updatedAt: at, passwordChangedAt: at,
+    }))).run()
+    await opened.db.insert(serverAccessGrants).values([member, other].map((userId) => ({
+      serverId: managedId, userId, viewServer: true, viewFiles: true, createdAt: at, updatedAt: at,
+    }))).run()
+    const access = new ServerFileAccessService(opened.db, Date.now, registry.managedRoot)
+    await mkdir(join(serverDirectory, 'config', 'private'), { recursive: true })
+    await writeFile(join(serverDirectory, 'config', 'private', 'hidden.txt'), 'hidden')
+    await writeFile(join(serverDirectory, 'config', 'public.txt'), 'public')
+    await writeFile(join(serverDirectory, 'config', 'hidden.txt'), 'hidden')
+    await expect(service.list(managedId, '', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    const config = {
+      revision: 0, operations: ['list', 'read', 'download'] as const,
+      rules: [
+        ...(['list', 'read', 'download'] as const).map((operation) => ({ operation, path: '', scope: 'subtree' as const, effect: 'allow' as const })),
+        { operation: 'list' as const, path: 'CONFIG/private', scope: 'subtree' as const, effect: 'deny' as const },
+        ...(['read', 'download'] as const).map((operation) => ({ operation, path: 'config/hidden.txt', scope: 'file' as const, effect: 'deny' as const })),
+      ],
+    }
+    access.update(managedId, member, userId, { ...config, operations: [...config.operations] })
+    expect(access.get(managedId, member, 'config/public.txt').effective).toContainEqual(expect.objectContaining({ operation: 'read', allowed: true, source: 'inherited' }))
+    const listed = await service.list(managedId, 'config', member)
+    expect(listed.entries.map((entry) => entry.name)).toContain('public.txt')
+    expect(listed.entries.map((entry) => entry.name)).not.toContain('private')
+    expect(listed.entries.map((entry) => entry.name)).not.toContain('hidden.txt')
+    await expect(service.read(managedId, 'config/private/hidden.txt', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    await expect(service.download(managedId, 'config/hidden.txt', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    await expect(service.read(managedId, 'config/public.txt', other)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    await expect(service.read(managedId, 'world/serverconfig/settings.toml', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    expect(() => access.update(managedId, member, member, { ...config, operations: [...config.operations] })).toThrow()
+    expect(() => access.update(managedId, member, userId, { ...config, operations: [...config.operations] })).toThrow('changed')
+    access.update(managedId, member, userId, { revision: 1, operations: [], rules: [] })
+    await expect(service.read(managedId, 'config/public.txt', member)).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+    expect(await readFile(join(serverDirectory, 'config', 'public.txt'), 'utf8')).toBe('public')
+    expect(opened.db.select().from(localServerEvents).all().filter((event) => event.action === 'server-file-access-updated')).toHaveLength(2)
+  })
+
+  it('rejects unsafe scope rules, aliases and revoked access during a read', async () => {
+    const member = randomUUID()
+    const at = new Date().toISOString()
+    await opened.db.insert(users).values({ id: member, username: 'scoped', usernameKey: 'scoped', displayName: 'Scoped', role: 'member', passwordHash: 'fixture', createdAt: at, updatedAt: at, passwordChangedAt: at }).run()
+    await opened.db.insert(serverAccessGrants).values({ serverId: managedId, userId: member, viewServer: true, viewFiles: true, createdAt: at, updatedAt: at }).run()
+    const access = new ServerFileAccessService(opened.db, Date.now, registry.managedRoot)
+    for (const path of ['../readme.txt', 'world/serverconfig/a.toml', 'mods/example.jar', 'config/.env', 'config/../readme.txt']) {
+      expect(() => access.update(managedId, member, userId, { revision: 0, operations: ['read'], rules: [{ operation: 'read', path, scope: 'file', effect: 'allow' }] })).toThrow()
+    }
+    const config = { revision: 0, operations: ['list', 'read'] as const, rules: (['list', 'read'] as const).map((operation) => ({ operation, path: '', scope: 'subtree' as const, effect: 'allow' as const })) }
+    access.update(managedId, member, userId, { ...config, operations: [...config.operations] })
+    await writeFile(join(serverDirectory, 'config', 'Case.txt'), 'one')
+    await writeFile(join(serverDirectory, 'config', 'case.txt'), 'two')
+    expect((await service.list(managedId, 'config', member)).entries.map((entry) => entry.name)).not.toEqual(expect.arrayContaining(['Case.txt', 'case.txt']))
+    await expect(service.read(managedId, 'config/Case.txt', member)).rejects.toMatchObject({ code: 'FILE_NAME_COLLISION' })
+    let entered!: () => void
+    let release!: () => void
+    const enteredGate = new Promise<void>((resolve) => { entered = resolve })
+    const releaseGate = new Promise<void>((resolve) => { release = resolve })
+    const paused = new ServerFileService(opened.db, registry, processes, Date.now, async () => {
+      entered(); await releaseGate; return readFile('/proc/self/mountinfo', 'utf8')
+    })
+    const reading = paused.read(managedId, 'readme.txt', member)
+    await enteredGate
+    access.update(managedId, member, userId, { revision: 1, operations: [], rules: [] })
+    release()
+    await expect(reading).rejects.toMatchObject({ code: 'FILE_PROTECTED' })
+  })
+
   it('rejects case-folded and Unicode-normalized aliases on create, upload and rename', async () => {
     await writeFile(join(serverDirectory, 'config', 'café.txt'), 'existing')
     await writeFile(join(serverDirectory, 'config', 'rename-source.txt'), 'rename source')
@@ -235,7 +383,7 @@ describe('managed server file manager', () => {
     expect(await readFile(join(serverDirectory, 'config', 'resource-pack', 'data', 'chunk.bin'))).toEqual(binary)
     expect(await readFile(join(serverDirectory, 'config', 'notes', 'readme.txt'), 'utf8')).toBe('fixture note\n')
     expect(await readdir(join(serverDirectory, 'config', 'empty', 'child'))).toEqual([])
-    await expect(service.download(managedId, 'config/resource-pack/data/chunk.bin', userId)).resolves.toMatchObject({ bytes: binary })
+    expect(await downloadBytes(await service.download(managedId, 'config/resource-pack/data/chunk.bin', userId))).toEqual(binary)
 
     await expect(service.uploadBatch(managedId, userId, 'config', manifest, uploads())).rejects.toMatchObject({ code: 'FILE_ALREADY_EXISTS' })
     expect(await readFile(join(serverDirectory, 'config', 'resource-pack', 'data', 'chunk.bin'))).toEqual(binary)

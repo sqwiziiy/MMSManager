@@ -1,13 +1,14 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest'
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { eq } from 'drizzle-orm'
-import { localServerEvents, localServerPropertiesBackups, localServerRuntime, localServers, users } from '../db/schema.js'
+import { localServerEvents, localServerPropertiesBackups, localServerRuntime, localServers, serverAccessGrants, users } from '../db/schema.js'
 import { openDatabase } from '../db/client.js'
 import { ServerRegistry } from './registry.js'
 import { ServerPropertiesManager } from './properties.js'
+import { ServerProcessManager } from './processes.js'
 
 describe('managed server.properties editor', () => {
   let temp: string
@@ -15,6 +16,7 @@ describe('managed server.properties editor', () => {
   let opened: Awaited<ReturnType<typeof openDatabase>>
   let registry: ServerRegistry
   let manager: ServerPropertiesManager
+  let processes: ServerProcessManager
   let userId: string
   let managedId: string
   let importedId: string
@@ -27,7 +29,15 @@ describe('managed server.properties editor', () => {
     opened = await openDatabase({ path: join(temp, 'state.sqlite') })
     registry = new ServerRegistry(opened.db, temp, { MMSMANAGER_SERVER_ROOT: root })
     await registry.prepare()
-    manager = new ServerPropertiesManager(opened.db, registry, () => Date.parse('2026-11-23T12:00:00.000Z'), async () => true)
+    processes = new ServerProcessManager(opened.db, registry)
+    // Some tests simulate a running process in SQLite without spawning a child.
+    const simulatedLocks: Pick<ServerProcessManager, 'withServerFileMutation'> = {
+      withServerFileMutation: async (id, operation) => {
+        const runtime = opened.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, id)).get()
+        return runtime?.status === 'running' ? operation(true) : processes.withServerFileMutation(id, operation)
+      },
+    }
+    manager = new ServerPropertiesManager(opened.db, registry, simulatedLocks, () => Date.parse('2026-11-23T12:00:00.000Z'), async () => true)
     userId = randomUUID()
     const now = new Date().toISOString()
     await opened.db.insert(users).values({ id: userId, username: 'properties-test', usernameKey: 'properties-test', displayName: 'Properties Test', role: 'administrator', passwordHash: 'test-only-hash', createdAt: now, updatedAt: now, passwordChangedAt: now })
@@ -53,6 +63,30 @@ describe('managed server.properties editor', () => {
     const current = await manager.get(managedId)
     return manager.update(managedId, userId, settings, { ...options, expectedSha256: current.sha256 })
   }
+
+  it('coordinates property edits and recovery with the stopped-server operation lock', async () => {
+    const saved = await updateProperties({ motd: 'A new fixture value' })
+    const lockManager = new ServerPropertiesManager(opened.db, registry, processes)
+    const release = await processes.acquireStoppedServerOperation(managedId)
+    try {
+      await expect(lockManager.update(managedId, userId, { motd: 'Blocked' }, { expectedSha256: saved.sha256 }))
+        .rejects.toMatchObject({ code: 'SERVER_FILE_BUSY' })
+      await expect(lockManager.restore(managedId, userId, saved.backups[0]!.id, saved.sha256))
+        .rejects.toMatchObject({ code: 'SERVER_FILE_BUSY' })
+      expect((await lockManager.get(managedId)).sha256).toBe(saved.sha256)
+    } finally { release() }
+  })
+
+  it('keeps advanced configuration and recovery restricted to Administrators', async () => {
+    const at = new Date().toISOString()
+    await opened.db.update(users).set({ role: 'member' }).where(eq(users.id, userId)).run()
+    await opened.db.insert(serverAccessGrants).values({ serverId: managedId, userId, viewServer: true, viewSettings: true, manageSettings: true, createdAt: at, updatedAt: at }).run()
+    const before = await manager.get(managedId)
+    await expect(updateProperties({}, { advancedProperties: { 'enable-command-block': 'true' } })).rejects.toMatchObject({ code: 'PROPERTY_ACCESS_FORBIDDEN' })
+    expect((await manager.get(managedId)).sha256).toBe(before.sha256)
+    const basic = await updateProperties({ motd: 'A safe fixture' })
+    await expect(manager.restore(managedId, userId, basic.backups[0]!.id, basic.sha256)).rejects.toMatchObject({ code: 'PROPERTY_ACCESS_FORBIDDEN' })
+  })
 
   it('backs up before an atomic edit, preserves comments and unsupported keys, and marks a live server for restart', async () => {
     await opened.db.insert(localServerRuntime).values({ serverId: managedId, status: 'running', updatedAt: new Date().toISOString(), restartRequired: false }).run()
@@ -82,6 +116,10 @@ describe('managed server.properties editor', () => {
     await symlink(externalPath, join(managedDirectory, 'server.properties'))
     await expect(manager.get(managedId)).rejects.toMatchObject({ code: 'PROPERTIES_FILE_UNSAFE' })
     await expect(updateProperties({ motd: 'Should not write' })).rejects.toMatchObject({ code: 'PROPERTIES_FILE_UNSAFE' })
+    expect(await readFile(externalPath, 'utf8')).toBe(original)
+    await rm(join(managedDirectory, 'server.properties'))
+    await link(externalPath, join(managedDirectory, 'server.properties'))
+    await expect(manager.get(managedId)).rejects.toMatchObject({ code: 'PROPERTIES_FILE_UNSAFE' })
     expect(await readFile(externalPath, 'utf8')).toBe(original)
   })
 

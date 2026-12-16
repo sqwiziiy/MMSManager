@@ -42,6 +42,7 @@ import {
   serverPropertiesRestorePreviewResultSchema,
   serverPropertiesRestoreResultSchema,
   serverWorldsResultSchema,
+  worldRenameResultSchema,
   serverBackupsResultSchema,
   serverBackupCreateResultSchema,
   serverBackupPreviewResultSchema,
@@ -403,6 +404,11 @@ export async function restoreServerProperties(serverId: string, backupId: string
 export async function getServerWorlds(serverId: string, signal?: AbortSignal): Promise<ServerWorlds> {
   return (await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/worlds`, serverWorldsResultSchema, { signal })).worlds
 }
+export function renameServerWorld(serverId: string, source: string, destination: string, confirmation: string, signal: AbortSignal) {
+  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/worlds/rename`, worldRenameResultSchema, {
+    method: 'POST', body: JSON.stringify({ source, destination, confirmation }), signal,
+  })
+}
 
 export async function getServerHistoryCalendar(scope: ServerHistoryScope, year: number, month: number, signal?: AbortSignal): Promise<ServerHistoryCalendar> {
   const query = new URLSearchParams({ scope, year: String(year), month: String(month) })
@@ -511,20 +517,15 @@ export function uploadServerFiles(
   return { promise, cancel: () => xhr.abort() }
 }
 
-export async function downloadServerFile(serverId: string, path: string): Promise<void> {
+export function downloadServerFile(serverId: string, path: string): Promise<void> {
   const query = new URLSearchParams({ path })
-  const response = await apiRequestResponse(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/download?${query}`, { headers: { accept: 'application/octet-stream' } })
-  let fileName = 'server-file'
-  const encodedName = response.headers.get('content-disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
-  if (encodedName) { try { fileName = decodeURIComponent(encodedName) } catch { /* keep the safe fallback name */ } }
-  const objectUrl = URL.createObjectURL(await response.blob())
   const anchor = document.createElement('a')
-  anchor.href = objectUrl
-  anchor.download = fileName
+  anchor.href = `/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/download?${query}`
+  anchor.download = ''
   document.body.append(anchor)
   anchor.click()
   anchor.remove()
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  return Promise.resolve()
 }
 
 export function uploadServerMod(serverId: string, file: File, onProgress: (percent: number) => void): Promise<ServerModsInventory> {

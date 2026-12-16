@@ -556,6 +556,21 @@ export const localServerBackups = sqliteTable('local_server_backups', {
   check('local_server_backups_total_bytes_check', sql`${table.totalFileBytes} >= 0`),
 ])
 
+export const fileLimitSettings = sqliteTable('file_limit_settings', {
+  id: integer('id').primaryKey(),
+  textBytes: integer('text_bytes').notNull(),
+  downloadBytes: integer('download_bytes').notNull(),
+  uploadBytes: integer('upload_bytes').notNull(),
+  batchBytes: integer('batch_bytes').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => [
+  check('file_limit_singleton_check', sql`${table.id} = 1`),
+  check('file_limit_text_check', sql`${table.textBytes} BETWEEN 1024 AND 2097152`),
+  check('file_limit_download_check', sql`${table.downloadBytes} BETWEEN 1024 AND 1073741824`),
+  check('file_limit_upload_check', sql`${table.uploadBytes} BETWEEN 1024 AND 268435456`),
+  check('file_limit_batch_check', sql`${table.batchBytes} BETWEEN ${table.uploadBytes} AND 1073741824`),
+])
+
 export const backupSettings = sqliteTable('backup_settings', {
   id: integer('id').primaryKey(),
   maxArchiveBytes: integer('max_archive_bytes').notNull(),
@@ -569,6 +584,25 @@ export const backupSettings = sqliteTable('backup_settings', {
   check('backup_settings_quota_check', sql`${table.storageQuotaBytes} IS NULL OR ${table.storageQuotaBytes} BETWEEN 1048576 AND 1099511627776`),
   check('backup_settings_entries_check', sql`${table.maxEntries} BETWEEN 1 AND 250000`),
   check('backup_settings_duration_check', sql`${table.maxDurationMinutes} BETWEEN 1 AND 360`),
+])
+
+export const localServerWorldOperations = sqliteTable('local_server_world_operations', {
+  id: text('id').primaryKey(),
+  serverId: text('server_id').notNull().references(() => localServers.id, { onDelete: 'cascade' }),
+  safetyBackupId: text('safety_backup_id').notNull().references(() => localServerBackups.id, { onDelete: 'restrict' }),
+  actorUserId: text('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  sourcePath: text('source_path').notNull(),
+  destinationPath: text('destination_path').notNull(),
+  sourceDevice: text('source_device').notNull(),
+  sourceInode: text('source_inode').notNull(),
+  previousWorldFolders: text('previous_world_folders').notNull(),
+  reservedWorldFolders: text('reserved_world_folders').notNull(),
+  status: text('status', { enum: ['prepared', 'completed', 'rolled-back', 'recovery-required'] }).notNull(),
+  createdAt: text('created_at').notNull(),
+  completedAt: text('completed_at'),
+}, (table) => [
+  index('local_server_world_operations_status_idx').on(table.serverId, table.status),
+  check('local_server_world_operations_status_check', sql`${table.status} IN ('prepared', 'completed', 'rolled-back', 'recovery-required')`),
 ])
 
 export const localServerBackupRestores = sqliteTable('local_server_backup_restores', {
@@ -703,6 +737,20 @@ export const backupDeletions = sqliteTable('backup_deletions', {
   actorUserId: text('actor_user_id').notNull(),
   createdAt: text('created_at').notNull(),
 })
+
+export const serverFileAccess = sqliteTable('server_file_access', {
+  serverId: text('server_id').notNull().references(() => localServers.id, { onDelete: 'cascade' }),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  operations: text('operations').notNull(),
+  rules: text('rules').notNull(),
+  revision: integer('revision').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  updatedBy: text('updated_by').references(() => users.id, { onDelete: 'set null' }),
+}, (table) => [
+  primaryKey({ columns: [table.serverId, table.userId], name: 'server_file_access_pk' }),
+  check('server_file_access_revision_check', sql`${table.revision} > 0`),
+  check('server_file_access_json_check', sql`json_valid(${table.operations}) AND json_valid(${table.rules})`),
+])
 export const serverBackupPolicies = sqliteTable('server_backup_policies', {
   serverId: text('server_id').primaryKey().references(() => localServers.id, { onDelete: 'cascade' }),
   skipUnchanged: integer('skip_unchanged', { mode: 'boolean' }).notNull().default(true),

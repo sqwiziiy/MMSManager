@@ -25,6 +25,8 @@ import { LocalServerRuntime } from './local-server-runtime'
 import { LocalServerAutomation } from './local-server-automation'
 import { ServerPropertiesEditor } from './server-properties-editor'
 import { SoftwareIdentity } from '../components/software-identity'
+import { FileAccessEditor } from '../components/file-access-editor'
+import { WorldRenameDialog } from '../components/world-rename-dialog'
 
 const FileCodeEditor = lazy(() => import('../components/file-code-editor'))
 
@@ -204,9 +206,9 @@ export function LocalServerDetail({ server }: { server: LocalServerSummary }) {
       ? <LocalConsole serverId={server.id} runtime={runtime} canSendCommands={hasPermission('sendConsoleCommands')} />
       : <SectionUnavailable title="Console unavailable" text="The live console requires an active panel-owned process session. Historical process output remains available in Logs." logsHref={`/servers/${server.id}/logs`} />)}
     {section === 'logs' && hasPermission('viewLogs') && <LocalLogs serverId={server.id} runtimeStatus={status} />}
-    {section === 'properties' && hasPermission('viewSettings') && <ServerPropertiesEditor serverId={server.id} managed={isManaged} runtimeStatus={runtime?.status ?? 'unavailable'} serverPort={server.port} processPort={runtime?.processPort ?? null} canEdit={hasPermission('manageSettings')} canRestore={isAdmin} />}
+    {section === 'properties' && hasPermission('viewSettings') && <ServerPropertiesEditor serverId={server.id} managed={isManaged} runtimeStatus={runtime?.status ?? 'unavailable'} serverPort={server.port} processPort={runtime?.processPort ?? null} canEdit={hasPermission('manageSettings')} canEditAdvanced={isAdmin} canRestore={isAdmin} />}
     {section === 'files' && hasPermission('viewFiles') && <LocalFiles serverId={server.id} serverName={displayName} managed={isManaged} isAdmin={isAdmin} runtimeStatus={status} canManage={isAdmin} canViewSettings={hasPermission('viewSettings')} />}
-    {section === 'worlds' && hasPermission('viewWorlds') && <LocalWorlds serverId={server.id} managed={isManaged} />}
+    {section === 'worlds' && hasPermission('viewWorlds') && <LocalWorlds serverId={server.id} managed={isManaged} isAdmin={isAdmin} runtimeStatus={status} />}
     {section === 'backups' && hasPermission('viewBackups') && <LocalServerBackups serverId={server.id} serverName={server.name} managed={isManaged} canView={hasPermission('viewBackups')} canCreate={hasPermission('createBackups')} isAdmin={isAdmin} runtimeStatus={status} />}
     {section === 'runtime' && <LocalServerRuntime serverId={server.id} managed={isManaged} isAdmin={isAdmin} />}
     {section === 'software' && (isAdmin ? <LocalServerSoftware server={server} stopped={status === 'stopped'} managed={isManaged} /> : <LockedDetail title="Administrator access required" text="Server software management is available only to Administrators." />)}
@@ -784,11 +786,13 @@ function SectionUnavailable({ title, text, logsHref }: { title: string; text: st
   return <Card className="section-unavailable"><div className="local-console-empty"><Shield size={20} /><strong>{title}</strong><span>{text}</span>{logsHref && <Link to={logsHref} className="text-link"><ScrollText size={14} /> View process history</Link>}</div></Card>
 }
 
-function LocalWorlds({ serverId, managed }: { serverId: string; managed: boolean }) {
+function LocalWorlds({ serverId, managed, isAdmin, runtimeStatus }: { serverId: string; managed: boolean; isAdmin: boolean; runtimeStatus: string }) {
   const [worlds, setWorlds] = useState<ServerWorlds | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
+  const [renamePath, setRenamePath] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const tr = (value: string) => translateText(value, currentLocale())
   useEffect(() => {
     if (!managed) { setLoading(false); return }
@@ -809,6 +813,7 @@ function LocalWorlds({ serverId, managed }: { serverId: string; managed: boolean
     <Card className="local-worlds-card">
         <div className="local-worlds-header"><div><div className="card-kicker"><Globe size={15} /> {tr('Worlds')}</div><h3>{tr('World folders')}</h3></div><Button icon={RotateCcw} disabled={loading} onClick={() => setReloadKey((value) => value + 1)}>{tr('Refresh')}</Button></div>
       {error && <div className="local-inline-error" role="alert">{tr(error)}<Button icon={RotateCcw} onClick={() => setReloadKey((value) => value + 1)}>{tr('Retry')}</Button></div>}
+      {notice && <p className="local-saved-note" role="status">{notice}</p>}
       {loading && <div className="local-files-empty" role="status"><span className="loading-pulse" /> {tr('Inspecting registered world folders…')}</div>}
       {!loading && worlds?.status === 'unavailable' && <div className="local-files-empty"><AlertTriangle size={19} /><strong>{tr('World inventory unavailable')}</strong><span>{tr(worlds.reason ?? 'The managed world inventory is unavailable.')}</span></div>}
       {worlds?.status === 'available' && <>
@@ -821,11 +826,15 @@ function LocalWorlds({ serverId, managed }: { serverId: string; managed: boolean
             <div className="local-world-stat"><span>{tr('Stored size')}</span><strong>{world.sizeBytes === null ? tr('Unavailable') : <span data-no-translate>{`${world.sizeComplete ? '' : '≥ '}${formatWorldSize(world.sizeBytes)}`}</span>}</strong></div>
             <div className="local-world-stat"><span>{tr('Last modified')}</span><strong>{world.modifiedAt ? new Date(world.modifiedAt).toLocaleString(currentLocale()) : tr('Unavailable')}</strong></div>
             <div className="local-world-stat"><span>{tr('Backup')}</span><strong>{world.backupAvailable ? tr('Available') : tr('None yet')}</strong></div>
+            {isAdmin && world.state === 'available' && !world.path.includes('/') && <Button icon={PencilLine} disabled={runtimeStatus !== 'stopped'} onClick={() => setRenamePath(world.path)}>{tr('Rename world folder')}</Button>}
           </article>)}
         </div>
-        <div className="local-worlds-note"><Shield size={15} /><span>{tr('World folders are read only here. Visual world previews are unavailable.')}</span></div>
+        <div className="local-worlds-note"><Shield size={15} /><span>{tr('World renames require a stopped server and a verified safety snapshot. World trash and restore remain unavailable.')}</span></div>
       </>}
     </Card>
+    {renamePath && <WorldRenameDialog serverId={serverId} source={renamePath}
+      onClose={(interrupted) => { setRenamePath(null); if (interrupted) { setNotice(tr('Cancellation requested. Refresh to check the world operation.')); setReloadKey((value) => value + 1) } }}
+      onComplete={(backupId) => { setRenamePath(null); setNotice(tr('World renamed. Safety snapshot') + ' · ' + backupId); setReloadKey((value) => value + 1) }} />}
   </div>
 }
 
@@ -856,7 +865,7 @@ const uploadErrorText: Record<string, string> = {
   FILE_NAME_COLLISION: 'Two files or folders have names that collide. Nothing was overwritten.',
   FILE_PATH_REJECTED: 'The upload contains an unsafe or too-deep folder path.',
   FILE_PROTECTED: 'A selected path is protected. Use the dedicated server tools for that item.',
-  FILE_TOO_LARGE: 'A file exceeds the 64 MiB limit.',
+  FILE_TOO_LARGE: 'A file exceeds the configured size limit.',
   FILE_UPLOAD_FAILED: 'The upload could not be completed. Refresh the folder and try again.',
   SERVER_NOT_PANEL_MANAGED: 'Files can only be uploaded to servers managed by MMSManager.',
 }
@@ -1188,7 +1197,7 @@ function LocalFiles({ serverId, serverName, managed, isAdmin, runtimeStatus, can
         </div>
       </form> : <div className="local-files-empty"><FileText size={19} /><strong>{tr(editor.contentState === 'oversized' ? 'Large text' : 'Binary file')}</strong>
         <span>{tr(editor.reason ?? 'Text preview is unavailable.')}</span>
-        {editor.sizeBytes <= 16 * 1024 * 1024 && <Button icon={ArrowDownToLine} onClick={() => void downloadServerFile(serverId, editor.path).catch((issue: unknown) => setEditorError(issue instanceof Error ? issue.message : tr('Download failed.')))}>{tr('Download')}</Button>}
+        {inventory?.entries.some((entry) => entry.path === editor.path && entry.canDownload) && <Button icon={ArrowDownToLine} onClick={() => void downloadServerFile(serverId, editor.path).catch((issue: unknown) => setEditorError(issue instanceof Error ? issue.message : tr('Download failed.')))}>{tr('Download')}</Button>}
       </div>}
       {editable && recoveries.length > 0 && <div className="local-file-recovery-list"><strong>{tr('Private recovery copies')}</strong>{recoveries.slice(0, 5).map((recovery) => <div key={recovery.id}>
         <span>{new Date(recovery.createdAt).toLocaleString(currentLocale())} · SHA-256 {recovery.sha256.slice(0, 10)}…</span>
@@ -1207,6 +1216,7 @@ function formatFileSize(bytes: number | null): string {
 }
 
 function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { serverId: string; software: string; managed: boolean; canManage: boolean; runtimeStatus: string }) {
+  const tr = (value: string) => translateText(value, currentLocale())
   const [inventory, setInventory] = useState<ServerModsInventory | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -1267,7 +1277,7 @@ function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { 
   const loaderLabel = software === 'fabric' ? 'Fabric mods' : software === 'paper' ? 'Paper plugins' : 'Mod and plugin files'
   return <div className="local-mods-layout">
     <Card className="local-mods-card">
-      <div className="local-mods-header"><div><div className="card-kicker"><Package size={15} /> File-backed inventory</div><h3>{loaderLabel}</h3><p>Reads JAR metadata from the registered server directory. Archives are never extracted.</p></div><div className="local-mods-header-actions"><Badge tone={inventory?.supported ? 'good' : 'warn'}>{inventory?.supported ? <span data-no-translate>{inventory.loader}</span> : software === 'vanilla' ? 'Not supported' : 'Unknown loader'}</Badge><Button icon={RefreshCw} disabled={loading || busy} onClick={() => void reload()}>Reload</Button></div></div>
+      <div className="local-mods-header"><div><div className="card-kicker"><Package size={15} /> File-backed inventory</div><h3>{tr(loaderLabel)}</h3><p>Reads JAR metadata from the registered server directory. Archives are never extracted.</p></div><div className="local-mods-header-actions"><Badge tone={inventory?.supported ? 'good' : 'warn'}>{inventory?.supported ? <span data-no-translate>{inventory.loader}</span> : software === 'vanilla' ? 'Not supported' : 'Unknown loader'}</Badge><Button icon={RefreshCw} disabled={loading || busy} onClick={() => void reload()}>Reload</Button></div></div>
       {!managed && <div className="local-inline-note"><Shield size={15} /> Imported server folders are read only.</div>}
       {inventory?.restartRequired && <div className="local-restart-banner"><RefreshCw size={16} /><span><strong>Restart required</strong><small>File changes are saved, but a running server does not hot-load or unload mods.</small></span></div>}
       {error && <div className="local-inline-error" role="alert">{error}</div>}
@@ -1282,8 +1292,8 @@ function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { 
         : error && !inventory ? <div className="local-mods-state"><AlertTriangle size={20} /><strong>Inventory unavailable</strong><Button icon={RefreshCw} onClick={() => void reload()}>Retry</Button></div>
           : !inventory?.supported ? <div className="local-mods-state"><Package size={20} /><strong>This server type is not supported</strong><span>Stage 5B supports Fabric mods and Paper plugins. Vanilla and unknown loaders do not have a managed mod directory.</span></div>
             : <>
-              <div className="local-mods-toolbar"><label className="local-mod-search"><Search size={15} /><input aria-label="Search mods and plugins" placeholder="Search files and metadata" value={query} onChange={(event) => setQuery(event.target.value)} /></label><div className="local-mod-filters" aria-label="Filter mod files">{(['all', 'enabled', 'disabled', 'quarantined'] as const).map((value) => <button type="button" key={value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{value === 'all' ? 'All' : value[0]!.toUpperCase() + value.slice(1)}</button>)}</div></div>
-              <div className="local-mod-counts"><span><strong>{inventory.items.filter((item) => item.state === 'enabled').length}</strong> enabled</span><span><strong>{inventory.items.filter((item) => item.state === 'disabled').length}</strong> disabled</span><span><strong>{inventory.items.filter((item) => item.state === 'quarantined').length}</strong> in quarantine</span><span className="local-mod-directory"><Folder size={13} /> <span data-no-translate>{inventory.loadDirectory}/</span></span></div>
+              <div className="local-mods-toolbar"><label className="local-mod-search"><Search size={15} /><input aria-label={tr('Search mods and plugins')} placeholder={tr('Search files and metadata')} value={query} onChange={(event) => setQuery(event.target.value)} /></label><div className="local-mod-filters" aria-label={tr('Filter mod files')}>{(['all', 'enabled', 'disabled', 'quarantined'] as const).map((value) => <button type="button" key={value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{tr(value === 'all' ? 'All' : value[0]!.toUpperCase() + value.slice(1))}</button>)}</div></div>
+              <div className="local-mod-counts"><span><strong>{inventory.items.filter((item) => item.state === 'enabled').length}</strong> {tr('enabled')}</span><span><strong>{inventory.items.filter((item) => item.state === 'disabled').length}</strong> {tr('disabled')}</span><span><strong>{inventory.items.filter((item) => item.state === 'quarantined').length}</strong> {tr('in quarantine')}</span><span className="local-mod-directory"><Folder size={13} /> <span data-no-translate>{inventory.loadDirectory}/</span></span></div>
               {inventory.truncated && <div className="local-inline-note">The inventory reached its safe scan limit. Some files may not be shown.</div>}
               {visibleItems.length ? <div className="local-mod-list">{visibleItems.map((item) => <LocalModRow key={`${item.state}:${item.id}`} item={item} canMutate={canMutate} busy={busy} onEnable={() => void mutate(() => setServerModEnabled(serverId, item.fileName, true), 'Mod enabled.')} onDisable={() => void mutate(() => setServerModEnabled(serverId, item.fileName, false), 'Mod disabled.')} onQuarantine={() => { if (window.confirm(`Move ${item.fileName} to recoverable quarantine? The file will be preserved outside the loader directory.`)) void mutate(() => quarantineServerMod(serverId, item.fileName), 'File moved to quarantine.') }} onRestore={() => void mutate(() => restoreQuarantinedMod(serverId, item.id), 'File restored to the loader directory.')} />)}</div>
                 : <div className="local-mods-state"><Package size={20} /><strong>{query ? 'No matching files' : filter === 'all' ? 'No mod or plugin JARs found' : `No ${filter} files`}</strong><span>{query ? 'Try a different search.' : `The ${inventory.loadDirectory}/ directory contains no recognized JAR files.`}</span></div>}
@@ -1294,9 +1304,10 @@ function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { 
 }
 
 function LocalModRow({ item, canMutate, busy, onEnable, onDisable, onQuarantine, onRestore }: { item: ServerModEntry; canMutate: boolean; busy: boolean; onEnable: () => void; onDisable: () => void; onQuarantine: () => void; onRestore: () => void }) {
+  const tr = (value: string) => translateText(value, currentLocale())
   const stateTone = item.state === 'enabled' ? 'good' : item.state === 'quarantined' ? 'warn' : 'neutral'
   const label = (verb: string) => `${translateText(verb, currentLocale())} ${item.fileName}`
-  return <article className="local-mod-row"><span className={`local-mod-file-icon state-${item.state}`}><Package size={17} /></span><div className="local-mod-info"><div className="local-mod-title"><strong data-no-translate>{item.name ?? item.fileName}</strong><Badge tone={stateTone}>{item.state}</Badge>{item.metadataState === 'unknown' && <Badge>Metadata unknown</Badge>}</div><p><span data-no-translate>{item.fileName}</span>{item.modId && <span> · ID <span data-no-translate>{item.modId}</span></span>}{item.artifactVersion && <span> · Version <span data-no-translate>{item.artifactVersion}</span></span>}</p><small>{item.metadataKind === 'fabric' ? 'Fabric metadata' : item.metadataKind === 'paper' ? 'Paper plugin metadata' : 'No recognized metadata'}{item.minecraftConstraint ? <> · <span data-no-translate>Minecraft</span> <span data-no-translate>{item.minecraftConstraint}</span></> : ''}{item.loaderConstraint ? <> · Loader <span data-no-translate>{item.loaderConstraint}</span></> : ''}{item.dependencies === null ? ' · Dependencies unknown' : item.dependencies.length ? <> · {translateText('Dependencies', currentLocale())} <span data-no-translate>{item.dependencies.join(', ')}</span></> : ''} · <span data-no-translate>{formatBytes(item.sizeBytes)}</span></small></div><div className="local-mod-actions">
+  return <article className="local-mod-row"><span className={`local-mod-file-icon state-${item.state}`}><Package size={17} /></span><div className="local-mod-info"><div className="local-mod-title"><strong data-no-translate>{item.name ?? item.fileName}</strong><Badge tone={stateTone}>{tr(item.state === 'quarantined' ? 'Quarantined' : item.state)}</Badge>{item.metadataState === 'unknown' && <Badge>{tr('Metadata unknown')}</Badge>}</div><p><span data-no-translate>{item.fileName}</span>{item.modId && <span> · ID <span data-no-translate>{item.modId}</span></span>}{item.artifactVersion && <span> · {tr('Version')} <span data-no-translate>{item.artifactVersion}</span></span>}</p><small>{tr(item.metadataKind === 'fabric' ? 'Fabric metadata' : item.metadataKind === 'paper' ? 'Paper plugin metadata' : 'No recognized metadata')}{item.minecraftConstraint ? <> · <span data-no-translate>Minecraft</span> <span data-no-translate>{item.minecraftConstraint}</span></> : ''}{item.loaderConstraint ? <> · Loader <span data-no-translate>{item.loaderConstraint}</span></> : ''}{item.dependencies === null ? <> · {tr('Dependencies unknown')}</> : item.dependencies.length ? <> · {translateText('Dependencies', currentLocale())} <span data-no-translate>{item.dependencies.join(', ')}</span></> : ''} · <span data-no-translate>{formatBytes(item.sizeBytes)}</span></small></div><div className="local-mod-actions">
     {item.state === 'enabled' && <Button className="local-row-icon-action" disabled={!canMutate || busy} icon={Ban} title={label('Disable')} aria-label={label('Disable')} onClick={onDisable} />}
     {item.state === 'disabled' && <Button className="local-row-icon-action" disabled={!canMutate || busy} icon={Check} title={label('Enable')} aria-label={label('Enable')} onClick={onEnable} />}
     {item.state === 'quarantined' ? <Button className="local-row-icon-action" disabled={!canMutate || busy} icon={RotateCcw} title={label('Restore')} aria-label={label('Restore')} onClick={onRestore} /> : <Button className="local-row-icon-action" kind="quiet" disabled={!canMutate || busy} icon={Trash2} title={label('Quarantine')} aria-label={label('Quarantine')} onClick={onQuarantine} />}
@@ -1463,6 +1474,7 @@ function LocalAccessPolicy({ server, isAdmin, selfPermissions, accessError }: { 
         <div className="access-admin-only"><LockKeyhole size={15} /><span>{accessText('Only Administrators can manage accounts, installations, runtime settings, schedules, backup restore and server deletion.')}</span></div>
       </>}
     </Card>
+    {isAdmin && server.managed && server.source === 'created' && selectedUser?.enabled && <FileAccessEditor key={selectedUser.userId} serverId={server.id} userId={selectedUser.userId} viewFiles={selectedUser.permissions.viewFiles} />}
     <Card className="local-access-summary"><SectionHeading title={accessText('Access rules')} description={accessText('Each account has its own permissions for this server.')} /><div><span>{accessText('Changes take effect as soon as they are saved.')}</span><Badge tone="good">{accessText('Immediate')}</Badge></div><div><span>{accessText('Members see only their own permissions.')}</span><Badge>{accessText('Private')}</Badge></div><div><span>{accessText(server.source === 'imported' ? 'Imported folders stay read only.' : 'Server management is available only for servers created by MMSManager.')}</span><Badge tone="warn">{accessText(server.source === 'imported' ? 'Read only' : 'Managed only')}</Badge></div></Card>
   </div>
 }

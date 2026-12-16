@@ -1,6 +1,7 @@
 import { extname } from 'node:path'
+import type { FileAccessOperation } from '@mmsmanager/shared'
 
-export type FileOperation = 'list' | 'read' | 'download' | 'edit' | 'create' | 'upload' | 'move' | 'trash' | 'restore'
+export type FileOperation = FileAccessOperation
 export type FileActor = 'administrator' | 'member'
 type FileClass = 'private' | 'dedicated' | 'runtime' | 'world' | 'world-config' | 'ordinary'
 export type FileDecision = { allowed: boolean; reason: string | null }
@@ -27,7 +28,7 @@ export function classifyFilePath(parts: string[], worlds: ReadonlySet<string>): 
     || (lower.length === 1 && /^(?:start|run|launch)(?:[._-]|$)/.test(name))
     || lower.some((part, index) => ['mods', 'plugins'].includes(part)
       && (index === lower.length - 1 || index === lower.length - 2 || Boolean(extname(lower[index + 1] ?? ''))))) return 'runtime'
-  const inWorld = lower.some((part) => worlds.has(part) || worldDirectories.has(part)) || worldDataFile.test(name)
+  const inWorld = lower.some((part, index) => worlds.has(part) || worlds.has(lower.slice(0, index + 1).join('/')) || worldDirectories.has(part)) || worldDataFile.test(name)
   if (inWorld || lower.includes('serverconfig')) return lower.includes('serverconfig') && !lower.some((part) => worldDirectories.has(part))
     && !worldDataFile.test(name) ? 'world-config' : 'world'
   return 'ordinary'
