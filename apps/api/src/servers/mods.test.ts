@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { eq } from 'drizzle-orm'
 import { localServerEvents, localServers, users } from '../db/schema.js'
@@ -140,32 +140,58 @@ describe('managed server mod files', () => {
   })
 
   it('uploads, disables, re-enables, quarantines and restores exact JAR bytes', async () => {
-    const bytes = makeJar({ 'fabric.mod.json': JSON.stringify({ id: 'fixture_mod', name: 'Fixture Mod', version: '1.0.0', depends: { minecraft: '1.21.4' } }) })
-    const uploaded = await service.upload(fabricId, userId, 'fixture-mod.jar', Readable.from([bytes]), () => false)
+    const fileName = 'fabric-api-0.92.13+1.20.1.jar'
+    const bytes = makeJar({ 'fabric.mod.json': JSON.stringify({ id: 'fixture_fabric_api', name: 'Fabric API fixture', version: '0.92.13+1.20.1', depends: { minecraft: '1.20.1' } }) })
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const uploaded = await service.upload(fabricId, userId, fileName, Readable.from([bytes]), () => false)
     expect(uploaded.items).toHaveLength(1)
-    expect(uploaded.items[0]).toMatchObject({ fileName: 'fixture-mod.jar', state: 'enabled', modId: 'fixture_mod', artifactVersion: '1.0.0' })
-    await expect(service.upload(fabricId, userId, 'fixture-mod.jar', Readable.from([bytes]), () => false)).rejects.toMatchObject({ code: 'MOD_DUPLICATE' })
+    expect(uploaded.items[0]).toMatchObject({ fileName, state: 'enabled', modId: 'fixture_fabric_api', artifactVersion: '0.92.13+1.20.1' })
+    await expect(service.upload(fabricId, userId, fileName, Readable.from([bytes]), () => false)).rejects.toMatchObject({ code: 'MOD_DUPLICATE' })
 
-    const disabled = await service.setEnabled(fabricId, userId, 'fixture-mod.jar', false)
+    const disabled = await service.setEnabled(fabricId, userId, fileName, false)
     expect(disabled.items.map((item) => item.state)).toEqual(['disabled'])
     const disabledPath = join(fabricDirectory, '.mmsmanager', 'disabled-mods', 'fabric')
     const disabledName = (await readdir(disabledPath))[0]!
     expect(await readFile(join(disabledPath, disabledName))).toEqual(bytes)
-    const enabled = await service.setEnabled(fabricId, userId, 'fixture-mod.jar', true)
+    const enabled = await service.setEnabled(fabricId, userId, fileName, true)
     expect(enabled.items[0]?.state).toBe('enabled')
-    expect(await readFile(join(fabricDirectory, 'mods', 'fixture-mod.jar'))).toEqual(bytes)
+    expect(await readFile(join(fabricDirectory, 'mods', fileName))).toEqual(bytes)
 
-    const quarantined = await service.quarantine(fabricId, userId, 'fixture-mod.jar')
+    const quarantined = await service.quarantine(fabricId, userId, fileName)
     expect(quarantined.items).toHaveLength(1)
-    expect(quarantined.items[0]).toMatchObject({ state: 'quarantined', fileName: 'fixture-mod.jar' })
+    expect(quarantined.items[0]).toMatchObject({ state: 'quarantined', fileName })
     const quarantineId = quarantined.items[0]!.id
-    const quarantinePath = join(fabricDirectory, '.mmsmanager', 'quarantine', 'mods', `${quarantineId}--fixture-mod.jar`)
+    const quarantinePath = join(fabricDirectory, '.mmsmanager', 'quarantine', 'mods', `${quarantineId}--${fileName}`)
     expect(await readFile(quarantinePath)).toEqual(bytes)
     const restored = await service.restoreQuarantine(fabricId, userId, quarantineId)
-    expect(restored.items).toMatchObject([{ state: 'enabled', fileName: 'fixture-mod.jar', modId: 'fixture_mod' }])
-    expect(await readFile(join(fabricDirectory, 'mods', 'fixture-mod.jar'))).toEqual(bytes)
-    expect((await opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, fabricId)).all()).map((event) => event.action)).toEqual(['mod-uploaded', 'mod-uploaded', 'mod-disabled', 'mod-enabled', 'mod-quarantined', 'mod-restored'])
+    expect(restored.items).toMatchObject([{ state: 'enabled', fileName, modId: 'fixture_fabric_api' }])
+    expect(await readFile(join(fabricDirectory, 'mods', fileName))).toEqual(bytes)
+    const events = await opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, fabricId)).all()
+    expect(events.map((event) => event.action)).toEqual(['mod-uploaded', 'mod-uploaded', 'mod-disabled', 'mod-enabled', 'mod-quarantined', 'mod-restored'])
+    expect(JSON.parse(events[0]!.detail)).toMatchObject({ fileName, sha256 })
+    expect(JSON.parse(events[4]!.detail)).toMatchObject({ fileName, sha256 })
     expect((await opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, fabricId)).all()).some((event) => event.detail.includes(bytes.toString('base64')))).toBe(false)
+  })
+
+  it('discovers a manually placed plus-named JAR and preserves it through reversible operations', async () => {
+    const fileName = 'fabric-api-0.92.13+1.20.1.jar'
+    const bytes = makeJar({ 'fabric.mod.json': JSON.stringify({ id: 'fixture_fabric_api', name: 'Fabric API fixture', version: '0.92.13+1.20.1' }) })
+    const mods = join(fabricDirectory, 'mods')
+    await mkdir(mods)
+    await writeFile(join(mods, fileName), bytes)
+    expect((await service.list(fabricId)).items).toMatchObject([{ fileName, state: 'enabled', metadataState: 'known', artifactVersion: '0.92.13+1.20.1' }])
+    expect(await opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, fabricId)).all()).toEqual([])
+    await expect(service.upload(fabricId, userId, fileName, Readable.from([bytes]), () => false)).rejects.toMatchObject({ code: 'MOD_DUPLICATE' })
+    expect((await service.setEnabled(fabricId, userId, fileName, false)).items).toMatchObject([{ fileName, state: 'disabled' }])
+    expect((await service.setEnabled(fabricId, userId, fileName, true)).items).toMatchObject([{ fileName, state: 'enabled' }])
+    const quarantined = await service.quarantine(fabricId, userId, fileName)
+    expect(quarantined.items).toMatchObject([{ fileName, state: 'quarantined' }])
+    await writeFile(join(mods, fileName), bytes)
+    await expect(service.restoreQuarantine(fabricId, userId, quarantined.items[0]!.id)).rejects.toMatchObject({ code: 'MOD_DUPLICATE' })
+    expect(await readFile(join(mods, fileName))).toEqual(bytes)
+    await rm(join(mods, fileName))
+    expect((await service.restoreQuarantine(fabricId, userId, quarantined.items[0]!.id)).items).toMatchObject([{ fileName, state: 'enabled' }])
+    expect(await readFile(join(mods, fileName))).toEqual(bytes)
   })
 
   it('rejects malformed, traversal-bearing, duplicate and oversized metadata without leaving partial files', async () => {
@@ -178,7 +204,10 @@ describe('managed server mod files', () => {
     await expect(inspectModJar(malformedPath)).rejects.toBeInstanceOf(ServerModsError)
     await expect(inspectModJar(traversalPath)).rejects.toMatchObject({ code: 'INVALID_ARCHIVE' })
     await expect(inspectModJar(hugeMetadataPath)).rejects.toMatchObject({ code: 'INVALID_ARCHIVE' })
-    await expect(service.upload(fabricId, userId, '../escape.jar', Readable.from([Buffer.from('bad')]), () => false)).rejects.toMatchObject({ code: 'INVALID_FILENAME' })
+    for (const name of ['../escape.jar', 'a/b.jar', 'a\\b.jar', 'a\0b.jar', '+bad.jar', 'bad .jar', 'bad..jar', 'bad%2B.jar', 'bad+.zip', 'a'.repeat(177) + '.jar']) {
+      await expect(service.upload(fabricId, userId, name, Readable.from([Buffer.from('bad')]), () => false)).rejects.toMatchObject({ code: 'INVALID_FILENAME' })
+      await expect(service.setEnabled(fabricId, userId, name, false)).rejects.toMatchObject({ code: 'INVALID_FILENAME' })
+    }
     await expect(service.upload(fabricId, userId, 'invalid.jar', Readable.from([Buffer.from('bad')]), () => false)).rejects.toMatchObject({ code: 'INVALID_ARCHIVE' })
     expect(await readdir(join(fabricDirectory, 'mods'))).toEqual([])
   })

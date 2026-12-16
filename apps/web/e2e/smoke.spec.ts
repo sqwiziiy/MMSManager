@@ -2929,10 +2929,133 @@ async function expectBackupPolicyLayout(page: Page, desktop: boolean): Promise<v
 async function setBackupVisualPreferences(page: Page, language: 'en' | 'ru', theme: 'dark' | 'light'): Promise<void> {
   const status = await page.evaluate(async (preferences) => {
     const csrf = document.cookie.split(';').map((s) => s.trim()).find((s) => s.startsWith('mmsmanager_csrf='))?.split('=')[1] ?? ''
-    return (await fetch('/api/v1/profile/preferences', { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-mms-csrf': decodeURIComponent(csrf) }, body: JSON.stringify(preferences) })).status
+    return (await fetch('/api/v1/profile/preferences', { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-mms-csrf': decodeURIComponent(csrf) }, body: JSON.stringify({ ...preferences, accent: 'moss' }) })).status
   }, { language, theme })
   expect(status).toBe(200)
 }
+
+test('saved backup policy stays in a bounded accessible dialog with dirty edits and retries', async ({ page }) => {
+  test.setTimeout(120_000)
+  await signIn(page)
+  const { serverId } = await mockLocalServer(page, 'stopped')
+  let mode: 'error' | 'large' | 'slow' | 'empty' = 'error'
+  let saves = 0
+  const release: Array<() => void> = []
+  const sample = Array.from({ length: 100 }, (_, index) => ({
+    path: index === 0 ? `config/${'long-path-'.repeat(35)}file.txt` : `world/region/r.${index}.0.mca`, kind: 'file', sizeBytes: 1024,
+  }))
+  const large = { entryCount: 194, totalBytes: 133483315, excludedCount: 3, rules: ['private'],
+    excluded: [{ path: 'private', reason: 'user-rule' }, { path: '.env', reason: 'private-credential' }], truncated: true, sample }
+  await page.route(`**/api/v1/admin/servers/${serverId}/backup-policy**`, async (route) => {
+    if (route.request().method() === 'PUT') { saves++; return route.fulfill({ json: { skipUnchanged: true, exclusions: [] } }) }
+    if (!route.request().url().endsWith('/preview')) return route.fulfill({ json: { skipUnchanged: true, exclusions: [] } })
+    expect(route.request().method()).toBe('GET')
+    if (mode === 'error') return route.fulfill({ status: 503, json: { error: { code: 'INTERNAL_ERROR', message: 'Preview unavailable' } } })
+    if (mode === 'slow') {
+      await new Promise<void>((resolve) => release.push(resolve))
+      await route.fulfill({ json: large }).catch(() => undefined)
+      return
+    }
+    return route.fulfill({ json: mode === 'empty'
+      ? { entryCount: 0, totalBytes: 0, excludedCount: 0, rules: [], excluded: [], truncated: false, sample: [] } : large })
+  })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto(`/servers/${serverId}/backups`)
+  const card = page.locator('.backup-policy-card')
+  const field = card.locator('textarea')
+  const trigger = card.getByRole('button', { name: 'Preview saved policy' })
+  const dialog = page.getByRole('dialog', { name: 'Saved policy preview' })
+  await field.fill('unsaved/draft')
+  await trigger.click()
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Close' })).toBeFocused()
+  mode = 'large'
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await expect(dialog).toContainText('194')
+  await expect(dialog).toContainText('100 / 194')
+  await expect(dialog).toContainText('User exclusion rule')
+  await expect(dialog).toContainText('Additional excluded paths are not shown.')
+  await expect(dialog).toContainText('Unsaved edits are not included')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+  await expect(field).toHaveValue('unsaved/draft')
+  mode = 'slow'
+  await trigger.click()
+  await expect(dialog.getByRole('status')).toContainText('Loading')
+  await expect.poll(() => release.length).toBeGreaterThan(0)
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  mode = 'empty'
+  await trigger.click()
+  await expect(dialog).toContainText('No paths were excluded.')
+  for (const resolve of release.splice(0)) resolve()
+  await expect(dialog).toContainText('No paths were excluded.')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  expect(saves).toBe(0)
+
+  mode = 'large'
+  for (const width of [1280, 1920, 390]) {
+    for (const language of ['en', 'ru'] as const) {
+      for (const theme of ['dark', 'light'] as const) {
+        await setBackupVisualPreferences(page, language, theme)
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
+        await page.goto(`/servers/${serverId}/backups`)
+        await expect(page.locator('html')).toHaveAttribute('lang', language)
+        await expect(card).toBeVisible()
+        const open = card.getByRole('button', { name: language === 'en' ? 'Preview saved policy' : 'Предпросмотр сохранённых правил' })
+        if ((language === 'en' && theme === 'dark') || (language === 'ru' && theme === 'light')) {
+          await page.evaluate(() => window.scrollTo(0, 0))
+          await page.screenshot({ path: screenshotPath(`policy-normal-${language}-${theme}-${width}.png`), fullPage: true, animations: 'disabled' })
+        }
+        await open.scrollIntoViewIfNeeded()
+        const before = (await card.boundingBox())!
+        await open.click()
+        const modal = page.getByRole('dialog', { name: language === 'en' ? 'Saved policy preview' : 'Предпросмотр сохранённых правил' })
+        const close = modal.getByRole('button', { name: language === 'en' ? 'Close' : 'Закрыть' })
+        await expect(modal).toContainText('194')
+        await expect(close).toBeFocused()
+        const after = (await card.boundingBox())!
+        expect(after.width).toBe(before.width)
+        expect(after.height).toBe(before.height)
+        const bounds = await modal.evaluate((element) => {
+          const rect = element.getBoundingClientRect()
+          const content = element.querySelector('.backup-policy-dialog-content')!
+          const sampleList = element.querySelector('.backup-policy-dialog-list')!
+          return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: innerWidth, height: innerHeight,
+            contentHeight: content.clientHeight, scrollHeight: content.scrollHeight, listHeight: sampleList.clientHeight,
+            listScrollHeight: sampleList.scrollHeight, documentWidth: document.documentElement.scrollWidth }
+        })
+        expect(bounds.left).toBeGreaterThanOrEqual(0)
+        expect(bounds.right).toBeLessThanOrEqual(bounds.width)
+        expect(bounds.top).toBeGreaterThanOrEqual(0)
+        expect(bounds.bottom).toBeLessThanOrEqual(bounds.height)
+        expect(bounds.documentWidth).toBeLessThanOrEqual(bounds.width)
+        expect(bounds.listScrollHeight).toBeGreaterThan(bounds.listHeight)
+        await page.keyboard.press('Shift+Tab')
+        await expect(modal.locator('.backup-policy-dialog-list[tabindex="0"]')).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(close).toBeFocused()
+        if ((language === 'en' && theme === 'dark') || (language === 'ru' && theme === 'light')) {
+          await modal.screenshot({ path: screenshotPath(`policy-modal-${language}-${theme}-${width}.png`), animations: 'disabled' })
+          await page.screenshot({ path: screenshotPath(`policy-open-${language}-${theme}-${width}.png`), animations: 'disabled' })
+        }
+        const sampleList = modal.locator('.backup-policy-dialog-list[tabindex="0"]')
+        await sampleList.evaluate((element) => { element.scrollTop = element.scrollHeight })
+        expect(await sampleList.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+        await modal.locator('.backup-policy-dialog-content').evaluate((element) => { element.scrollTop = element.scrollHeight })
+        await expect(close).toBeVisible()
+        if (width === 390 && language === 'ru' && theme === 'light') {
+          await modal.locator('.backup-policy-dialog-content').evaluate((element) => { element.scrollTop = element.scrollHeight })
+          await modal.screenshot({ path: screenshotPath('policy-modal-ru-light-390-scrolled.png'), animations: 'disabled' })
+        }
+        await close.click()
+        await expect(open).toBeFocused()
+      }
+    }
+  }
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  expect(saves).toBe(0)
+})
 
 test('backup management handles selection, policies, archived copies and Russian mobile warnings', async ({ page }) => {
   test.setTimeout(120_000)
@@ -3000,13 +3123,18 @@ test('backup management handles selection, policies, archived copies and Russian
   await page.keyboard.press('Space')
   await expect(skipUnchanged).toBeChecked()
   await page.getByRole('button', { name: 'Preview saved policy' }).click()
-  await expect(page.locator('.backup-policy-preview')).toContainText('server.properties')
+  const savedPreview = page.getByRole('dialog', { name: 'Saved policy preview' })
+  await expect(savedPreview).toContainText('server.properties')
+  await expect(savedPreview).toContainText('Unsaved edits are not included')
+  await savedPreview.getByRole('button', { name: 'Close' }).click()
   expect(policy.exclusions).toEqual([])
   await page.getByLabel('Excluded relative paths, one per line').fill('backups')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await page.getByRole('button', { name: 'Preview saved policy' }).click()
-  await expect(page.getByText('Included entries')).toBeVisible()
-  await page.locator('.backup-policy-preview').screenshot({ path: screenshotPath('backup-saved-preview-en-desktop.png'), animations: 'disabled' })
+  await expect(savedPreview.getByText('Included entries')).toBeVisible()
+  await savedPreview.screenshot({ path: screenshotPath('backup-saved-preview-en-desktop.png'), animations: 'disabled' })
+  await page.keyboard.press('Escape')
+  await expect(savedPreview).toHaveCount(0)
   for (const width of [1280, 1920, 390]) {
     for (const language of ['en', 'ru'] as const) {
       for (const theme of ['dark', 'light'] as const) {
@@ -3095,6 +3223,102 @@ test('backup management handles selection, policies, archived copies and Russian
   await page.goto('/backups')
   await expect(page.getByText('Administrator access required')).toBeVisible()
   await expect(page.getByText('Archived fixture')).toHaveCount(0)
+})
+
+// A single stored ZIP entry is sufficient for the metadata reader. This is a
+// generated fixture, not a distribution of Fabric API.
+function fabricModFixture(): Buffer {
+  const name = Buffer.from('fabric.mod.json')
+  const contents = Buffer.from(JSON.stringify({ id: 'fixture_fabric_api', name: 'Fabric API fixture', version: '0.92.13+1.20.1' }))
+  let crc = 0xffffffff
+  for (const byte of contents) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+  }
+  crc = (crc ^ 0xffffffff) >>> 0
+  const local = Buffer.alloc(30)
+  local.writeUInt32LE(0x04034b50, 0)
+  local.writeUInt16LE(20, 4)
+  local.writeUInt32LE(crc, 14)
+  local.writeUInt32LE(contents.length, 18)
+  local.writeUInt32LE(contents.length, 22)
+  local.writeUInt16LE(name.length, 26)
+  const central = Buffer.alloc(46)
+  central.writeUInt32LE(0x02014b50, 0)
+  central.writeUInt16LE(20, 4)
+  central.writeUInt16LE(20, 6)
+  central.writeUInt32LE(crc, 16)
+  central.writeUInt32LE(contents.length, 20)
+  central.writeUInt32LE(contents.length, 24)
+  central.writeUInt16LE(name.length, 28)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(1, 8)
+  end.writeUInt16LE(1, 10)
+  end.writeUInt32LE(central.length + name.length, 12)
+  end.writeUInt32LE(local.length + name.length + contents.length, 16)
+  return Buffer.concat([local, name, contents, central, name, end])
+}
+
+test('real Fabric mod inventory and uploads preserve plus in JAR filenames', async ({ page }) => {
+  test.setTimeout(120_000)
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  const root = process.env['MMSMANAGER_SERVER_ROOT']!
+  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  const serverId = randomUUID()
+  const directory = join(root, 'mod-fixture-' + serverId)
+  const fileName = 'fabric-api-0.92.13+1.20.1.jar'
+  const bytes = fabricModFixture()
+  const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
+  db.exec('PRAGMA foreign_keys = ON')
+  try {
+    mkdirSync(join(directory, 'mods'), { recursive: true })
+    writeFileSync(join(directory, 'mods', fileName), bytes)
+    const at = new Date().toISOString()
+    db.prepare(`INSERT INTO local_servers (id, name, directory, source, software, version, min_memory_mb, max_memory_mb, eula, managed, world_folders, created_at, updated_at)
+      VALUES (?, ?, ?, 'created', 'fabric', '1.20.1', 512, 1024, 'accepted', 1, '[]', ?, ?)`).run(serverId, 'Fabric fixture', directory, at, at)
+    db.prepare('INSERT INTO local_server_runtime (server_id, status, updated_at, restart_required) VALUES (?, ?, ?, 0)').run(serverId, 'stopped', at)
+    await signIn(page)
+    await setBackupVisualPreferences(page, 'en', 'dark')
+    await page.goto(`/servers/${serverId}/mods`)
+    const row = page.locator('.local-mod-row').filter({ hasText: fileName })
+    await expect(row).toContainText('0.92.13+1.20.1')
+    const inventory = await page.request.get(`/api/v1/servers/${serverId}/mods`)
+    expect(inventory.status()).toBe(200)
+    expect((await inventory.json() as { mods: { items: unknown[] } }).mods.items).toMatchObject([{ fileName, modId: 'fixture_fabric_api', state: 'enabled' }])
+    await row.getByRole('button', { name: `Disable ${fileName}` }).click()
+    await row.getByRole('button', { name: `Enable ${fileName}` }).click()
+    await page.once('dialog', (dialog) => void dialog.accept())
+    await row.getByRole('button', { name: `Quarantine ${fileName}` }).click()
+    await row.getByRole('button', { name: `Restore ${fileName}` }).click()
+    await expect(row).toContainText('enabled')
+    expect(readFileSync(join(directory, 'mods', fileName))).toEqual(bytes)
+
+    // Remove only the restored disposable fixture to exercise a real upload.
+    rmSync(join(directory, 'mods', fileName))
+    await page.getByRole('button', { name: 'Reload', exact: true }).click()
+    await expect(row).toHaveCount(0)
+    const picker = page.locator('.local-mod-upload input[type="file"]')
+    await picker.setInputFiles({ name: fileName, mimeType: 'application/java-archive', buffer: bytes })
+    const upload = page.waitForResponse((response) => response.url().endsWith(`/admin/servers/${serverId}/mods`) && response.request().method() === 'POST')
+    await page.getByRole('button', { name: 'Upload JAR' }).click()
+    expect((await upload).status()).toBe(201)
+    await expect(row).toContainText('0.92.13+1.20.1')
+    expect(readFileSync(join(directory, 'mods', fileName))).toEqual(bytes)
+
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.reload()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
+    await picker.setInputFiles({ name: 'bad@name.jar', mimeType: 'application/java-archive', buffer: bytes })
+    await page.getByRole('button', { name: 'Загрузить JAR-файл' }).click()
+    await expect(page.locator('.local-mods-card').getByRole('alert')).toContainText('Имя не должно содержать путь.')
+    await expect(row).toContainText(fileName)
+  } finally {
+    await setBackupVisualPreferences(page, 'en', 'dark').catch(() => undefined)
+    db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)
+    db.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 test('real file policy opens nested configuration and keeps Member views read only', async ({ page }) => {

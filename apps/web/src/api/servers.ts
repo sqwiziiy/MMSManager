@@ -588,6 +588,6 @@ export async function saveBackupPolicy(serverId: string, policy: { skipUnchanged
   return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy`, backupPolicySchema, { method: 'PUT', body: JSON.stringify(policy) })
 }
 
-export async function previewBackupPolicy(serverId: string) {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy/preview`, backupPolicyPreviewSchema)
+export async function previewBackupPolicy(serverId: string, signal?: AbortSignal) {
+  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy/preview`, backupPolicyPreviewSchema, { signal })
 }

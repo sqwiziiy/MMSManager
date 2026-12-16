@@ -829,6 +829,66 @@ describe('authenticated local API', () => {
     expect(memberCancel.statusCode).toBe(403)
   })
 
+  it('accepts and discovers plus-named Fabric fixture JARs through multipart and encoded routes', async () => {
+    const admin = await bootstrapAdmin()
+    const headers = { ...requestHeaders, cookie: admin.cookieHeader, 'x-mms-csrf': admin.csrfToken, 'content-type': 'application/json' }
+    const serverId = randomUUID()
+    const directory = join(dataDirectory, 'servers', 'fabric-route-fixture')
+    const mods = join(directory, 'mods')
+    await mkdir(mods, { recursive: true })
+    const at = new Date().toISOString()
+    await opened.db.insert(localServers).values({
+      id: serverId, name: 'Fabric route fixture', directory, source: 'created', software: 'fabric', version: '1.20.1',
+      jarName: 'server.jar', javaPath: null, javaMajor: null, minMemoryMb: 512, maxMemoryMb: 1024,
+      port: null, eula: 'accepted', managed: true, worldFolders: '[]', createdAt: at, updatedAt: at,
+    }).run()
+    const fileName = 'fabric-api-0.92.13+1.20.1.jar'
+    const bytes = storedZip([{ path: 'fabric.mod.json', bytes: Buffer.from(JSON.stringify({
+      id: 'fixture_fabric_api', name: 'Fabric API fixture', version: '0.92.13+1.20.1',
+    })) }])
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const inventory = () => app.inject({ method: 'GET', url: `/api/v1/servers/${serverId}/mods`, headers })
+    await writeFile(join(mods, fileName), bytes)
+    const manual = await inventory()
+    expect(manual.statusCode, manual.body).toBe(200)
+    expect(manual.json().mods.items).toMatchObject([{ fileName, state: 'enabled', metadataState: 'known', artifactVersion: '0.92.13+1.20.1' }])
+    expect(opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, serverId)).all()).toEqual([])
+    await unlink(join(mods, fileName))
+    const boundary = 'mmsmanager-fabric-fixture'
+    const upload = (name: string, content: Buffer) => app.inject({
+      method: 'POST', url: `/api/v1/admin/servers/${serverId}/mods`,
+      headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: application/java-archive\r\n\r\n`),
+        content, Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]),
+    })
+    const uploaded = await upload(fileName, bytes)
+    expect(uploaded.statusCode, uploaded.body).toBe(201)
+    expect(uploaded.json().mods.items).toMatchObject([{ fileName, state: 'enabled', modId: 'fixture_fabric_api' }])
+    expect((await upload(fileName, bytes)).statusCode).toBe(409)
+    expect((await upload('bad@name.jar', bytes)).json()).toMatchObject({ error: { code: 'INVALID_FILENAME' } })
+    expect((await upload('bad+archive.jar', Buffer.from('not a jar'))).json()).toMatchObject({ error: { code: 'INVALID_ARCHIVE' } })
+    const mutate = (action: string) => app.inject({ method: 'POST',
+      url: `/api/v1/admin/servers/${serverId}/mods/${encodeURIComponent(fileName)}/${action}`, headers, payload: {},
+    })
+    for (const [action, state] of [['disable', 'disabled'], ['enable', 'enabled'], ['quarantine', 'quarantined']] as const) {
+      const response = await mutate(action)
+      expect(response.statusCode, response.body).toBe(200)
+      expect(response.json().mods.items).toMatchObject([{ fileName, state }])
+    }
+    const quarantined = await inventory()
+    const quarantineId = quarantined.json().mods.items[0].id as string
+    const restored = await app.inject({ method: 'POST', url: `/api/v1/admin/servers/${serverId}/mods/quarantine/${quarantineId}/restore`, headers, payload: {} })
+    expect(restored.statusCode, restored.body).toBe(200)
+    expect(restored.json().mods.items).toMatchObject([{ fileName, state: 'enabled' }])
+    expect(await readFile(join(mods, fileName))).toEqual(bytes)
+    const events = opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, serverId)).all().filter((event) => event.outcome === 'success')
+    expect(events.map((event) => event.action)).toEqual(['mod-uploaded', 'mod-disabled', 'mod-enabled', 'mod-quarantined', 'mod-restored'])
+    expect(JSON.parse(events[0]!.detail)).toMatchObject({ fileName, sha256 })
+    expect(JSON.parse(events[3]!.detail)).toMatchObject({ fileName, sha256 })
+  })
+
   it('enforces administrator and CSRF checks for lifecycle controls and managed properties', async () => {
     const admin = await bootstrapAdmin()
     const managedDirectory = join(dataDirectory, 'servers', 'route-managed')

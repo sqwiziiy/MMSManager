@@ -37,7 +37,7 @@ function isWithin(root: string, candidate: string): boolean {
 }
 function safeJarName(name: string): boolean {
   return name.length > 4 && name.length <= 180 && name.toLowerCase().endsWith('.jar')
-    && /^[A-Za-z0-9][A-Za-z0-9._ -]*\.jar$/.test(name) && !/[. ]$/.test(name.slice(0, -4)) && name !== '.' && name !== '..'
+    && /^[A-Za-z0-9][A-Za-z0-9._ +-]*\.jar$/.test(name) && !/[. ]$/.test(name.slice(0, -4)) && name !== '.' && name !== '..'
 }
 function zipPathSafe(name: string): boolean {
   if (!name || name.startsWith('/') || name.startsWith('\\') || name.includes('\\') || name.includes('\0') || /^[A-Za-z]:/.test(name)) return false
@@ -271,7 +271,7 @@ export class ServerModsService {
   }
 
   async upload(serverId: string, actorUserId: string, originalName: string, stream: NodeJS.ReadableStream, truncated: () => boolean): Promise<ServerModsInventory> {
-    if (!safeJarName(originalName)) throw new ServerModsError('INVALID_FILENAME', 'Choose a JAR file with a simple filename (letters, numbers, spaces, dot, underscore or hyphen).')
+    if (!safeJarName(originalName)) throw new ServerModsError('INVALID_FILENAME', 'Choose a JAR file with a simple filename (letters, numbers, spaces, dot, underscore, plus or hyphen).')
     return this.mutate(serverId, actorUserId, 'mod-uploaded', async (server, serverPath, loadPath, running) => {
       await mkdir(loadPath, { recursive: true, mode: 0o700 })
       await this.assertRealDirectory(loadPath)
