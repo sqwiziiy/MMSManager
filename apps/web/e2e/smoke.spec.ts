@@ -1311,6 +1311,10 @@ test('R3 workspace and server screens fit the 390/768/1280/1920px layout matrix'
       const route = `/servers/${serverId}/${section}`
       await page.goto(route, { waitUntil: 'domcontentloaded' })
       await expect(page.locator('.page-content')).toBeVisible()
+      if (section === 'worlds') {
+        await expect(page.locator('.local-world-row').first()).toBeVisible()
+        await page.locator('.local-worlds-card').screenshot({ path: screenshotPath(`world-layout-${width}.png`), animations: 'disabled' })
+      }
       if (section === 'access') await expectAccessBadgeFits(page, `${section} at ${width}px`)
       if (serverScreenshotSections.has(section)) await page.screenshot({ path: screenshotPath(`r3-server-${section}-${width}.png`), fullPage: true, animations: 'disabled' })
       await expectNoHorizontalOverflow(page, `${section} at ${width}px`)
@@ -1333,6 +1337,10 @@ test('R3 workspace and server screens fit the 390/768/1280/1920px layout matrix'
       const route = `/servers/${serverId}/${section}`
       await page.goto(route, { waitUntil: 'domcontentloaded' })
       await expect(page.locator('.page-content')).toBeVisible()
+      if (section === 'worlds') {
+        await expect(page.locator('.local-world-row').first()).toBeVisible()
+        await page.locator('.local-worlds-card').screenshot({ path: screenshotPath(`world-layout-zoom-${zoom}.png`), animations: 'disabled' })
+      }
       if (section === 'access') await expectAccessBadgeFits(page, `${section} at ${zoom}% zoom`)
       await expectNoHorizontalOverflow(page, `${section} at ${zoom}% zoom (effective ${width}px)`)
       if (['access', 'players', 'files', 'properties'].includes(section)) {
