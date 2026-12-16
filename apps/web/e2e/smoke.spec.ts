@@ -2964,7 +2964,8 @@ test('backup management handles selection, policies, archived copies and Russian
   snapshot.user.role = 'member'
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: snapshot }))
   await page.goto(`/servers/${serverId}/backups`)
-  await expect(page.getByText('Backup history', { exact: true })).toBeVisible()
+  await expect(page.locator('.local-backups-card').filter({ hasText: 'Every listed archive has a private manifest and durable checksum ledger.' })
+    .getByRole('heading', { name: 'Backup history', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0)
   await expect(page.getByText('Backup policy', { exact: true })).toHaveCount(0)
   await page.goto('/backups')
