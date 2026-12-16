@@ -7,6 +7,8 @@ import type { ServerBackup, ServerBackupPreview } from '@mmsmanager/shared'
 import { createServerBackup, downloadServerBackup, getServerBackups, previewServerBackup, restoreServerBackup } from '../api/servers'
 import { Badge, Button, Card, SectionHeading } from '../components/ui'
 import { currentLocale, translateText } from '../i18n/catalog'
+import { BackupDeletion } from '../components/backup-deletion'
+import { getBackupPolicy, saveBackupPolicy, previewBackupPolicy } from '../api/servers'
 import { ApiRequestError } from '../api/client'
 
 type Props = { serverId: string; serverName: string; managed: boolean; canView: boolean; canCreate: boolean; isAdmin: boolean; runtimeStatus: string }
@@ -29,6 +31,17 @@ function formatDateTime(value: string): string {
 
 export function LocalServerBackups({ serverId, serverName, managed, canView, canCreate, isAdmin, runtimeStatus }: Props) {
   const navigate = useNavigate()
+  const [selected, setSelected] = useState<string[]>([])
+  const [policy, setPolicy] = useState<{ skipUnchanged: boolean; exclusions: string[] } | null>(null)
+  const [rulesText, setRulesText] = useState('')
+  const [policyPreview, setPolicyPreview] = useState<Awaited<ReturnType<typeof previewBackupPolicy>> | null>(null)
+  const [exclusionsActive, setExclusionsActive] = useState(false)
+  useEffect(() => {
+    if (!isAdmin || !managed) return
+    let cancelled = false
+    void getBackupPolicy(serverId).then((p) => { if (!cancelled) { setPolicy(p); setRulesText(p.exclusions.join('\n')) } }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [serverId, isAdmin, managed])
   const [items, setItems] = useState<ServerBackup[]>([])
   const [storage, setStorage] = useState<{ used: number; limit: number | null; available: number | null; warning: boolean } | null>(null)
   const [truncated, setTruncated] = useState(false)
@@ -44,6 +57,7 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
     if (!canView || !managed) { setLoading(false); return }
     try {
       const response = await getServerBackups(serverId, signal)
+      setExclusionsActive(response.userExclusionsActive ?? false)
       setItems(response.items)
       setStorage({ used: response.storageUsedBytes, limit: response.storageLimitBytes, available: response.storageAvailableBytes, warning: response.quotaWarning })
       setTruncated(response.truncated)
@@ -126,6 +140,7 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
         <div className="local-backup-summary-copy"><span>{translateText('Backup storage used', currentLocale())}</span><strong>{storage ? <><span data-no-translate>{formatBytes(storage.used)}</span>{storage.limit === null ? ` · ${translateText('No shared quota', currentLocale())}` : <> {translateText('of', currentLocale())} <span data-no-translate>{formatBytes(storage.limit)}</span></>}</> : 'Loading storage usage…'}</strong><small>{translateText('Free space on backup volume', currentLocale())}: <span data-no-translate>{storage ? formatBytes(storage.available) : '—'}</span></small>{storage?.limit !== null && storage && <div className="local-backup-meter" aria-label={translateText(`${usedPercent}% of private backup storage used`, currentLocale())}><span style={{ width: `${usedPercent}%` }} /></div>}</div>
         <Badge tone={storage?.warning ? 'warn' : 'good'}>{storage?.warning ? 'Budget alert' : storage?.limit === null ? 'Quota disabled' : 'No auto-delete'}</Badge>
       </div>
+      {exclusionsActive && <div className="local-backup-inline-warning"><AlertTriangle size={15} /><span>{translateText('Full restore is blocked for snapshots with user exclusions.', currentLocale())}</span></div>}
       {!stopped && <div className="local-backup-inline-warning" role="status"><AlertTriangle size={15} /><span>Creation and restore require a confirmed stopped state. Current state: {runtimeStatus}.</span></div>}
       {storage?.warning && <div className="local-backup-inline-warning" role="status"><AlertTriangle size={15} /><span>Backup storage is nearing its configured quota. Existing backups are never deleted automatically.</span></div>}
       <div className="local-backup-policy"><ShieldCheck size={15} /><span>Local-only · private archive and manifest · SHA-256 checked · no scheduled deletion</span></div>
@@ -134,31 +149,42 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
     {(error || notice) && <div className={error ? 'local-backup-message is-error' : 'local-backup-message is-success'} role="status">{error ? <AlertTriangle size={15} /> : <Check size={15} />}<span>{error ?? notice}</span>{error && isAdmin && limitError && <Button icon={Settings2} onClick={() => navigate('/settings?section=backup')}>{translateText('Backup settings', currentLocale())}</Button>}{error && <Button icon={RefreshCw} onClick={() => void refresh()}>{translateText('Retry', currentLocale())}</Button>}</div>}
 
     <Card className="local-backups-card">
-      <SectionHeading title="Backup history" description="Every listed archive has a private manifest and durable checksum ledger." />
+      {isAdmin && <div className="local-runtime-controls"><BackupDeletion selected={items.filter((b) => selected.includes(b.id)).map((backup) => ({ serverId, backup }))} onDone={() => { setSelected([]); void refresh() }} /></div>}
+      <SectionHeading title="Backup history"  description="Every listed archive has a private manifest and durable checksum ledger." />
       {loading ? <div className="local-backups-empty"><RefreshCw size={16} />Loading real backup inventory…</div>
         : items.length === 0 ? <div className="local-backups-empty"><Archive size={18} /><span>No backups yet. Create one while this server is stopped.</span></div>
           : <div className="local-backup-list">
             {items.map((backup) => <article className="local-backup-row" key={backup.id}>
+              {isAdmin && <input type="checkbox" aria-label={`${translateText('Select backup', currentLocale())} ${backup.id}`} checked={selected.includes(backup.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, backup.id] : selected.filter((id) => id !== backup.id))} />}
               <div className="local-backup-icon"><Archive size={15} /></div>
               <div className="local-backup-row-main"><strong data-no-translate>{formatDateTime(backup.createdAt)}</strong><span><span data-no-translate>{formatBytes(backup.archiveSizeBytes)}</span> {translateText('archive ·', currentLocale())} <span data-no-translate>{backup.fileCount.toLocaleString(currentLocale())}</span> {translateText('files ·', currentLocale())} <span data-no-translate>{formatBytes(backup.totalFileBytes)}</span> {translateText('content', currentLocale())}</span><small><span data-no-translate>SHA-256 {backup.archiveSha256.slice(0, 16)}…</span> · {backup.excludedCount ? `${backup.excludedCount} ${translateText('excluded paths', currentLocale())}` : translateText('No excluded paths', currentLocale())}</small></div>
+              {backup.deletionPending && <Badge tone="warn">{translateText('Deletion pending', currentLocale())}</Badge>}
               <Badge tone={backup.kind === 'manual' ? 'good' : 'neutral'}>{translateText(backup.kind === 'manual' ? 'Manual' : 'Pre-restore safety', currentLocale())}</Badge>
               <div className="local-backup-row-actions">
-                <Button className="local-row-icon-action" icon={ArrowDownToLine} title={translateText('Download', currentLocale())} aria-label={`${translateText('Download', currentLocale())} ${serverName}`} disabled={busy} onClick={() => void download(backup)} />
-                <Button className="local-row-icon-action" icon={RotateCcw} title={translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} aria-label={`${translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} ${serverName}`} disabled={busy} onClick={() => void openPreview(backup.id)} />
+                <Button className="local-row-icon-action" icon={ArrowDownToLine} title={translateText('Download', currentLocale())} aria-label={`${translateText('Download', currentLocale())} ${serverName}`} disabled={busy || backup.deletionPending} onClick={() => void download(backup)} />
+                <Button className="local-row-icon-action" icon={RotateCcw} title={translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} aria-label={`${translateText(isAdmin ? 'Preview restore' : 'Inspect archive', currentLocale())} ${serverName}`} disabled={busy || backup.deletionPending} onClick={() => void openPreview(backup.id)} />
               </div>
             </article>)}
             {truncated && <p className="data-note">Showing the 500 most recent snapshots. Storage usage includes all retained backups.</p>}
           </div>}
     </Card>
 
+    {isAdmin && policy && <Card className="local-backups-card"><SectionHeading title={translateText('Backup policy', currentLocale())} />
+      <label><input type="checkbox" checked={policy.skipUnchanged} onChange={(e) => setPolicy({ ...policy, skipUnchanged: e.target.checked })} /> {translateText('Skip unchanged scheduled backups', currentLocale())}</label>
+      <label className="field">{translateText('Excluded relative paths, one per line', currentLocale())}<textarea value={rulesText} onChange={(e) => setRulesText(e.target.value)} /></label>
+      <p>{translateText('Full restore is blocked for snapshots with user exclusions.', currentLocale())}</p>
+      <div className="local-runtime-controls"><Button disabled={!stopped} onClick={() => { void previewBackupPolicy(serverId).then(setPolicyPreview).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Preview failed.')) }}>{translateText('Preview saved policy', currentLocale())}</Button></div>
+      {policyPreview && <div className="local-backup-exclusions"><p>{translateText('Included entries', currentLocale())} · {policyPreview.entryCount} · {formatBytes(policyPreview.totalBytes)}</p><p>{translateText('Excluded paths', currentLocale())} · {policyPreview.excludedCount}</p>{policyPreview.excluded.map((entry) => <div key={entry.path}><code>{entry.path}</code><small>{translateText(entry.reason, currentLocale())}</small></div>)}{policyPreview.sample?.map((entry) => <div key={entry.path}><code>{entry.path}</code><small>{entry.kind === 'file' ? formatBytes(entry.sizeBytes) : '—'}</small></div>)}{policyPreview.truncated && <p>{translateText('Additional excluded paths are summarized in the manifest.', currentLocale())}</p>}</div>}
+      <Button onClick={() => { void saveBackupPolicy(serverId, { ...policy, exclusions: rulesText.split('\n').map((s) => s.trim()).filter(Boolean) }).then((value) => { setPolicy(value); setPolicyPreview(null); void refresh() }).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Policy could not be saved.')) }}>{translateText('Save', currentLocale())}</Button>
+    </Card>}
     {preview && <div className="local-file-dialog-backdrop"><section className="local-file-dialog local-backup-preview" role="dialog" aria-modal="true" aria-labelledby="backup-preview-title">
       <div className="local-file-dialog-heading"><span className="local-backup-icon"><RotateCcw size={16} /></span><div><h3 id="backup-preview-title">Preview server restore</h3><p>{new Date(preview.backup.createdAt).toLocaleString()} · {formatBytes(preview.backup.totalFileBytes)} content</p></div><button className="local-backup-close" aria-label="Close restore preview" onClick={() => setPreview(null)}><X size={16} /></button></div>
-      <div className={preview.integrityValid ? 'local-backup-integrity is-good' : 'local-backup-integrity is-error'}>{preview.integrityValid ? <Check size={15} /> : <AlertTriangle size={15} />}<span>{preview.integrityValid ? 'Archive, manifest and per-file checksums verified.' : preview.issue ?? 'Integrity check failed. Restore is disabled.'}</span></div>
+      <div className={preview.integrityValid ? 'local-backup-integrity is-good' : 'local-backup-integrity is-error'}>{preview.integrityValid ? <Check size={15} /> : <AlertTriangle size={15} />}<span>{translateText(preview.issue ?? (preview.integrityValid ? 'Archive, manifest and per-file checksums verified.' : 'Integrity check failed. Restore is disabled.'), currentLocale())}</span></div>
       {preview.integrityValid && <>
         <div className="local-backup-preview-stats"><div><span>Entries</span><strong>{preview.backup.entryCount.toLocaleString()}</strong></div><div><span>Files</span><strong>{preview.backup.fileCount.toLocaleString()}</strong></div><div><span>Archive</span><strong>{formatBytes(preview.backup.archiveSizeBytes)}</strong></div></div>
         {preview.excludedPaths.length > 0 && <div className="local-backup-inline-warning"><AlertTriangle size={15} /><span>{preview.backup.excludedCount} unsafe, credential-like, private-system or linked paths were skipped. The paths listed below are excluded from this snapshot.</span></div>}
         <div className="local-backup-path-list" aria-label="Sample of archived paths">{preview.entries.map((entry) => <div key={entry.path}><span>{entry.kind === 'directory' ? 'Folder' : 'File'}</span><code>{entry.path}</code><small>{entry.kind === 'file' ? formatBytes(entry.sizeBytes) : '—'}</small></div>)}{preview.entriesTruncated && <p className="data-note">Showing first 100 archive entries.</p>}</div>
-        {preview.excludedPaths.length > 0 && <details className="local-backup-exclusions"><summary>Excluded paths ({preview.backup.excludedCount})</summary>{preview.excludedPaths.map((entry, index) => <div key={`${entry.path}-${index}`}><code>{entry.path}</code><small>{entry.reason}</small></div>)}{preview.excludedPathsTruncated && <small>Additional excluded paths are summarized in the manifest.</small>}</details>}
+        {preview.excludedPaths.length > 0 && <details className="local-backup-exclusions"><summary>Excluded paths ({preview.backup.excludedCount})</summary>{preview.excludedPaths.map((entry, index) => <div key={`${entry.path}-${index}`}><code>{entry.path}</code><small>{translateText(entry.reason, currentLocale())}</small></div>)}{preview.excludedPathsTruncated && <small>Additional excluded paths are summarized in the manifest.</small>}</details>}
       </>}
       <div className="local-backup-inline-warning"><AlertTriangle size={15} /><span>Restoring replaces this managed server folder. MMSManager first saves and verifies a pre-restore safety snapshot. Restore is refused unless the server is stopped.</span></div>
       {!preview.serverStopped && <div className="local-backup-inline-warning"><Clock3 size={15} /><span>{preview.issue ?? 'Stop this server before restoring.'}</span></div>}

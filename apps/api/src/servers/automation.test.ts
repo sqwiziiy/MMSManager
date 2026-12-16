@@ -7,7 +7,7 @@ import { eq } from 'drizzle-orm'
 import { openDatabase } from '../db/client.js'
 import { localServerAutomationJobs, localServerBackups, localServerRestartJobs, localServerRestartSchedules, localServers, users } from '../db/schema.js'
 import { ServerAutomationService, nextAutomationInstant } from './automation.js'
-import type { ServerBackupService } from './backups.js'
+import { BackupUnchanged, type ServerBackupService } from './backups.js'
 import { ServerRegistry } from './registry.js'
 
 describe('local server backup automation', () => {
@@ -82,6 +82,20 @@ describe('local server backup automation', () => {
     const result = await service.get(serverId)
     expect(result).toMatchObject({ lastStatus: 'completed', lastRunAt: '2026-11-24T12:00:00.000Z', jobs: [expect.objectContaining({ kind: 'backup', status: 'completed' })] })
     expect(opened.db.select().from(localServerAutomationJobs).where(eq(localServerAutomationJobs.serverId, serverId)).all()).toHaveLength(1)
+  })
+
+  it('records unchanged scheduled backups as successful skips with the retained backup id', async () => {
+    const backup = await persistBackup(serverId)
+    createBackup.mockRejectedValueOnce(new BackupUnchanged(backup.id))
+    await service.update(serverId, userId, { enabled: true, frequency: 'daily', localTime: '13:00', weekday: null })
+    now += 60_000
+    await service.checkDue()
+    const result = await service.get(serverId)
+    expect(result).toMatchObject({ lastStatus: 'completed', lastError: null,
+      jobs: [expect.objectContaining({ status: 'completed', outcome: 'no-changes', backupId: backup.id, errorMessage: null })] })
+    expect(opened.db.select().from(localServerBackups).all()).toHaveLength(1)
+    await service.checkDue()
+    expect(createBackup).toHaveBeenCalledTimes(1)
   })
 
   it('records overdue work as missed, does not backfill it, and requires acknowledgement', async () => {

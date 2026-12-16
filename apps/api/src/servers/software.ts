@@ -143,13 +143,15 @@ export class ServerSoftwareService {
     if (!row.javaPath || !row.javaMajor) throw new ServerSoftwareError('JAVA_NOT_VERIFIED', 'Choose and verify a Java runtime before changing server software.')
 
     // The full archive is created and verified before the live core is changed.
-    const backup = await this.backups.create(serverId, actorUserId)
+    const backup = await this.backups.createSafety(serverId, actorUserId)
     const verifiedBackup = await this.backups.preview(serverId, backup.id)
     if (!verifiedBackup.integrityValid) throw new ServerSoftwareError('SOFTWARE_BACKUP_VERIFY_FAILED', 'The pre-change backup did not pass integrity verification. No server files were changed.')
     const stageId = randomUUID()
     return this.processes.withStoppedServerOperation(serverId, async () => {
       row = this.serverRow(serverId)
       this.requireAdminManaged(row)
+      // Deletion uses the same stopped-server lock. Verify again after acquiring it.
+      if (!(await this.backups.preview(serverId, backup.id)).integrityValid) throw new ServerSoftwareError('SOFTWARE_BACKUP_VERIFY_FAILED', 'The pre-change safety snapshot is unavailable.')
       if (row.name !== input.confirmation) throw new ServerSoftwareError('SERVER_NAME_CONFIRMATION_MISMATCH', 'The server name changed before replacement. Review the confirmation and retry.')
       const directory = await this.safeManagedDirectory(row)
       const stage = join(directory, `.mmsmanager-software-stage-${stageId}`)

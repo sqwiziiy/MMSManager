@@ -1531,6 +1531,8 @@ test('managed server backups preview, download and restore at desktop and mobile
   await page.screenshot({ path: screenshotPath('stage-05e-backups-desktop.png'), fullPage: true })
 
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`/servers/${serverId}/automation`)
+  await expect(page.getByText('Пропущено · без изменений').first()).toBeVisible()
   await page.goto(`/servers/${serverId}/backups`)
   await expect(page.getByRole('heading', { name: 'Private server snapshots' })).toBeVisible()
   await expectNoHorizontalOverflow(page, 'managed server backups mobile')
@@ -2871,4 +2873,101 @@ test('administrator reviews a Russian warning before streaming a stopped server 
   const download = await downloadPromise
   expect(download.suggestedFilename()).toBe(`Local Fixture-${serverId.slice(0, 8)}.zip`)
   expect(exportRequested).toBe(true)
+})
+
+test('backup management handles selection, policies, archived copies and Russian mobile warnings', async ({ page }) => {
+  await signIn(page)
+  const { serverId } = await mockLocalServer(page, 'stopped')
+  const ids = ['a03c1cf8-e2a1-4a4e-9de4-4536c7796091', 'b03c1cf8-e2a1-4a4e-9de4-4536c7796091']
+  const now = new Date().toISOString()
+  const records = ids.map((id) => ({ id, serverId, kind: 'manual', origin: 'manual', createdAt: now,
+    archiveSizeBytes: 512, archiveSha256: 'a'.repeat(64), manifestSha256: 'b'.repeat(64),
+    entryCount: 3, fileCount: 2, totalFileBytes: 200, excludedCount: 0 }))
+  let remaining = [...records]
+  let policy = { skipUnchanged: true, exclusions: [] as string[] }
+  await page.route(`**/api/v1/admin/servers/${serverId}/backups**`, async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/delete')) {
+      const id = path.split('/').at(-2)!
+      if (id === ids[1]) return route.fulfill({ status: 409, json: { error: { code: 'BACKUP_DELETE_CONFLICT', message: 'In use' } } })
+      remaining = remaining.filter((r) => r.id !== id)
+      return route.fulfill({ json: { backupId: id, deleted: true } })
+    }
+    if (path.endsWith('/preview')) return route.fulfill({ json: { preview: {
+      backup: records[0], integrityValid: true, serverStopped: true, canRestore: false,
+      confirmationText: 'RESTORE Local Fixture', issue: 'Full restore is blocked because this snapshot excludes user data.',
+      entries: [], entriesTruncated: false, excludedPaths: [{ path: 'backups', reason: 'user-rule' }], excludedPathsTruncated: false,
+    } } })
+    return route.fulfill({ json: { serverId, items: remaining, truncated: false, storageUsedBytes: remaining.length * 512,
+      storageLimitBytes: null, storageAvailableBytes: 1000000000, quotaWarning: false, runtimeStatus: 'stopped', userExclusionsActive: policy.exclusions.length > 0 } })
+  })
+  await page.route(`**/api/v1/admin/servers/${serverId}/backup-policy**`, async (route) => {
+    if (route.request().url().endsWith('/preview')) return route.fulfill({ json: { entryCount: 3, totalBytes: 200, excludedCount: 1,
+      excluded: [{ path: 'backups', reason: 'user-rule' }], truncated: false, rules: policy.exclusions } })
+    if (route.request().method() === 'PUT') policy = route.request().postDataJSON() as typeof policy
+    return route.fulfill({ json: policy })
+  })
+  await page.route('**/api/v1/admin/backup-inventory*', (route) => route.fulfill({ json: [{
+    serverId, serverName: 'Archived fixture', archived: true, backup: records[0],
+  }] }))
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto(`/servers/${serverId}/backups`)
+  await expect(page.getByText('Backup policy', { exact: true })).toBeVisible()
+  await page.getByLabel('Excluded relative paths, one per line').fill('backups')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('button', { name: 'Preview saved policy' }).click()
+  await expect(page.getByText('Included entries')).toBeVisible()
+  await page.getByRole('checkbox', { name: /Select backup/ }).nth(0).check()
+  await page.getByRole('checkbox', { name: /Select backup/ }).nth(1).check()
+  await page.getByRole('button', { name: 'Delete selected' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Delete backups' })
+  await expect(dialog).toContainText('Selected backups · 2')
+  await page.screenshot({ path: screenshotPath('backup-deletion-en-desktop.png'), fullPage: true, animations: 'disabled' })
+  await dialog.getByRole('button', { name: 'Confirm deletion' }).click()
+  await expect(dialog).toContainText('Deleted')
+  await expect(dialog).toContainText('In use')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await page.getByRole('button', { name: /Preview restore/ }).first().click()
+  await expect(page.getByRole('dialog')).toContainText('Full restore is blocked')
+  await page.getByRole('button', { name: 'Close restore preview' }).click()
+  await page.route(`**/api/v1/admin/servers/${serverId}/automation`, (route) => route.fulfill({ json: { automation: {
+    serverId, enabled: true, frequency: 'daily', localTime: '03:00', weekday: null, timeZone: 'Europe/Paris',
+    nextRunAt: now, lastRunAt: now, lastStatus: 'completed', lastError: null, unacknowledgedCount: 0,
+    jobs: [{ id: ids[0], kind: 'backup', scheduledFor: now, status: 'completed', outcome: 'no-changes',
+      startedAt: now, finishedAt: now, backupId: ids[0], errorMessage: null, acknowledgedAt: null, createdAt: now }],
+    restartSchedule: { enabled: false, frequency: 'daily', localTime: '03:00', weekday: null, timeZone: 'Europe/Paris',
+      onlyWhenEmpty: true, waitPolicy: 'skip', retryIntervalMinutes: 5, waitDeadlineMinutes: 30,
+      nextRunAt: null, lastRunAt: null, lastStatus: null, lastOutcome: null }, restartJobs: [],
+  } } }))
+  await page.goto(`/servers/${serverId}/automation`)
+  await expect(page.getByText('Skipped · no changes').first()).toBeVisible()
+  const preference = await page.evaluate(async () => {
+    const csrf = document.cookie.split(';').map((s) => s.trim()).find((s) => s.startsWith('mmsmanager_csrf='))?.split('=')[1] ?? ''
+    return (await fetch('/api/v1/profile/preferences', { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-mms-csrf': decodeURIComponent(csrf) }, body: JSON.stringify({ language: 'ru' }) })).status
+  })
+  expect(preference).toBe(200)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`/servers/${serverId}/backups`)
+  await expect(page.getByText('Полное восстановление копий с пользовательскими исключениями заблокировано.').first()).toBeVisible()
+  await page.getByRole('checkbox', { name: /Выбрать копию/ }).first().check()
+  await page.getByRole('button', { name: 'Удалить выбранные' }).click()
+  await expect(page.getByRole('dialog')).toContainText('Удаление необратимо.')
+  await expectNoHorizontalOverflow(page, 'backup management Russian mobile')
+  await page.screenshot({ path: screenshotPath('backup-deletion-ru-mobile.png'), fullPage: true, animations: 'disabled' })
+  await page.getByRole('button', { name: 'Отмена' }).click()
+  await page.goto('/backups')
+  await expect(page.getByText('Копии архивных серверов')).toBeVisible()
+  await expect(page.getByText('Archived fixture')).toBeVisible()
+  await restoreEnglishPreferences(page)
+  const me = await page.request.get('/api/v1/auth/me')
+  const snapshot = await me.json() as { user: { role: string } }
+  snapshot.user.role = 'member'
+  await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: snapshot }))
+  await page.goto(`/servers/${serverId}/backups`)
+  await expect(page.getByText('Backup history', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0)
+  await expect(page.getByText('Backup policy', { exact: true })).toHaveCount(0)
+  await page.goto('/backups')
+  await expect(page.getByText('Administrator access required')).toBeVisible()
+  await expect(page.getByText('Archived fixture')).toHaveCount(0)
 })

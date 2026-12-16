@@ -190,6 +190,20 @@
       "when": 1795809074831,
       "tag": "0026_discard_unregistered_registration",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797427103798,
+      "tag": "0027_milky_sabretooth",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1797427561335,
+      "tag": "0028_mushy_salo",
+      "breakpoints": true
     }
   ]
 }

@@ -162,6 +162,7 @@ import {
 } from './servers/files.js'
 import { ServerWorldService, ServerWorldsError } from './servers/worlds.js'
 import { ServerHistoryService } from './servers/history.js'
+import { backupPolicySchema, backupPolicyPreviewSchema, backupDeleteRequestSchema, backupInventorySchema, backupInventoryQuerySchema } from '@mmsmanager/shared'
 import { ServerBackupError, ServerBackupService } from './servers/backups.js'
 import { ServerAutomationError, ServerAutomationService } from './servers/automation.js'
 import { ServerRuntimeSettingsError, ServerRuntimeSettingsService } from './servers/runtime.js'
@@ -1000,7 +1001,30 @@ export async function createApiApp(options: {
     reply.header('content-disposition', `attachment; filename="mmsmanager-${params.serverId}-${params.backupId}.mmsbackup"`)
     reply.header('cache-control', 'private, no-store')
     reply.header('x-content-type-options', 'nosniff')
-    return reply.send(download.handle.createReadStream({ start: 0, autoClose: true }))
+    const stream = download.handle.createReadStream({ start: 0, autoClose: true })
+    stream.once('close', download.release)
+    return reply.send(stream)
+  })
+  app.get('/api/v1/admin/backup-inventory', { preHandler: requireAdmin }, async (request) => {
+    const { limit, offset, archived } = parse(backupInventoryQuerySchema, request.query)
+    return backupInventorySchema.parse(await backups.inventory(limit, offset, archived === undefined ? undefined : archived === 'true'))
+  })
+  app.post('/api/v1/admin/servers/:serverId/backups/:backupId/delete', { preHandler: requireAdminMutation }, async (request) => {
+    const params = parse(serverBackupIdParamSchema, request.params)
+    const input = parse(backupDeleteRequestSchema, request.body)
+    return backups.deleteBackup(params.serverId, params.backupId, request.principal!.userId, input.confirmation)
+  })
+  app.get('/api/v1/admin/servers/:serverId/backup-policy', { preHandler: requireAdmin }, async (request) => {
+    const params = parse(localServerIdSchema, request.params)
+    return backups.getPolicy(params.serverId)
+  })
+  app.get('/api/v1/admin/servers/:serverId/backup-policy/preview', { preHandler: requireAdmin }, async (request) => {
+    const params = parse(localServerIdSchema, request.params)
+    return backupPolicyPreviewSchema.parse(await backups.policyPreview(params.serverId))
+  })
+  app.put('/api/v1/admin/servers/:serverId/backup-policy', { preHandler: requireAdminMutation }, async (request) => {
+    const params = parse(localServerIdSchema, request.params)
+    return backups.updatePolicy(params.serverId, request.principal!.userId, parse(backupPolicySchema, request.body))
   })
   app.post('/api/v1/admin/servers/:serverId/backups/:backupId/restore', { preHandler: requireAdminMutation }, async (request) => {
     const params = parse(serverBackupIdParamSchema, request.params)

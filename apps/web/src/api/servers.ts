@@ -1,3 +1,4 @@
+import { backupPolicySchema, backupPolicyPreviewSchema, backupInventorySchema, backupDeleteResultSchema } from '@mmsmanager/shared'
 import {
   javaRuntimeListSchema,
   javaRuntimeSchema,
@@ -570,4 +571,22 @@ export function quarantineServerMod(serverId: string, fileName: string): Promise
 }
 export function restoreQuarantinedMod(serverId: string, id: string): Promise<ServerModsInventory> {
   return modMutation(serverId, `quarantine/${encodeURIComponent(id)}/restore`)
+}
+
+export async function deleteServerBackup(serverId: string, backupId: string) {
+  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups/${encodeURIComponent(backupId)}/delete`,
+    backupDeleteResultSchema, { method: 'POST', body: JSON.stringify({ confirmation: `DELETE ${backupId}` }) })
+}
+export function getBackupInventory(offset = 0) {
+  return request(`/api/v1/admin/backup-inventory?limit=500&offset=${offset}&archived=true`, backupInventorySchema)
+}
+export async function getBackupPolicy(serverId: string) {
+  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy`, backupPolicySchema)
+}
+export async function saveBackupPolicy(serverId: string, policy: { skipUnchanged: boolean; exclusions: string[] }) {
+  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy`, backupPolicySchema, { method: 'PUT', body: JSON.stringify(policy) })
+}
+
+export async function previewBackupPolicy(serverId: string) {
+  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy/preview`, backupPolicyPreviewSchema)
 }

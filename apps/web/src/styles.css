@@ -2674,3 +2674,10 @@ html:lang(ru) .activity-feed-copy small { text-transform: none; }
   .about-release { grid-template-columns: 1fr; gap: 8px; }
   .about-details { grid-template-columns: 1fr; gap: 8px; }
 }
+
+.local-backup-row:has(> input[type="checkbox"]),
+.workspace-backup-row:has(> input[type="checkbox"]) { display: flex; flex-wrap: wrap; }
+.local-backup-row:has(> input[type="checkbox"]) .local-backup-row-main,
+.workspace-backup-row:has(> input[type="checkbox"]) .local-backup-row-main { flex: 1 1 140px; }
+.archived-backup-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--line-quiet); border-radius: 8px; }
+.archived-backup-row small { color: var(--text-muted); overflow-wrap: anywhere; }

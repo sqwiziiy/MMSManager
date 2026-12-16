@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import { openDatabase } from '../db/client.js'
-import { backupSettings, localServerBackupRestores, localServerBackups, localServerRuntime, localServers, users } from '../db/schema.js'
+import { backupDeletions, backupSettings, localServerEvents, localServerBackupRestores, localServerBackups, localServerRuntime, localServers, users } from '../db/schema.js'
 import { ServerProcessManager } from './processes.js'
 import { ServerRegistry } from './registry.js'
-import { ServerBackupService } from './backups.js'
+import { ServerBackupService, validBackupRules } from './backups.js'
 
 const now = () => Date.parse('2026-11-24T12:00:00.000Z')
 
@@ -72,6 +72,192 @@ describe('managed server backup and restore', () => {
   afterEach(async () => {
     opened.native.close()
     await rm(temp, { recursive: true, force: true })
+  })
+
+  it.each(['intent', 'quarantine', 'purged'] as const)('recovers a deletion interrupted after %s', async (step) => {
+    const backup = await service.create(serverId, actorId)
+    const failing = new ServerBackupService(opened.db, servers, processes, now, {
+      deletionStep: (current) => { if (current === step) throw new Error('injected interruption') },
+    })
+    await expect(failing.deleteBackup(serverId, backup.id, actorId, `DELETE ${backup.id}`)).rejects.toMatchObject({ code: 'BACKUP_DELETE_RECOVERY_REQUIRED' })
+    expect(opened.db.select().from(backupDeletions).all()).toHaveLength(1)
+    expect(opened.db.select().from(localServerBackups).all()).toHaveLength(1)
+    const recovered = new ServerBackupService(opened.db, servers, processes, now)
+    await recovered.prepare()
+    expect(opened.db.select().from(backupDeletions).all()).toHaveLength(0)
+    expect((await recovered.list(serverId)).storageUsedBytes).toBe(0)
+    expect(opened.db.select().from(localServerEvents).all().filter((e) => e.action === 'server-backup-delete')).toHaveLength(1)
+    await recovered.prepare()
+    expect(opened.db.select().from(localServerEvents).all().filter((e) => e.action === 'server-backup-delete')).toHaveLength(1)
+    expect(await readFile(join(serverDirectory, 'server.jar'), 'utf8')).toBe('synthetic jar bytes')
+  })
+
+  it('recovers deletion after the requesting account was removed', async () => {
+    const backup = await service.create(serverId, actorId)
+    const failing = new ServerBackupService(opened.db, servers, processes, now, {
+      deletionStep: () => { throw new Error('injected interruption') },
+    })
+    await expect(failing.deleteBackup(serverId, backup.id, actorId, `DELETE ${backup.id}`)).rejects.toMatchObject({ code: 'BACKUP_DELETE_RECOVERY_REQUIRED' })
+    opened.db.delete(users).where(eq(users.id, actorId)).run()
+    await service.prepare()
+    expect((await service.list(serverId)).items).toHaveLength(0)
+    const audit = opened.db.select().from(localServerEvents).all().find((event) => event.action === 'server-backup-delete')
+    expect(audit?.actorUserId).toBeNull()
+    expect(JSON.parse(audit?.detail ?? '{}')).toMatchObject({ backupId: backup.id, requestedBy: actorId })
+  })
+
+  it('retains the ledger and intent if the database rejects deletion', async () => {
+    const backup = await service.create(serverId, actorId)
+    opened.native.exec("CREATE TRIGGER reject_backup_delete BEFORE DELETE ON local_server_backups BEGIN SELECT RAISE(FAIL, 'injected database error'); END")
+    await expect(service.deleteBackup(serverId, backup.id, actorId, `DELETE ${backup.id}`)).rejects.toMatchObject({ code: 'BACKUP_DELETE_RECOVERY_REQUIRED' })
+    expect(opened.db.select().from(localServerBackups).all()).toHaveLength(1)
+    expect(opened.db.select().from(backupDeletions).all()).toHaveLength(1)
+    opened.native.exec('DROP TRIGGER reject_backup_delete')
+    await service.prepare()
+    expect((await service.list(serverId)).items).toHaveLength(0)
+  })
+
+  it('rejects foreign, busy and referenced backups and preserves partial results', async () => {
+    const first = await service.create(serverId, actorId)
+    const second = await service.create(serverId, actorId)
+    await expect(service.deleteBackup(randomUUID(), first.id, actorId, `DELETE ${first.id}`)).rejects.toMatchObject({ code: 'SERVER_NOT_FOUND' })
+    const download = await service.openDownload(serverId, first.id)
+    await expect(service.deleteBackup(serverId, first.id, actorId, `DELETE ${first.id}`)).rejects.toMatchObject({ code: 'BACKUP_DELETE_CONFLICT' })
+    await download.handle.close(); download.release()
+    const result = await Promise.allSettled([
+      service.deleteBackup(serverId, first.id, actorId, `DELETE ${first.id}`),
+      service.deleteBackup(serverId, second.id, actorId, 'wrong'),
+    ])
+    expect(result.map((r) => r.status)).toEqual(['fulfilled', 'rejected'])
+    expect((await service.list(serverId)).items.map((b) => b.id)).toEqual([second.id])
+  })
+
+  it('refuses linked private files during deletion and resumes after safe repair', async () => {
+    const backup = await service.create(serverId, actorId)
+    const archive = join(temp, 'server-backups', serverId, backup.id, 'snapshot.mmsbackup')
+    const { rename } = await import('node:fs/promises')
+    await rename(archive, archive + '.held')
+    await symlink(join(serverDirectory, 'server.jar'), archive)
+    await expect(service.deleteBackup(serverId, backup.id, actorId, `DELETE ${backup.id}`)).rejects.toMatchObject({ code: 'BACKUP_UNSAFE' })
+    expect(await readFile(join(serverDirectory, 'server.jar'), 'utf8')).toBe('synthetic jar bytes')
+    await service.prepare()
+    expect(opened.db.select().from(backupDeletions).all()).toHaveLength(1)
+    await rm(archive)
+    await rename(archive + '.held', archive)
+    await service.prepare()
+    expect((await service.list(serverId)).items).toHaveLength(0)
+  })
+
+  it('can remove corrupt or missing archives without reading or changing the server', async () => {
+    const backup = await service.create(serverId, actorId)
+    const archive = join(temp, 'server-backups', serverId, backup.id, 'snapshot.mmsbackup')
+    await rm(archive)
+    await service.deleteBackup(serverId, backup.id, actorId, `DELETE ${backup.id}`)
+    expect(await readFile(join(serverDirectory, 'server.jar'), 'utf8')).toBe('synthetic jar bytes')
+    expect((await service.list(serverId)).storageUsedBytes).toBe(0)
+  })
+
+  it('protects restore and software rollback references from deletion', async () => {
+    const backup = await service.create(serverId, actorId)
+    const safety = await service.createSafety(serverId, actorId)
+    await opened.db.insert(localServerBackupRestores).values({
+      id: randomUUID(), serverId, backupId: backup.id, safetyBackupId: safety.id, actorUserId: actorId,
+      startedAt: new Date(now()).toISOString(), completedAt: new Date(now()).toISOString(), status: 'completed',
+      stagingName: 'fixture.stage', rollbackName: 'fixture.rollback', errorCode: null,
+    }).run()
+    await expect(service.deleteBackup(serverId, safety.id, actorId, `DELETE ${safety.id}`)).rejects.toMatchObject({ code: 'BACKUP_DELETE_CONFLICT' })
+    const software = await service.createSafety(serverId, actorId)
+    await opened.db.insert(localServerEvents).values({ serverId, actorUserId: actorId, action: 'server-software-recovery-required',
+      outcome: 'failure', occurredAt: new Date(now()).toISOString(), detail: JSON.stringify({ backupId: software.id }) }).run()
+    await expect(service.deleteBackup(serverId, software.id, actorId, `DELETE ${software.id}`)).rejects.toMatchObject({ code: 'BACKUP_DELETE_CONFLICT' })
+  })
+
+  it('lists and deletes archived backups without using the original server directory', async () => {
+    const backup = await service.create(serverId, actorId)
+    await opened.db.update(localServers).set({ removedAt: new Date(now()).toISOString(), registrationDiscardedAt: new Date(now()).toISOString() }).where(eq(localServers.id, serverId)).run()
+    expect(await service.inventory()).toMatchObject([{ serverId, archived: true, backup: { id: backup.id } }])
+    expect(await service.inventory(1, 0, true)).toHaveLength(1)
+    expect(await service.inventory(1, 0, false)).toHaveLength(0)
+    expect(await service.inventory(1, 1, true)).toHaveLength(0)
+    await rm(serverDirectory, { recursive: true })
+    await service.deleteBackup(serverId, backup.id, actorId, `DELETE ${backup.id}`)
+    expect(await service.inventory()).toHaveLength(0)
+    expect(opened.db.select().from(localServers).where(eq(localServers.id, serverId)).get()?.removedAt).not.toBeNull()
+  })
+
+  it('reads legacy manifests without user rules and restores them safely', async () => {
+    const backup = await service.create(serverId, actorId)
+    const manifestPath = join(temp, 'server-backups', serverId, backup.id, 'manifest.json')
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, unknown>
+    delete manifest['userExclusions']
+    const bytes = Buffer.from(JSON.stringify(manifest))
+    await writeFile(manifestPath, bytes)
+    await opened.db.update(localServerBackups).set({ manifestSizeBytes: bytes.length, manifestSha256: createHash('sha256').update(bytes).digest('hex') })
+      .where(eq(localServerBackups.id, backup.id)).run()
+    expect(await service.preview(serverId, backup.id)).toMatchObject({ integrityValid: true, canRestore: true })
+    await service.restore(serverId, actorId, backup.id, 'RESTORE Managed Fixture')
+    expect(await readFile(join(serverDirectory, 'world', 'region', 'r.0.0.mca'), 'utf8')).toBe('original-world-region-content')
+  })
+
+  it('does not skip if content changes after hashing or cancellation is requested', async () => {
+    await service.create(serverId, actorId)
+    const racing = new ServerBackupService(opened.db, servers, processes, now, {
+      afterComparison: () => writeFile(join(serverDirectory, 'server.jar'), 'changed after hashing'),
+    })
+    await expect(racing.create(serverId, null, { origin: 'scheduled' })).rejects.toMatchObject({ code: 'SERVER_CHANGED_DURING_BACKUP' })
+    const controller = new AbortController()
+    controller.abort()
+    await expect(service.create(serverId, null, { origin: 'scheduled', signal: controller.signal })).rejects.toMatchObject({ code: 'BACKUP_INTERRUPTED' })
+    expect((await service.list(serverId)).items).toHaveLength(1)
+  })
+
+  it('skips only verified equal scheduled content and forces manual and safety snapshots', async () => {
+    const first = await service.create(serverId, actorId)
+    await expect(service.create(serverId, null, { origin: 'scheduled' })).rejects.toMatchObject({ backupId: first.id })
+    expect((await service.list(serverId)).items).toHaveLength(1)
+    const file = join(serverDirectory, 'server.jar')
+    const original = await lstat(file)
+    const originalBytes = await readFile(file)
+    const changedBytes = Buffer.from(originalBytes)
+    changedBytes[0] = changedBytes[0]! ^ 1
+    await writeFile(file, changedBytes)
+    await utimes(file, original.atime, original.mtime)
+    const changed = await service.create(serverId, null, { origin: 'scheduled' })
+    expect(changed.id).not.toBe(first.id)
+    await service.create(serverId, actorId)
+    const safety = await service.createSafety(serverId, actorId)
+    expect(safety.kind).toBe('pre-restore')
+    expect((await service.list(serverId)).items).toHaveLength(4)
+  })
+
+  it.each(['new', 'removed', 'renamed', 'missing', 'corrupt', 'policy'] as const)('does not skip when %s changes', async (change) => {
+    const first = await service.create(serverId, actorId)
+    if (change === 'new') await writeFile(join(serverDirectory, 'new.txt'), 'new')
+    if (change === 'removed') await rm(join(serverDirectory, 'server.jar'))
+    if (change === 'renamed') { const { rename } = await import('node:fs/promises'); await rename(join(serverDirectory, 'server.jar'), join(serverDirectory, 'renamed.jar')) }
+    const archive = join(temp, 'server-backups', serverId, first.id, 'snapshot.mmsbackup')
+    if (change === 'missing') await rm(archive)
+    if (change === 'corrupt') await writeFile(archive, Buffer.alloc(first.archiveSizeBytes))
+    if (change === 'policy') await service.updatePolicy(serverId, actorId, { skipUnchanged: true, exclusions: ['world'] })
+    const next = await service.create(serverId, null, { origin: 'scheduled' })
+    expect(next.id).not.toBe(first.id)
+  })
+
+  it('validates exclusions, previews scope and blocks full restore without affecting safety copies', async () => {
+    expect(validBackupRules(['../world'])).toBe(false)
+    expect(validBackupRules(['/world'])).toBe(false)
+    expect(validBackupRules(['world', 'world/region'])).toBe(false)
+    await expect(service.updatePolicy(serverId, actorId, { skipUnchanged: true, exclusions: ['external-link.dat'] })).rejects.toMatchObject({ code: 'BACKUP_POLICY_INVALID' })
+    await service.updatePolicy(serverId, actorId, { skipUnchanged: false, exclusions: ['world'] })
+    expect(service.getPolicy(serverId)).toEqual({ skipUnchanged: false, exclusions: ['world'] })
+    expect((await service.policyPreview(serverId)).excluded).toContainEqual({ path: 'world', reason: 'user-rule' })
+    const partial = await service.create(serverId, actorId)
+    const preview = await service.preview(serverId, partial.id)
+    expect(preview).toMatchObject({ integrityValid: true, canRestore: false })
+    expect(preview.entries.some((e) => e.path.startsWith('world'))).toBe(false)
+    await expect(service.restore(serverId, actorId, partial.id, 'RESTORE Managed Fixture')).rejects.toMatchObject({ code: 'RESTORE_EXCLUSIONS_CONFLICT' })
+    const safety = await service.createSafety(serverId, actorId)
+    expect((await service.preview(serverId, safety.id)).entries.some((e) => e.path === 'world')).toBe(true)
   })
 
   it('writes a private, checksummed archive and manifest while excluding links and private system files', async () => {

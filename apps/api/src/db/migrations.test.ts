@@ -190,7 +190,8 @@ describe('additive database migrations', () => {
     opened.native.prepare('INSERT INTO local_servers (id, name, directory, source, software, version, jar_name, java_path, java_major, required_java_major, min_memory_mb, max_memory_mb, eula, managed, world_folders, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(serverId, 'Restart migration fixture', '/fixture/restart-migration', 'created', 'vanilla', '1.21.4', 'server.jar', null, 21, 21, 512, 1024, 'accepted', 1, '[]', userId, at, at)
     await opened.db.insert(serverAccessGrants).values({ serverId, userId: memberId, viewServer: true, viewLogs: true, viewPlayers: false, viewMods: false, viewFiles: false, viewSettings: false, viewWorlds: false, viewBackups: true, createdAt: at, updatedAt: at, updatedBy: userId }).run()
     await opened.db.insert(localServerAutomation).values({ serverId, backupEnabled: true, frequency: 'daily', localTime: '03:00', weekday: null, timeZone: 'Europe/Paris', nextRunAt: '2026-11-26T02:00:00.000Z', lastRunAt: at, lastStatus: 'completed', lastError: null, updatedBy: userId, updatedAt: at }).run()
-    await opened.db.insert(localServerAutomationJobs).values({ id: randomUUID(), serverId, kind: 'backup', scheduledFor: at, status: 'completed', startedAt: at, finishedAt: at, backupId: null, errorMessage: null, acknowledgedAt: null, createdAt: at }).run()
+    opened.native.prepare('INSERT INTO local_server_automation_jobs (id, server_id, kind, scheduled_for, status, started_at, finished_at, backup_id, error_message, acknowledged_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)')
+      .run(randomUUID(), serverId, 'backup', at, 'completed', at, at, at)
     opened.native.close()
     opened = null
 
@@ -203,7 +204,7 @@ describe('additive database migrations', () => {
     expect(opened.db.select().from(localServers).all()).toMatchObject([{ id: serverId, javaSelectionMode: 'manual', javaCompatibilityOverrideHash: null }])
     expect(opened.db.select().from(serverAccessGrants).where(eq(serverAccessGrants.serverId, serverId)).get()).toMatchObject({ userId: memberId, viewServer: true, viewBackups: true })
     expect(opened.db.select().from(localServerAutomation).where(eq(localServerAutomation.serverId, serverId)).get()).toMatchObject({ backupEnabled: true, nextRunAt: '2026-11-26T02:00:00.000Z', lastStatus: 'completed' })
-    expect(opened.db.select().from(localServerAutomationJobs).where(eq(localServerAutomationJobs.serverId, serverId)).all()).toMatchObject([{ kind: 'backup', status: 'completed', scheduledFor: at }])
+    expect(opened.db.select().from(localServerAutomationJobs).where(eq(localServerAutomationJobs.serverId, serverId)).all()).toMatchObject([{ kind: 'backup', status: 'completed', scheduledFor: at, outcome: null }])
     expect(opened.db.select().from(localServerRestartSchedules).all()).toEqual([])
     expect(opened.db.select().from(localServerRestartJobs).all()).toEqual([])
     opened.native.close()

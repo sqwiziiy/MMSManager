@@ -3,7 +3,7 @@ import { and, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import type { ServerAutomation, ServerAutomationJob, ServerAutomationUpdate, ServerRestartJob, ServerRestartScheduleUpdate } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
 import { localServerAutomation, localServerAutomationJobs, localServerEvents, localServerRestartJobs, localServerRestartSchedules, localServers } from '../db/schema.js'
-import { ServerBackupError, type ServerBackupService } from './backups.js'
+import { BackupUnchanged, ServerBackupError, type ServerBackupService } from './backups.js'
 
 const CHECK_INTERVAL_MS = 30_000
 const MISSED_GRACE_MS = 10 * 60_000
@@ -331,6 +331,12 @@ export class ServerAutomationService {
         this.event(row.serverId, null, 'server-backup-schedule-completed', 'success', { jobId, backupId: backup.id, scheduledFor })
       } catch (error) {
         const finishedAt = new Date(this.now()).toISOString()
+        if (error instanceof BackupUnchanged) {
+          this.db.update(localServerAutomationJobs).set({ status: 'completed', outcome: 'no-changes', finishedAt, backupId: error.backupId, errorMessage: null }).where(eq(localServerAutomationJobs.id, jobId)).run()
+          this.updateScheduleAfterRun(row.serverId, scheduledFor, 'completed', null, nextRunAt)
+          this.event(row.serverId, null, 'server-backup-schedule-skipped', 'success', { jobId, backupId: error.backupId, scheduledFor, reason: 'no-changes' })
+          continue
+        }
         const message = briefError(error)
         this.db.update(localServerAutomationJobs).set({ status: 'failed', finishedAt, errorMessage: message }).where(eq(localServerAutomationJobs.id, jobId)).run()
         const nextAfterFailure = new Date(nextAutomationInstant({ frequency: row.frequency, localTime: row.localTime, weekday: row.weekday, timeZone: row.timeZone }, Math.max(this.now(), dueAt))).toISOString()
@@ -510,7 +516,7 @@ export class ServerAutomationService {
 
   private publicJob(row: typeof localServerAutomationJobs.$inferSelect): ServerAutomationJob {
     return {
-      id: row.id, kind: row.kind, scheduledFor: row.scheduledFor, status: row.status, startedAt: row.startedAt,
+      id: row.id, kind: row.kind, scheduledFor: row.scheduledFor, status: row.status, outcome: row.outcome, startedAt: row.startedAt,
       finishedAt: row.finishedAt, backupId: row.backupId, errorMessage: row.errorMessage, acknowledgedAt: row.acknowledgedAt, createdAt: row.createdAt,
     }
   }

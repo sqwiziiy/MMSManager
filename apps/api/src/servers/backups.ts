@@ -7,7 +7,7 @@ import { and, desc, eq, sql } from 'drizzle-orm'
 import { backupSettingsSchema, DEFAULT_BACKUP_SETTINGS } from '@mmsmanager/shared'
 import type { BackupSettings } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
-import { backupSettings as backupSettingsTable, localServerBackupRestores, localServerBackups, localServerEvents, localServerRuntime, localServers } from '../db/schema.js'
+import { backupDeletions, serverBackupPolicies, backupSettings as backupSettingsTable, localServerBackupRestores, localServerBackups, localServerEvents, localServerRuntime, localServers, users } from '../db/schema.js'
 import type { ServerProcessManager } from './processes.js'
 import type { ServerRegistry } from './registry.js'
 
@@ -27,7 +27,7 @@ export class ServerBackupError extends Error {
 
 type BackupKind = 'manual' | 'pre-restore'
 type BackupOrigin = 'manual' | 'scheduled' | 'system'
-type ExclusionReason = 'private-panel-data' | 'private-system-data' | 'private-credential' | 'symlink' | 'hardlink' | 'special-file' | 'nested-mount' | 'unsafe-path'
+type ExclusionReason = 'private-panel-data' | 'private-system-data' | 'private-credential' | 'symlink' | 'hardlink' | 'special-file' | 'nested-mount' | 'unsafe-path' | 'user-rule'
 type ManifestEntry = { path: string; kind: 'file' | 'directory'; sizeBytes: number; mode: number; modifiedAtMs: number; sha256: string | null }
 type ExcludedEntry = { path: string; reason: ExclusionReason }
 type BackupManifest = {
@@ -46,6 +46,7 @@ type BackupManifest = {
   excluded: ExcludedEntry[]
   excludedPathsTruncated: boolean
   entries: ManifestEntry[]
+  userExclusions?: string[]
 }
 type ScannedEntry = ManifestEntry & { dev: number; ino: number; nlink: number; ctimeMs: number }
 type DirectoryIdentity = { path: string; dev: number; ino: number; mtimeMs: number; ctimeMs: number }
@@ -56,6 +57,8 @@ type ServiceHooks = {
   operationClock?: () => number
   availableBytes?: (path: string) => Promise<number>
   manifestLimitBytes?: number
+  deletionStep?: (step: 'intent' | 'quarantine' | 'purged') => void | Promise<void>
+  afterComparison?: () => void | Promise<void>
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException { return error instanceof Error && 'code' in error }
@@ -69,6 +72,17 @@ function backupPath(value: string): boolean {
   const parts = value.split('/')
   return parts.every((part) => part.length > 0 && part !== '.' && part !== '..' && Buffer.byteLength(part, 'utf8') <= 255)
 }
+export function validBackupRules(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 100 && value.every((path: unknown) =>
+    typeof path === 'string' && backupPath(path) && !path.includes('*') && !path.includes('?') && !path.includes(':'))
+    && new Set(value).size === value.length
+    && !value.some((path: string) => value.some((other: string) => other !== path && path.startsWith(other + '/')))
+}
+
+export class BackupUnchanged extends Error {
+  constructor(readonly backupId: string) { super('The server content matches the last verified backup.') }
+}
+
 function exclusion(path: string): ExclusionReason | null {
   const parts = path.split('/')
   if (parts.length === 1 && /^\.mmsmanager-software-stage-[0-9a-f-]{36}$/i.test(parts[0]!)) return 'private-system-data'
@@ -106,8 +120,9 @@ function manifestShape(value: unknown): value is BackupManifest {
   }
   for (const skipped of item.excluded) {
     if (typeof skipped !== 'object' || skipped === null || !backupPath(skipped.path)
-      || !['private-panel-data', 'private-system-data', 'private-credential', 'symlink', 'hardlink', 'special-file', 'nested-mount', 'unsafe-path'].includes(skipped.reason)) return false
+      || !['private-panel-data', 'private-system-data', 'private-credential', 'symlink', 'hardlink', 'special-file', 'nested-mount', 'unsafe-path', 'user-rule'].includes(skipped.reason)) return false
   }
+  if (item.userExclusions !== undefined && (!Array.isArray(item.userExclusions) || !validBackupRules(item.userExclusions))) return false
   return item.entryCount === item.entries.length && item.fileCount === item.entries.filter((entry) => entry.kind === 'file').length
     && item.excludedCount >= item.excluded.length && item.totalFileBytes >= 0
 }
@@ -147,6 +162,8 @@ export class ServerBackupService {
   private readonly now: () => number
   private readonly hooks: ServiceHooks
   private snapshotQueue: Promise<void> = Promise.resolve()
+  private readonly readers = new Map<string, number>()
+  private readonly deleting = new Set<string>()
 
   constructor(
     private readonly db: AppDatabase,
@@ -161,12 +178,20 @@ export class ServerBackupService {
   }
 
   async prepare(): Promise<void> {
+    const managedRoot = resolve(this.servers.managedRoot)
+    if (this.backupRoot === managedRoot || inside(managedRoot, this.backupRoot) || inside(this.backupRoot, managedRoot)) {
+      throw new ServerBackupError('BACKUP_DIRECTORY_UNSAFE', 'Private backup storage must be separate from the managed server root.')
+    }
     await mkdir(this.backupRoot, { recursive: true, mode: 0o700 })
     const stat = await lstat(this.backupRoot)
     if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(this.backupRoot) !== resolve(this.backupRoot)) {
       throw new ServerBackupError('BACKUP_DIRECTORY_UNSAFE', 'The private backup root must be a real directory outside the live server tree.')
     }
     await chmod(this.backupRoot, 0o700)
+    for (const intent of this.db.select().from(backupDeletions).all()) {
+      try { await this.finishDeletion(intent.backupId, intent.serverId, intent.actorUserId) }
+      catch { /* The durable intent remains visible and can be retried by an administrator. */ }
+    }
     await this.recoverBackupStages()
     await this.recoverInterruptedRestores()
   }
@@ -178,16 +203,212 @@ export class ServerBackupService {
       .orderBy(desc(localServerBackups.createdAt)).limit(501).all()
     const [settings, storage] = await Promise.all([this.getSettings(), this.storageMetrics()])
     const runtimeStatus = this.runtimeStatus(serverId)
+    const pending = new Set(this.db.select({ id: backupDeletions.backupId }).from(backupDeletions)
+      .where(eq(backupDeletions.serverId, serverId)).all().map((row) => row.id))
     return {
       serverId,
-      items: rows.slice(0, 500).map((row) => this.publicBackup(row)),
+      items: rows.slice(0, 500).map((row) => this.publicBackup(row, pending.has(row.id))),
       truncated: rows.length > 500,
       storageUsedBytes: storage.usedBytes,
       storageLimitBytes: settings.storageQuotaBytes,
       storageAvailableBytes: storage.availableBytes,
       quotaWarning: settings.storageQuotaBytes !== null && storage.usedBytes >= settings.storageQuotaBytes * 0.8,
       runtimeStatus,
+      userExclusionsActive: this.getPolicy(serverId).exclusions.length > 0,
     }
+  }
+
+  async inventory(limit = 500, offset = 0, archived?: boolean) {
+    const servers = this.db.select().from(localServers).all()
+    const pending = new Set(this.db.select({ id: backupDeletions.backupId }).from(backupDeletions).all().map((row) => row.id))
+    const scope = archived === undefined ? undefined : archived
+      ? sql`${localServerBackups.serverId} IN (SELECT id FROM local_servers WHERE removed_at IS NOT NULL)`
+      : sql`${localServerBackups.serverId} IN (SELECT id FROM local_servers WHERE removed_at IS NULL)`
+    const rows = this.db.select().from(localServerBackups).where(scope).orderBy(desc(localServerBackups.createdAt), desc(localServerBackups.id)).limit(limit).offset(offset).all()
+    return rows.flatMap((row) => {
+      const server = servers.find((item) => item.id === row.serverId)
+      return server ? [{ serverId: server.id, serverName: server.name, archived: server.removedAt !== null, backup: this.publicBackup(row, pending.has(row.id)) }] : []
+    })
+  }
+
+  private acquireReader(id: string) {
+    if (this.deleting.has(id) || this.db.select().from(backupDeletions).where(eq(backupDeletions.backupId, id)).get()) {
+      throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup has a pending deletion.')
+    }
+    this.readers.set(id, (this.readers.get(id) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const count = (this.readers.get(id) ?? 1) - 1
+      if (count) this.readers.set(id, count)
+      else this.readers.delete(id)
+    }
+  }
+
+  async deleteBackup(serverId: string, backupId: string, actorUserId: string, confirmation: string) {
+    if (confirmation !== `DELETE ${backupId}`) throw new ServerBackupError('BACKUP_DELETE_CONFIRMATION_FAILED', 'Confirm the selected backup before deleting it.')
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(serverId)
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(backupId)) throw new ServerBackupError('BACKUP_UNSAFE', 'Invalid backup identifier.')
+    const server = this.serverRow(serverId)
+    const existing = this.db.select().from(localServerBackups).where(and(eq(localServerBackups.id, backupId), eq(localServerBackups.serverId, serverId))).get()
+    if (!existing) {
+      const receipts = this.db.select({ detail: localServerEvents.detail }).from(localServerEvents)
+        .where(and(eq(localServerEvents.serverId, serverId), eq(localServerEvents.action, 'server-backup-delete'))).all()
+      if (receipts.some((receipt) => {
+        try { return (JSON.parse(receipt.detail ?? '{}') as { backupId?: string }).backupId === backupId } catch { return false }
+      })) return { backupId, deleted: true as const }
+      throw new ServerBackupError('BACKUP_NOT_FOUND', 'The selected backup was not found for this server.')
+    }
+    if (this.deleting.has(backupId) || this.readers.has(backupId)) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is currently in use.')
+    this.deleting.add(backupId)
+    try {
+      const perform = async () => {
+        if (this.readers.has(backupId)) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is currently in use.')
+        const reference = this.db.select().from(localServerBackupRestores)
+          .where(sql`${localServerBackupRestores.backupId} = ${backupId} OR ${localServerBackupRestores.safetyBackupId} = ${backupId}`).get()
+        if (reference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is retained by a restore record and cannot be deleted safely.')
+        this.requireNoSoftwareReference(serverId, backupId)
+        const at = new Date(this.now()).toISOString()
+        this.db.insert(backupDeletions).values({ backupId, serverId, actorUserId, createdAt: at }).onConflictDoNothing().run()
+        try { await this.hooks.deletionStep?.('intent'); await this.finishDeletion(backupId, serverId, actorUserId) }
+        catch (error) {
+          if (error instanceof ServerBackupError) throw error
+          throw new ServerBackupError('BACKUP_DELETE_RECOVERY_REQUIRED', 'Deletion is pending recovery. Retry after checking private backup storage.')
+        }
+        return { backupId, deleted: true as const }
+      }
+      // A stopped-server operation also excludes restore and software replacement.
+      return server.removedAt ? await perform() : await this.processes.withStoppedServerOperation(serverId, perform)
+    } finally { this.deleting.delete(backupId) }
+  }
+
+  private requireNoSoftwareReference(serverId: string, backupId: string) {
+    const event = this.db.select().from(localServerEvents)
+      .where(and(eq(localServerEvents.serverId, serverId),
+        sql`${localServerEvents.action} IN ('server-software-replaced', 'server-software-recovery-required', 'server-software-rolled-back')`))
+      .orderBy(desc(localServerEvents.id)).limit(1).get()
+    if (!event || event.action === 'server-software-rolled-back') return
+    let detail: unknown
+    try { detail = JSON.parse(event.detail ?? '{}') } catch {
+      throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'The software rollback record needs review before deleting backups.')
+    }
+    if (typeof detail !== 'object' || detail === null || !('backupId' in detail) || detail.backupId === backupId) {
+      throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is retained by a software rollback record.')
+    }
+  }
+
+  async createSafety(serverId: string, actorUserId: string) {
+    return this.processes.withStoppedServerOperation(serverId, async () => {
+      const server = await this.safeServerDirectory(serverId)
+      return this.createSnapshot(server, actorUserId, 'pre-restore', 'system')
+    })
+  }
+
+  async policyPreview(serverId: string) {
+    return this.processes.withStoppedServerOperation(serverId, async () => {
+      const server = await this.safeServerDirectory(serverId)
+      const settings = await this.getSettings()
+      const policy = this.getPolicy(serverId)
+      const scan = await this.scan(server, undefined, this.deadline(settings), settings, policy.exclusions)
+      await this.assertDirectoriesUnchanged(server, scan.directories)
+      return { entryCount: scan.entries.length, totalBytes: scan.totalBytes, excludedCount: scan.excludedCount,
+        excluded: scan.excluded, truncated: scan.excludedCount > scan.excluded.length, rules: policy.exclusions,
+        sample: scan.entries.slice(0, 100).map(({ path, kind, sizeBytes }) => ({ path, kind, sizeBytes })) }
+    })
+  }
+
+  private async finishDeletion(backupId: string, serverId: string, actorUserId: string) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(serverId)
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(backupId)) throw new ServerBackupError('BACKUP_UNSAFE', 'Invalid deletion intent.')
+    const row = this.backupRow(serverId, backupId)
+    if (row.directoryName !== backupId) throw new ServerBackupError('BACKUP_UNSAFE', 'Invalid private backup directory.')
+    const reference = this.db.select().from(localServerBackupRestores)
+      .where(sql`${localServerBackupRestores.backupId} = ${backupId} OR ${localServerBackupRestores.safetyBackupId} = ${backupId}`).get()
+    if (reference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'A restore record still references this backup.')
+    this.requireNoSoftwareReference(serverId, backupId)
+    const root = resolve(this.backupRoot)
+    const rootStat = await lstat(root)
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || await realpath(root) !== root) throw new ServerBackupError('BACKUP_UNSAFE', 'Private backup root is unsafe.')
+    const parent = join(root, serverId)
+    const parentStat = await lstat(parent).catch((error) => isNodeError(error) && error.code === 'ENOENT' ? null : Promise.reject(error))
+    if (!parentStat) throw new ServerBackupError('BACKUP_DELETE_RECOVERY_REQUIRED', 'The private backup parent is missing. Check the backup volume before retrying.')
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink() || parentStat.dev !== rootStat.dev
+      || (parentStat.mode & 0o077) !== 0 || await realpath(parent) !== parent) throw new ServerBackupError('BACKUP_UNSAFE', 'Private backup parent is unsafe.')
+    const original = join(parent, backupId)
+    const quarantine = join(parent, `.${backupId}.deleting`)
+    for (const server of this.db.select({ directory: localServers.directory }).from(localServers).all()) {
+      const directory = resolve(server.directory)
+      if ([original, quarantine].some((path) => directory === path || inside(directory, path) || inside(path, directory))) {
+        throw new ServerBackupError('BACKUP_UNSAFE', 'Private backup storage overlaps a registered server directory.')
+      }
+    }
+    const inspect = async (path: string) => {
+      const stat = await lstat(path).catch((error) => isNodeError(error) && error.code === 'ENOENT' ? null : Promise.reject(error))
+      if (!stat) return false
+      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== rootStat.dev || await realpath(path) !== path) throw new ServerBackupError('BACKUP_UNSAFE', 'Private backup directory is unsafe.')
+      const dir = await opendir(path)
+      for await (const entry of dir) {
+        if (!['snapshot.mmsbackup', 'manifest.json'].includes(entry.name)) throw new ServerBackupError('BACKUP_UNSAFE', 'Unexpected file in private backup directory.')
+        const file = await lstat(join(path, entry.name))
+        if (!file.isFile() || file.isSymbolicLink() || file.nlink !== 1 || file.dev !== rootStat.dev) throw new ServerBackupError('BACKUP_UNSAFE', 'Unsafe file in private backup directory.')
+      }
+      return true
+    }
+    const hasOriginal = await inspect(original)
+    const hasQuarantine = await inspect(quarantine)
+    if (hasOriginal && hasQuarantine) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'Both backup and quarantine directories exist. Local review is required.')
+    if (hasOriginal) { await rename(original, quarantine); await this.syncDirectory(parent); await this.hooks.deletionStep?.('quarantine') }
+    if (hasOriginal || hasQuarantine) {
+      await inspect(quarantine)
+      for (const name of ['snapshot.mmsbackup', 'manifest.json']) {
+        await rm(join(quarantine, name), { force: true })
+      }
+      await rmdir(quarantine)
+      await this.syncDirectory(parent)
+    }
+    await this.hooks.deletionStep?.('purged')
+    this.db.transaction((tx) => {
+      tx.delete(localServerBackups).where(and(eq(localServerBackups.id, backupId), eq(localServerBackups.serverId, serverId))).run()
+      const actorExists = tx.select({ id: users.id }).from(users).where(eq(users.id, actorUserId)).get()
+      tx.insert(localServerEvents).values({ serverId, actorUserId: actorExists?.id ?? null, action: 'server-backup-delete', outcome: 'success',
+        occurredAt: new Date(this.now()).toISOString(), detail: JSON.stringify({ backupId, requestedBy: actorUserId, filesAbsentAtFinalization: !hasOriginal && !hasQuarantine }) }).run()
+      tx.delete(backupDeletions).where(eq(backupDeletions.backupId, backupId)).run()
+    })
+  }
+
+  getPolicy(serverId: string) {
+    this.requireManaged(this.serverRow(serverId))
+    const row = this.db.select().from(serverBackupPolicies).where(eq(serverBackupPolicies.serverId, serverId)).get()
+    let exclusions: unknown = []
+    try { exclusions = JSON.parse(row?.exclusionsJson ?? '[]') } catch { throw new ServerBackupError('BACKUP_POLICY_INVALID', 'The saved backup policy is invalid.') }
+    if (!validBackupRules(exclusions)) throw new ServerBackupError('BACKUP_POLICY_INVALID', 'The saved backup policy is invalid.')
+    return { skipUnchanged: row?.skipUnchanged ?? true, exclusions: [...exclusions].sort() }
+  }
+
+  async updatePolicy(serverId: string, actorUserId: string, input: { skipUnchanged: boolean; exclusions: string[] }) {
+    this.requireManaged(this.serverRow(serverId))
+    if (!validBackupRules(input.exclusions)) throw new ServerBackupError('BACKUP_POLICY_INVALID', 'Use unique, relative paths without traversal, wildcards or overlapping rules.')
+    const server = await this.safeServerDirectory(serverId)
+    for (const rule of input.exclusions) {
+      let current = server.directory
+      for (const part of rule.split('/')) {
+        current = join(current, part)
+        const stat = await lstat(current).catch((error) => isNodeError(error) && error.code === 'ENOENT' ? null : Promise.reject(error))
+        if (!stat) break
+        if (stat.isSymbolicLink() || stat.dev !== server.rootDevice || await realpath(current) !== current) {
+          throw new ServerBackupError('BACKUP_POLICY_INVALID', 'Excluded paths must stay inside the managed server without links or mounts.')
+        }
+      }
+    }
+    const exclusionsJson = JSON.stringify([...input.exclusions].sort())
+    this.db.transaction((tx) => {
+      tx.insert(serverBackupPolicies).values({ serverId, skipUnchanged: input.skipUnchanged, exclusionsJson })
+        .onConflictDoUpdate({ target: serverBackupPolicies.serverId, set: { skipUnchanged: input.skipUnchanged, exclusionsJson } }).run()
+      tx.insert(localServerEvents).values({ serverId, actorUserId, action: 'server-backup-policy-updated', outcome: 'success',
+        occurredAt: new Date(this.now()).toISOString(), detail: JSON.stringify(input) }).run()
+    })
+    return this.getPolicy(serverId)
   }
 
   async settingsOverview() {
@@ -233,8 +454,8 @@ export class ServerBackupService {
         ...base,
         integrityValid: true,
         serverStopped: status === 'stopped',
-        canRestore: status === 'stopped' && !this.hasUnresolvedRestore(serverId),
-        issue: status === 'stopped' ? null : `Restore is available only while stopped. Current state: ${status}.`,
+        canRestore: status === 'stopped' && !this.hasUnresolvedRestore(serverId) && !manifest.userExclusions?.length,
+        issue: manifest.userExclusions?.length ? 'Full restore is blocked because this snapshot excludes user data.' : status === 'stopped' ? null : `Restore is available only while stopped. Current state: ${status}.`,
         entries: manifest.entries.slice(0, 100).map(({ path, kind, sizeBytes, sha256 }) => ({ path, kind, sizeBytes, sha256 })),
         entriesTruncated: manifest.entries.length > 100,
         excludedPaths: manifest.excluded.slice(0, 50),
@@ -251,6 +472,8 @@ export class ServerBackupService {
   async openDownload(serverId: string, backupId: string) {
     this.requireManaged(this.serverRow(serverId))
     const row = this.backupRow(serverId, backupId)
+    const release = this.acquireReader(row.id)
+    try {
     const verified = await this.verifyBackup(row, null)
     const { archiveHandle, archiveStat } = await this.openVerifiedArchive(row)
     if (archiveStat.dev !== verified.archiveIdentity.dev || archiveStat.ino !== verified.archiveIdentity.ino || archiveStat.size !== verified.archiveIdentity.size
@@ -258,7 +481,8 @@ export class ServerBackupService {
       await archiveHandle.close()
       throw new ServerBackupError('BACKUP_CHECKSUM_FAILED', 'The archive changed after verification and cannot be downloaded.')
     }
-    return { backup: this.publicBackup(row), handle: archiveHandle, sizeBytes: archiveStat.size }
+    return { backup: this.publicBackup(row), handle: archiveHandle, sizeBytes: archiveStat.size, release }
+    } catch (error) { release(); throw error }
   }
 
   async hasWorldSnapshot(serverId: string, worldPath: string): Promise<boolean> {
@@ -301,6 +525,7 @@ export class ServerBackupService {
       }
       const selected = this.backupRow(serverId, backupId)
       const { manifest } = await this.verifyBackup(selected, null, operationDeadline)
+      if (manifest.userExclusions?.length) throw new ServerBackupError('RESTORE_EXCLUSIONS_CONFLICT', 'Full restore is blocked because this snapshot excludes user data.')
       const safety = await this.createSnapshot(server, actorUserId, 'pre-restore', 'system', { settings, deadline: operationDeadline })
       const restoreId = randomUUID()
       const stageName = `.mmsmanager-restore-${restoreId}.stage`
@@ -387,7 +612,12 @@ export class ServerBackupService {
     const operationDeadline = options.deadline ?? this.deadline(settings)
     const manifestLimitBytes = Math.min(MAX_SUPPORTED_MANIFEST_BYTES, this.hooks.manifestLimitBytes ?? MAX_SUPPORTED_MANIFEST_BYTES)
     await this.assertSameServerDirectory(server)
-    const scan = await this.scan(server, options.signal, operationDeadline, settings)
+    const policy = origin === 'system' ? { skipUnchanged: false, exclusions: [] as string[] } : this.getPolicy(server.row.id)
+    const scan = await this.scan(server, options.signal, operationDeadline, settings, policy.exclusions)
+    if (origin === 'scheduled' && policy.skipUnchanged) {
+      const match = await this.findUnchanged(server, scan, policy.exclusions, options.signal, operationDeadline)
+      if (match) throw new BackupUnchanged(match)
+    }
     const worldCandidates = await this.worldCandidates(server)
     const exclusionsAreMapped = scan.excludedCount === scan.excluded.length && !scan.excluded.some((entry) => entry.reason === 'unsafe-path')
     const worldPaths = [...worldCandidates].filter((path) => scan.directories.has(path) && exclusionsAreMapped
@@ -401,7 +631,7 @@ export class ServerBackupService {
     const manifestBase = JSON.stringify({
       version: 1, backupId: id, serverId: server.row.id, kind, createdAt, archiveSizeBytes: estimate, archiveSha256: '0'.repeat(64),
       entryCount: scan.entries.length, fileCount: fileCountEstimate, totalFileBytes: scan.totalBytes, excludedCount: scan.excludedCount,
-      excluded: scan.excluded, excludedPathsTruncated: scan.excludedCount > scan.excluded.length, worldPaths, entries: [],
+      excluded: scan.excluded, excludedPathsTruncated: scan.excludedCount > scan.excluded.length, worldPaths, userExclusions: policy.exclusions, entries: [],
     })
     let manifestSizeEstimate = Buffer.byteLength(manifestBase, 'utf8')
     for (const [index, entry] of scan.entries.entries()) {
@@ -505,7 +735,7 @@ export class ServerBackupService {
       const manifest: BackupManifest = {
         version: 1, backupId: id, serverId: server.row.id, kind, createdAt, archiveSizeBytes, archiveSha256, worldPaths,
         entryCount: manifestEntries.length, fileCount, totalFileBytes, excludedCount: scan.excludedCount,
-        excluded: scan.excluded, excludedPathsTruncated: scan.excludedCount > scan.excluded.length, entries: manifestEntries,
+        excluded: scan.excluded, excludedPathsTruncated: scan.excludedCount > scan.excluded.length, userExclusions: policy.exclusions, entries: manifestEntries,
       }
       const manifestBytes = Buffer.from(JSON.stringify(manifest), 'utf8')
       if (manifestBytes.byteLength > manifestLimitBytes) throw new ServerBackupError('BACKUP_MANIFEST_LIMIT', 'The backup manifest exceeded the supported safe metadata size.')
@@ -584,7 +814,73 @@ export class ServerBackupService {
     return [...candidates]
   }
 
-  private async scan(server: { row: ServerRow; directory: string; rootDevice: number }, signal: AbortSignal | undefined, deadline: number, settings: BackupSettings) {
+  private async findUnchanged(server: { directory: string }, scan: Awaited<ReturnType<ServerBackupService['scan']>>, rules: string[], signal: AbortSignal | undefined, deadline: number): Promise<string | null> {
+    const rows = this.db.select().from(localServerBackups).where(eq(localServerBackups.serverId,
+      this.serverIdForDirectory(server.directory))).orderBy(desc(localServerBackups.createdAt)).limit(50).all()
+    const sorted = [...scan.entries].sort((a, b) => a.path.localeCompare(b.path))
+    for (const row of rows) {
+      if (signal?.aborted || this.timeNow() > deadline) throw new ServerBackupError('BACKUP_INTERRUPTED', 'The backup comparison was interrupted.')
+      let manifest: BackupManifest
+      try { manifest = (await this.verifyBackup(row, null, deadline)).manifest } catch { continue }
+      if (JSON.stringify(manifest.userExclusions ?? []) !== JSON.stringify(rules)) continue
+      if (row.entryCount !== sorted.length || row.totalFileBytes !== scan.totalBytes) return null
+      const old = [...manifest.entries].sort((a, b) => a.path.localeCompare(b.path))
+      if (sorted.some((entry, index) => {
+        const previous = old[index]!
+        return entry.path !== previous.path || entry.kind !== previous.kind || entry.sizeBytes !== previous.sizeBytes || safeMode(entry.mode) !== previous.mode || entry.modifiedAtMs !== previous.modifiedAtMs
+      })) return null
+      let equal = true
+      for (let index = 0; index < sorted.length; index++) {
+        const entry = sorted[index]!
+        if (signal?.aborted || this.timeNow() > deadline) throw new ServerBackupError('BACKUP_INTERRUPTED', 'The backup comparison was interrupted.')
+        if (entry.kind !== 'file') continue
+        await this.assertParentIdentity(server, dirname(entry.path) === '.' ? '' : dirname(entry.path).split(sep).join('/'), scan.directories)
+        const handle = await open(join(server.directory, ...entry.path.split('/')), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+        try {
+          const before = await handle.stat()
+          if (!before.isFile() || before.nlink !== 1 || before.dev !== entry.dev || before.ino !== entry.ino || before.size !== entry.sizeBytes || before.ctimeMs !== entry.ctimeMs) throw new ServerBackupError('SERVER_CHANGED_DURING_BACKUP', 'A file changed during comparison.')
+          const hash = createHash('sha256')
+          let offset = 0
+          while (offset < entry.sizeBytes) {
+            if (signal?.aborted || this.timeNow() > deadline) throw new ServerBackupError('BACKUP_INTERRUPTED', 'The backup comparison was interrupted.')
+            const buffer = Buffer.allocUnsafe(Math.min(IO_CHUNK_BYTES, entry.sizeBytes - offset))
+            const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
+            if (!bytesRead) throw new ServerBackupError('SERVER_CHANGED_DURING_BACKUP', 'A file ended during comparison.')
+            hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead
+          }
+          const after = await handle.stat()
+          if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new ServerBackupError('SERVER_CHANGED_DURING_BACKUP', 'A file changed during comparison.')
+          if (hash.digest('hex') !== old[index]!.sha256) { equal = false; break }
+        } finally { await handle.close() }
+      }
+      if (!equal) return null
+      if (equal) {
+        await this.hooks.afterComparison?.()
+        for (const entry of sorted) {
+          if (signal?.aborted || this.timeNow() > deadline) throw new ServerBackupError('BACKUP_INTERRUPTED', 'The backup comparison was interrupted.')
+          if (entry.kind !== 'file') continue
+          await this.assertParentIdentity(server, dirname(entry.path) === '.' ? '' : dirname(entry.path).split(sep).join('/'), scan.directories)
+          const current = await lstat(join(server.directory, ...entry.path.split('/')))
+          if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.dev !== entry.dev
+            || current.ino !== entry.ino || current.size !== entry.sizeBytes || current.ctimeMs !== entry.ctimeMs
+            || Math.trunc(current.mtimeMs) !== entry.modifiedAtMs) {
+            throw new ServerBackupError('SERVER_CHANGED_DURING_BACKUP', 'A file changed before the backup comparison completed.')
+          }
+        }
+        await this.assertDirectoriesUnchanged(server, scan.directories)
+        return row.id
+      }
+    }
+    return null
+  }
+
+  private serverIdForDirectory(directory: string): string {
+    const row = this.db.select({ id: localServers.id }).from(localServers).where(and(eq(localServers.directory, directory), sql`${localServers.removedAt} IS NULL`)).get()
+    if (!row) throw new ServerBackupError('SERVER_NOT_FOUND', 'The registered server was not found.')
+    return row.id
+  }
+
+  private async scan(server: { row: ServerRow; directory: string; rootDevice: number }, signal: AbortSignal | undefined, deadline: number, settings: BackupSettings, rules: string[] = []) {
     const entries: ScannedEntry[] = []
     const directories = new Map<string, DirectoryIdentity>()
     const excluded: ExcludedEntry[] = []
@@ -621,6 +917,7 @@ export class ServerBackupService {
           const childRelative = relativePath ? `${relativePath}/${name}` : name
           const skip = backupPath(childRelative) ? exclusion(childRelative) : 'unsafe-path'
           if (skip) { noteExcluded(childRelative, skip); continue }
+          if (rules.includes(childRelative)) { noteExcluded(childRelative, 'user-rule'); continue }
           const parentNow = await lstat(absolute)
           if (!parentNow.isDirectory() || parentNow.isSymbolicLink() || parentNow.dev !== identity.dev || parentNow.ino !== identity.ino || await realpath(absolute).catch(() => '') !== canonical) {
             throw new ServerBackupError('SERVER_CHANGED_DURING_BACKUP', 'A server directory identity changed during backup.')
@@ -651,6 +948,12 @@ export class ServerBackupService {
   }
 
   private async verifyBackup(row: BackupRow, extractRoot: string | null, deadline?: number) {
+    const release = this.acquireReader(row.id)
+    try { return await this.verifyBackupContents(row, extractRoot, deadline) }
+    finally { release() }
+  }
+
+  private async verifyBackupContents(row: BackupRow, extractRoot: string | null, deadline?: number) {
     const operationDeadline = deadline ?? this.deadline(await this.getSettings())
     const { archiveHandle, archiveStat, manifest } = await this.openVerifiedArchive(row)
     try {
@@ -1043,11 +1346,11 @@ export class ServerBackupService {
     return Boolean(this.db.select({ id: localServerBackupRestores.id }).from(localServerBackupRestores)
       .where(and(eq(localServerBackupRestores.serverId, serverId), sql`${localServerBackupRestores.status} IN ('prepared', 'recovery-required')`)).get())
   }
-  private publicBackup(row: Pick<BackupRow, 'id' | 'serverId' | 'kind' | 'origin' | 'createdAt' | 'archiveSizeBytes' | 'archiveSha256' | 'manifestSha256' | 'entryCount' | 'fileCount' | 'totalFileBytes' | 'excludedCount'>) {
+  private publicBackup(row: Pick<BackupRow, 'id' | 'serverId' | 'kind' | 'origin' | 'createdAt' | 'archiveSizeBytes' | 'manifestSizeBytes' | 'archiveSha256' | 'manifestSha256' | 'entryCount' | 'fileCount' | 'totalFileBytes' | 'excludedCount'>, deletionPending = false) {
     return {
-      id: row.id, serverId: row.serverId, kind: row.kind, origin: row.origin, createdAt: row.createdAt, archiveSizeBytes: row.archiveSizeBytes,
+      id: row.id, serverId: row.serverId, kind: row.kind, origin: row.origin, createdAt: row.createdAt, archiveSizeBytes: row.archiveSizeBytes, manifestSizeBytes: row.manifestSizeBytes,
       archiveSha256: row.archiveSha256, manifestSha256: row.manifestSha256, entryCount: row.entryCount, fileCount: row.fileCount,
-      totalFileBytes: row.totalFileBytes, excludedCount: row.excludedCount,
+      totalFileBytes: row.totalFileBytes, excludedCount: row.excludedCount, deletionPending,
     }
   }
 }

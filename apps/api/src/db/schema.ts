@@ -617,6 +617,7 @@ export const localServerAutomationJobs = sqliteTable('local_server_automation_jo
   kind: text('kind', { enum: ['backup'] }).notNull(),
   scheduledFor: text('scheduled_for').notNull(),
   status: text('status', { enum: ['running', 'completed', 'failed', 'missed'] }).notNull(),
+  outcome: text('outcome', { enum: ['no-changes'] }),
   startedAt: text('started_at'),
   finishedAt: text('finished_at'),
   backupId: text('backup_id').references(() => localServerBackups.id, { onDelete: 'set null' }),
@@ -694,3 +695,16 @@ export const localServerStatusSamples = sqliteTable('local_server_status_samples
   errorCode: text('error_code'),
   source: text('source').notNull().default('local-status-ping'),
 }, (table) => [index('local_server_status_samples_server_time_idx').on(table.serverId, table.checkedAt)])
+
+// Durable deletion intents survive a process interruption until private files and ledger agree.
+export const backupDeletions = sqliteTable('backup_deletions', {
+  backupId: text('backup_id').primaryKey(),
+  serverId: text('server_id').notNull(),
+  actorUserId: text('actor_user_id').notNull(),
+  createdAt: text('created_at').notNull(),
+})
+export const serverBackupPolicies = sqliteTable('server_backup_policies', {
+  serverId: text('server_id').primaryKey().references(() => localServers.id, { onDelete: 'cascade' }),
+  skipUnchanged: integer('skip_unchanged', { mode: 'boolean' }).notNull().default(true),
+  exclusionsJson: text('exclusions_json').notNull().default('[]'),
+})

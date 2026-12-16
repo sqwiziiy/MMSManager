@@ -917,12 +917,14 @@ export const serverBackupSchema = z.object({
   origin: z.enum(['manual', 'scheduled', 'system']),
   createdAt: z.string().datetime({ offset: true }),
   archiveSizeBytes: z.number().int().nonnegative(),
+  manifestSizeBytes: z.number().int().nonnegative().optional(),
   archiveSha256: z.string().regex(/^[a-f0-9]{64}$/),
   manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
   entryCount: z.number().int().nonnegative().max(250_000),
   fileCount: z.number().int().nonnegative().max(250_000),
   totalFileBytes: z.number().int().nonnegative(),
   excludedCount: z.number().int().nonnegative(),
+  deletionPending: z.boolean().optional(),
 }).strict()
 export const serverBackupsResultSchema = z.object({
   serverId: z.string().uuid(),
@@ -932,6 +934,7 @@ export const serverBackupsResultSchema = z.object({
   storageLimitBytes: z.number().int().positive().nullable(),
   storageAvailableBytes: z.number().int().nonnegative().nullable(),
   quotaWarning: z.boolean(),
+  userExclusionsActive: z.boolean().optional(),
   runtimeStatus: z.enum(['stopped', 'starting', 'running', 'stopping', 'crashed', 'error', 'external/unmanaged', 'unavailable']),
 }).strict()
 export type ServerBackupsInventory = z.infer<typeof serverBackupsResultSchema>
@@ -945,7 +948,7 @@ export const serverBackupPreviewEntrySchema = z.object({
 }).strict()
 export const serverBackupExcludedPathSchema = z.object({
   path: z.string().max(4096),
-  reason: z.enum(['private-panel-data', 'private-system-data', 'private-credential', 'symlink', 'hardlink', 'special-file', 'nested-mount', 'unsafe-path']),
+  reason: z.enum(['private-panel-data', 'private-system-data', 'private-credential', 'symlink', 'hardlink', 'special-file', 'nested-mount', 'unsafe-path', 'user-rule']),
 }).strict()
 export const serverBackupPreviewSchema = z.object({
   backup: serverBackupSchema,
@@ -1006,6 +1009,7 @@ export const serverAutomationJobSchema = z.object({
   kind: z.literal('backup'),
   scheduledFor: z.string().datetime({ offset: true }),
   status: z.enum(['running', 'completed', 'failed', 'missed']),
+  outcome: z.literal('no-changes').nullable().optional(),
   startedAt: z.string().datetime({ offset: true }).nullable(),
   finishedAt: z.string().datetime({ offset: true }).nullable(),
   backupId: z.string().uuid().nullable(),
@@ -1326,3 +1330,27 @@ export type ServerHistorySession = z.infer<typeof serverHistorySessionSchema>
 export type ServerHistoryDay = z.infer<typeof serverHistoryDaySchema>
 export { compareMinecraftVersions, serverPropertyAvailable, serverPropertiesCatalog } from './server-properties-catalog.js'
 export type { ServerPropertyCatalogEntry, ServerPropertyCatalogKey, ServerPropertyCategory, ServerPropertyKind, ServerPropertySoftware } from './server-properties-catalog.js'
+
+export const backupPolicySchema = z.object({
+  skipUnchanged: z.boolean(),
+  exclusions: z.array(z.string().min(1).max(4096)).max(100),
+}).strict()
+export const backupDeleteRequestSchema = z.object({ confirmation: z.string().max(100) }).strict()
+export const backupInventorySchema = z.array(z.object({
+  serverId: z.string().uuid(), serverName: z.string(), archived: z.boolean(), backup: serverBackupSchema,
+}).strict()).max(2000)
+
+export const backupDeleteResultSchema = z.object({ backupId: z.string().uuid(), deleted: z.literal(true) }).strict()
+
+export const backupPolicyPreviewSchema = z.object({
+  entryCount: z.number().int().nonnegative(), totalBytes: z.number().int().nonnegative(),
+  excludedCount: z.number().int().nonnegative(), excluded: z.array(serverBackupExcludedPathSchema).max(1000),
+  truncated: z.boolean(), rules: z.array(z.string()).max(100),
+  sample: z.array(z.object({ path: z.string().max(4096), kind: z.enum(['file', 'directory']), sizeBytes: z.number().int().nonnegative() }).strict()).max(100).optional(),
+}).strict()
+
+export const backupInventoryQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(500),
+  offset: z.coerce.number().int().min(0).max(1000000).default(0),
+  archived: z.enum(['true', 'false']).optional(),
+}).strict()

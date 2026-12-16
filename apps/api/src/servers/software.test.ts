@@ -84,7 +84,7 @@ describe('managed server software changes', () => {
     const originalMod = await readFile(join(serverDirectory, 'mods', 'example.jar'))
     const result = await software.replace(serverId, { software: 'vanilla', version: '1.21.4', confirmation: 'Software Fixture', compatibilityAcknowledged: true }, actorId)
     expect(result).toMatchObject({ serverId, software: 'vanilla', version: '1.21.4' })
-    expect(await opened.db.select().from(localServerBackups).where(eq(localServerBackups.id, result.backupId)).get()).toMatchObject({ serverId, kind: 'manual', origin: 'manual' })
+    expect(await opened.db.select().from(localServerBackups).where(eq(localServerBackups.id, result.backupId)).get()).toMatchObject({ serverId, kind: 'pre-restore', origin: 'system' })
     expect(await readFile(join(serverDirectory, 'server.jar'))).toEqual(jarBytes)
     expect(await readFile(join(serverDirectory, 'world', 'level.dat'))).toEqual(originalWorld)
     expect(await readFile(join(serverDirectory, 'mods', 'example.jar'))).toEqual(originalMod)

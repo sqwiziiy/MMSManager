@@ -26,6 +26,8 @@ import { ImportServerDialog } from '../components/import-server-dialog'
 import { SoftwareIdentity } from '../components/software-identity'
 import { JavaInventoryCard } from '../components/java-inventory'
 import { ApiRequestError, apiErrorMessage } from '../api/client'
+import { ArchivedBackups } from '../components/archived-backups'
+import { BackupDeletion } from '../components/backup-deletion'
 import { getActivity } from '../api/activity'
 
 type ServerFilter = 'All servers' | 'Running' | 'Other'
@@ -408,6 +410,7 @@ export function BackupsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
+  const [selected, setSelected] = useState<string[]>([])
   const refresh = useCallback(async (signal?: AbortSignal) => {
     if (!isAdmin) { setLoading(false); return }
     setLoading(true)
@@ -460,8 +463,10 @@ export function BackupsPage() {
         {loading ? <Card><div className="local-server-empty"><span className="loading-pulse" /><span>Loading backup inventory…</span></div></Card>
           : items.length === 0 ? <Card><EmptyNote icon={Archive} title={servers.length ? 'No backups saved yet' : 'No managed servers available'} detail={servers.length ? 'Create a verified snapshot from a managed server’s Backups tab. Imported folders are read only.' : 'Only servers created by MMSManager can be backed up. No sample records are shown here.'} />{servers[0] && <div className="empty-state-actions"><Link className="button button-secondary" to={`/servers/${servers[0].id}/backups`}>Open {servers[0].name} backups <ArrowRight size={14} /></Link></div>}</Card>
             : <Card className="data-table-card"><div className="table-title-row"><div><h2>Recent snapshots</h2><p>{items.length} retained records shown</p></div><Badge>{servers.length} managed {servers.length === 1 ? 'server' : 'servers'}</Badge></div><div className="local-backup-list">{items.map(({ server, backup }) => <article className="workspace-backup-row" key={`${server.id}-${backup.id}`}>
-              <div className="local-backup-icon"><Archive size={15} /></div><div className="local-backup-row-main"><strong><span data-no-translate>{server.name}</span> · {new Intl.DateTimeFormat(currentLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(backup.createdAt))}</strong><span><span data-no-translate>{formatBytes(backup.archiveSizeBytes)}</span> {translateText('archive ·', currentLocale())} <span data-no-translate>{backup.fileCount.toLocaleString(currentLocale())}</span> {translateText('files ·', currentLocale())} <span data-no-translate>{formatBytes(backup.totalFileBytes)}</span> {translateText('content', currentLocale())}</span><small><span data-no-translate>SHA-256 {backup.archiveSha256.slice(0, 16)}…</span> · {backup.excludedCount ? `${backup.excludedCount} ${translateText('excluded paths', currentLocale())}` : translateText('No excluded paths', currentLocale())}</small></div><Badge tone={backup.origin === 'manual' ? 'good' : 'neutral'}>{translateText(backup.origin === 'scheduled' ? 'Scheduled' : backup.origin === 'system' ? 'Safety snapshot' : 'Manual', currentLocale())}</Badge><Link className="button button-secondary" to={`/servers/${server.id}/backups`}>{translateText('Open server backups', currentLocale())}</Link>
+              <input type="checkbox" aria-label={`${translateText('Select backup', currentLocale())} ${backup.id}`} checked={selected.includes(backup.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, backup.id] : selected.filter((id) => id !== backup.id))} /><div className="local-backup-icon"><Archive size={15} /></div><div className="local-backup-row-main"><strong><span data-no-translate>{server.name}</span> · {new Intl.DateTimeFormat(currentLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(backup.createdAt))}</strong><span><span data-no-translate>{formatBytes(backup.archiveSizeBytes)}</span> {translateText('archive ·', currentLocale())} <span data-no-translate>{backup.fileCount.toLocaleString(currentLocale())}</span> {translateText('files ·', currentLocale())} <span data-no-translate>{formatBytes(backup.totalFileBytes)}</span> {translateText('content', currentLocale())}</span><small><span data-no-translate>SHA-256 {backup.archiveSha256.slice(0, 16)}…</span> · {backup.excludedCount ? `${backup.excludedCount} ${translateText('excluded paths', currentLocale())}` : translateText('No excluded paths', currentLocale())}</small></div><Badge tone={backup.origin === 'manual' ? 'good' : 'neutral'}>{translateText(backup.origin === 'scheduled' ? 'Scheduled' : backup.origin === 'system' ? 'Safety snapshot' : 'Manual', currentLocale())}</Badge><Link className="button button-secondary" to={`/servers/${server.id}/backups`}>{translateText('Open server backups', currentLocale())}</Link>
             </article>)}</div></Card>}
+        <BackupDeletion selected={items.filter((x) => selected.includes(x.backup.id)).map((x) => ({ serverId: x.server.id, backup: x.backup }))} onDone={() => { setSelected([]); setReloadKey((k) => k + 1) }} />
+        <ArchivedBackups />
       </>}
   </div>
 }

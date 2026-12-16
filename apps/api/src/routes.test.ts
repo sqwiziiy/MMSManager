@@ -363,6 +363,7 @@ describe('authenticated local API', () => {
     expect((await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${serverId}/files/read?path=notes.txt`, headers: { ...requestHeaders, cookie: memberCookie } })).json()).toMatchObject({ text: 'Fixture file content\n' })
     expect((await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${serverId}/properties`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(200)
     expect((await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${serverId}/backups`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'POST', url: `/api/v1/admin/servers/${serverId}/backups/${randomUUID()}/delete`, headers: memberHeaders, payload: { confirmation: 'DELETE' } })).statusCode).toBe(403)
     expect((await app.inject({ method: 'GET', url: '/api/v1/dashboard/players', headers: { ...requestHeaders, cookie: memberCookie } })).json().summary.registeredServerCount).toBe(1)
     expect((await app.inject({ method: 'POST', url: `/api/v1/admin/servers/${serverId}/console`, headers: memberHeaders, payload: { command: 'list' } })).statusCode).toBe(403)
     expect((await app.inject({ method: 'POST', url: `/api/v1/admin/servers/${serverId}/files/create`, headers: memberHeaders, payload: { path: 'blocked.txt', kind: 'file' } })).statusCode).toBe(403)
@@ -1131,6 +1132,18 @@ describe('authenticated local API', () => {
     const memberSession = await signInCreatedAccount('backup-member', 'synthetic member passphrase 3M!v9Ld2')
     const memberCookieHeader = memberSession.cookieHeader
     expect((await app.inject({ method: 'GET', url: route, headers: { ...requestHeaders, cookie: memberCookieHeader } })).statusCode).toBe(404)
+    const deletion = `${route}/${backupId}/delete`
+    const payload = { confirmation: `DELETE ${backupId}` }
+    expect((await app.inject({ method: 'POST', url: deletion, headers: { ...requestHeaders, cookie: admin.cookieHeader, 'content-type': 'application/json' }, payload })).statusCode).toBe(403)
+    expect((await app.inject({ method: 'POST', url: deletion, headers: { ...requestHeaders, cookie: memberCookieHeader, 'x-mms-csrf': memberSession.csrfToken, 'content-type': 'application/json' }, payload })).statusCode).toBe(403)
+    expect((await app.inject({ method: 'GET', url: '/api/v1/admin/backup-inventory', headers: { ...requestHeaders, cookie: memberCookieHeader } })).statusCode).toBe(403)
+    expect((await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${serverId}/backup-policy`, headers: { ...requestHeaders, cookie: memberCookieHeader } })).statusCode).toBe(403)
+    const extra = await app.inject({ method: 'POST', url: route, headers: adminHeaders, payload: {} })
+    const extraId = extra.json().backup.id as string
+    const deleted = await app.inject({ method: 'POST', url: `${route}/${extraId}/delete`, headers: adminHeaders, payload: { confirmation: `DELETE ${extraId}` } })
+    expect(deleted.statusCode, deleted.body).toBe(200)
+    const retry = await app.inject({ method: 'POST', url: `${route}/${extraId}/delete`, headers: adminHeaders, payload: { confirmation: `DELETE ${extraId}` } })
+    expect(retry.json()).toMatchObject({ backupId: extraId, deleted: true })
   })
 
   it('protects managed world and server-history endpoints and returns only scoped persisted records', async () => {

@@ -1,0 +1,1 @@
+ALTER TABLE `local_server_automation_jobs` ADD `outcome` text;

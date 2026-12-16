@@ -23,6 +23,7 @@ function localDateTime(value: string | null, timeZone: string): string {
 }
 
 function jobLabel(job: ServerAutomationJob): string {
+  if (job.outcome === 'no-changes') return tr('Skipped · no changes')
   if (job.status === 'completed') return tr('Completed')
   if (job.status === 'running') return tr('Running')
   if (job.status === 'missed') return tr(job.acknowledgedAt ? 'Missed · acknowledged' : 'Missed')
@@ -157,7 +158,7 @@ export function LocalServerAutomation({ serverId, managed, isAdmin }: { serverId
           <label className="local-runtime-field"><span>{tr('Local time')}</span><input aria-label={tr('Backup local time')} type="time" value={localTime} onChange={(event) => setLocalTime(event.target.value)} /></label>
         </div>
         <div className="local-automation-timezone"><CalendarClock size={15} /><span><strong>{automation?.timeZone ? <span data-no-translate>{automation.timeZone}</span> : tr('Local timezone')}</strong><small>{tr('Wall-clock schedule follows this configured timezone, including daylight-saving changes.')}</small></span></div>
-        <div className="local-automation-facts"><div><span>{tr('Next backup')}</span><strong>{automation?.enabled ? localDateTime(automation.nextRunAt, automation.timeZone) : tr('Not scheduled')}</strong></div><div><span>{tr('Last backup')}</span><strong>{localDateTime(automation?.lastRunAt ?? null, automation?.timeZone ?? 'UTC')}</strong></div><div><span>{tr('Last result')}</span><strong>{automation?.lastStatus ? tr(automation.lastStatus) : tr('No scheduled run yet')}</strong></div></div>
+        <div className="local-automation-facts"><div><span>{tr('Next backup')}</span><strong>{automation?.enabled ? localDateTime(automation.nextRunAt, automation.timeZone) : tr('Not scheduled')}</strong></div><div><span>{tr('Last backup')}</span><strong>{localDateTime(automation?.lastRunAt ?? null, automation?.timeZone ?? 'UTC')}</strong></div><div><span>{tr('Last result')}</span><strong>{automation?.jobs[0]?.outcome === 'no-changes' && automation.lastStatus === 'completed' ? tr('Skipped · no changes') : automation?.lastStatus ? tr(automation.lastStatus) : tr('No scheduled run yet')}</strong></div></div>
         {automation?.lastError && <p className="local-inline-error" role="status">{tr(automation.lastError)}</p>}
         <div className="local-runtime-controls"><Button kind="primary" icon={busy ? LoaderCircle : Save} disabled={busy} onClick={() => void saveBackups()}>{busy ? tr('Saving…') : tr('Save backup schedule')}</Button><small>{tr('A running, unmanaged, or unresolved-restore server will be reported as a failed task.')}</small></div>
       </Card>
@@ -186,7 +187,7 @@ export function LocalServerAutomation({ serverId, managed, isAdmin }: { serverId
         <SectionHeading title={tr('Backup history')} description={tr('Actual scheduled backup attempts.')} action={<Badge tone="neutral">{automation?.jobs.length ?? 0} {tr('recent')}</Badge>} />
         {automation?.jobs.length ? <div className="local-automation-job-list">{automation.jobs.map((job) => <div className={`local-automation-job ${job.status}`} key={job.id}>
           <span className="local-automation-job-icon">{job.status === 'completed' ? <Check size={15} /> : job.status === 'running' ? <LoaderCircle size={15} className="spinner" /> : job.status === 'missed' ? <Clock3 size={15} /> : <AlertTriangle size={15} />}</span>
-          <span className="local-automation-job-main"><strong>{jobLabel(job)}</strong><small>{tr('Scheduled')} {localDateTime(job.scheduledFor, automation.timeZone)}</small>{job.errorMessage && <small className="local-automation-error-text">{tr(job.errorMessage)}</small>}</span>
+          <span className="local-automation-job-main"><strong>{jobLabel(job)}</strong><small>{tr('Scheduled')} {localDateTime(job.scheduledFor, automation.timeZone)}</small>{job.outcome === 'no-changes' && <small>{tr('The last verified backup was retained.')}</small>}{job.errorMessage && <small className="local-automation-error-text">{tr(job.errorMessage)}</small>}</span>
           {job.status === 'missed' && !job.acknowledgedAt && <Button disabled={busy} onClick={() => void acknowledge(job.id)}>{tr('Acknowledge')}</Button>}
         </div>)}</div> : <div className="local-automation-empty"><CalendarClock size={18} /><strong>{tr('No scheduled backup history')}</strong><span>{tr('Backup attempts appear here after the enabled schedule runs.')}</span></div>}
       </Card>
