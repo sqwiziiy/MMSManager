@@ -3,7 +3,7 @@ import { Archive, RefreshCw } from 'lucide-react'
 import { getBackupInventory } from '../api/servers'
 import { apiErrorMessage } from '../api/client'
 import { BackupDeletion } from './backup-deletion'
-import { Card, Button } from './ui'
+import { Card, Button, SectionHeading } from './ui'
 import { currentLocale, translateText } from '../i18n/catalog'
 import { formatBytes } from '../lib/format'
 
@@ -33,9 +33,9 @@ export function ArchivedBackups() {
   }
   if (error) return <Card><p role="alert">{error}</p><Button icon={RefreshCw} onClick={() => setRevision((n) => n + 1)}>{tr('Retry')}</Button></Card>
   if (!items.length) return null
-  return <Card className="data-table-card"><h2>{tr('Archived server backups')}</h2>
-    <p>{tr('These registrations are inactive. Deletion affects private backups only.')}</p>
-    <BackupDeletion selected={items.filter((r) => selected.includes(r.backup.id))} onDone={() => { setSelected([]); setRevision((n) => n + 1) }} />
+  return <Card className="data-table-card backup-archived-card"><div className="backup-section-heading">
+    <SectionHeading title={tr('Archived server backups')} description={tr('These registrations are inactive. Deletion affects private backups only.')}
+      action={<div className="backup-heading-actions"><BackupDeletion selected={items.filter((r) => selected.includes(r.backup.id))} onDone={() => { setSelected([]); setRevision((n) => n + 1) }} /></div>} /></div>
     <div className="local-backup-list">{items.map((r) => <article className="archived-backup-row" key={r.backup.id}>
       <input type="checkbox" aria-label={`${tr('Select backup')} ${r.backup.id}`} checked={selected.includes(r.backup.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, r.backup.id] : selected.filter((id) => id !== r.backup.id))} />
       <Archive size={16} /><span data-no-translate>{r.serverName}</span><small>{new Intl.DateTimeFormat(currentLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(r.backup.createdAt))} · {formatBytes(r.backup.archiveSizeBytes)}</small>

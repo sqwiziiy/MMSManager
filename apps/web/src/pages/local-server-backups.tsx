@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  AlertTriangle, Archive, ArrowDownToLine, Check, Clock3, HardDrive, RefreshCw, RotateCcw, Settings2, ShieldCheck, X,
+  AlertTriangle, Archive, ArrowDownToLine, Check, Clock3, Eye, HardDrive, RefreshCw, RotateCcw, Save, Settings2, ShieldCheck, X,
 } from 'lucide-react'
 import type { ServerBackup, ServerBackupPreview } from '@mmsmanager/shared'
 import { createServerBackup, downloadServerBackup, getServerBackups, previewServerBackup, restoreServerBackup } from '../api/servers'
@@ -33,13 +33,15 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
   const navigate = useNavigate()
   const [selected, setSelected] = useState<string[]>([])
   const [policy, setPolicy] = useState<{ skipUnchanged: boolean; exclusions: string[] } | null>(null)
+  const [savedPolicy, setSavedPolicy] = useState<{ skipUnchanged: boolean; exclusions: string[] } | null>(null)
+  const [policyBusy, setPolicyBusy] = useState(false)
   const [rulesText, setRulesText] = useState('')
   const [policyPreview, setPolicyPreview] = useState<Awaited<ReturnType<typeof previewBackupPolicy>> | null>(null)
   const [exclusionsActive, setExclusionsActive] = useState(false)
   useEffect(() => {
     if (!isAdmin || !managed) return
     let cancelled = false
-    void getBackupPolicy(serverId).then((p) => { if (!cancelled) { setPolicy(p); setRulesText(p.exclusions.join('\n')) } }).catch(() => undefined)
+    void getBackupPolicy(serverId).then((p) => { if (!cancelled) { setPolicy(p); setSavedPolicy(p); setRulesText(p.exclusions.join('\n')) } }).catch(() => undefined)
     return () => { cancelled = true }
   }, [serverId, isAdmin, managed])
   const [items, setItems] = useState<ServerBackup[]>([])
@@ -120,6 +122,25 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
     finally { setBusy(false) }
   }
 
+  const tr = (value: string) => translateText(value, currentLocale())
+  const policyDirty = Boolean(policy && savedPolicy && (policy.skipUnchanged !== savedPolicy.skipUnchanged || rulesText !== savedPolicy.exclusions.join('\n')))
+  async function savePolicy() {
+    if (!policy || !policyDirty) return
+    setPolicyBusy(true); setError(null); setErrorCode(null)
+    try {
+      const value = await saveBackupPolicy(serverId, { ...policy, exclusions: rulesText.split('\n').map((s) => s.trim()).filter(Boolean) })
+      setPolicy(value); setSavedPolicy(value); setRulesText(value.exclusions.join('\n')); setPolicyPreview(null)
+      await refresh()
+    } catch (issue) { setError(issue instanceof Error ? issue.message : tr('Policy could not be saved.')) }
+    finally { setPolicyBusy(false) }
+  }
+  async function previewPolicy() {
+    setPolicyBusy(true); setError(null); setErrorCode(null)
+    try { setPolicyPreview(await previewBackupPolicy(serverId)) }
+    catch (issue) { setError(issue instanceof Error ? issue.message : tr('Preview failed.')) }
+    finally { setPolicyBusy(false) }
+  }
+
   if (!canView) return <Card className="local-backups-card"><SectionHeading title="Backup access not granted" description="Ask an Administrator for access to this server's backups." /></Card>
   if (!managed) return <Card className="local-backups-card"><SectionHeading title="Backups unavailable" description="Imported folders remain read only. Only servers created by MMSManager can be backed up or restored." /></Card>
 
@@ -149,8 +170,8 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
     {(error || notice) && <div className={error ? 'local-backup-message is-error' : 'local-backup-message is-success'} role="status">{error ? <AlertTriangle size={15} /> : <Check size={15} />}<span>{error ?? notice}</span>{error && isAdmin && limitError && <Button icon={Settings2} onClick={() => navigate('/settings?section=backup')}>{translateText('Backup settings', currentLocale())}</Button>}{error && <Button icon={RefreshCw} onClick={() => void refresh()}>{translateText('Retry', currentLocale())}</Button>}</div>}
 
     <Card className="local-backups-card">
-      {isAdmin && <div className="local-runtime-controls"><BackupDeletion selected={items.filter((b) => selected.includes(b.id)).map((backup) => ({ serverId, backup }))} onDone={() => { setSelected([]); void refresh() }} /></div>}
-      <SectionHeading title="Backup history"  description="Every listed archive has a private manifest and durable checksum ledger." />
+      <div className="backup-section-heading"><SectionHeading title={tr('Backup history')} description={tr('Every listed archive has a private manifest and durable checksum ledger.')}
+        action={isAdmin && <div className="backup-heading-actions"><BackupDeletion selected={items.filter((b) => selected.includes(b.id)).map((backup) => ({ serverId, backup }))} onDone={() => { setSelected([]); void refresh() }} /></div>} /></div>
       {loading ? <div className="local-backups-empty"><RefreshCw size={16} />Loading real backup inventory…</div>
         : items.length === 0 ? <div className="local-backups-empty"><Archive size={18} /><span>No backups yet. Create one while this server is stopped.</span></div>
           : <div className="local-backup-list">
@@ -169,13 +190,20 @@ export function LocalServerBackups({ serverId, serverName, managed, canView, can
           </div>}
     </Card>
 
-    {isAdmin && policy && <Card className="local-backups-card"><SectionHeading title={translateText('Backup policy', currentLocale())} />
-      <label><input type="checkbox" checked={policy.skipUnchanged} onChange={(e) => setPolicy({ ...policy, skipUnchanged: e.target.checked })} /> {translateText('Skip unchanged scheduled backups', currentLocale())}</label>
-      <label className="field">{translateText('Excluded relative paths, one per line', currentLocale())}<textarea value={rulesText} onChange={(e) => setRulesText(e.target.value)} /></label>
-      <p>{translateText('Full restore is blocked for snapshots with user exclusions.', currentLocale())}</p>
-      <div className="local-runtime-controls"><Button disabled={!stopped} onClick={() => { void previewBackupPolicy(serverId).then(setPolicyPreview).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Preview failed.')) }}>{translateText('Preview saved policy', currentLocale())}</Button></div>
-      {policyPreview && <div className="local-backup-exclusions"><p>{translateText('Included entries', currentLocale())} · {policyPreview.entryCount} · {formatBytes(policyPreview.totalBytes)}</p><p>{translateText('Excluded paths', currentLocale())} · {policyPreview.excludedCount}</p>{policyPreview.excluded.map((entry) => <div key={entry.path}><code>{entry.path}</code><small>{translateText(entry.reason, currentLocale())}</small></div>)}{policyPreview.sample?.map((entry) => <div key={entry.path}><code>{entry.path}</code><small>{entry.kind === 'file' ? formatBytes(entry.sizeBytes) : '—'}</small></div>)}{policyPreview.truncated && <p>{translateText('Additional excluded paths are summarized in the manifest.', currentLocale())}</p>}</div>}
-      <Button onClick={() => { void saveBackupPolicy(serverId, { ...policy, exclusions: rulesText.split('\n').map((s) => s.trim()).filter(Boolean) }).then((value) => { setPolicy(value); setPolicyPreview(null); void refresh() }).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Policy could not be saved.')) }}>{translateText('Save', currentLocale())}</Button>
+    {isAdmin && policy && <Card className="local-backups-card backup-policy-card"><SectionHeading title={tr('Backup policy')} />
+      <div className="backup-policy-setting">
+        <label className="property-toggle backup-policy-toggle"><input type="checkbox" checked={policy.skipUnchanged} disabled={policyBusy} aria-describedby="skip-unchanged-help" onChange={(e) => setPolicy({ ...policy, skipUnchanged: e.target.checked })} />
+          <span aria-hidden="true" /><strong>{tr('Skip unchanged scheduled backups')}</strong></label>
+        <p id="skip-unchanged-help" className="field-hint">{tr('Skip a scheduled snapshot when the server files match the last verified backup.')}</p>
+      </div>
+      <div className="field backup-policy-field"><label className="field-label" htmlFor="backup-exclusions">{tr('Excluded relative paths, one per line')}</label>
+        <textarea id="backup-exclusions" aria-describedby="backup-exclusions-help" value={rulesText} disabled={policyBusy} onChange={(e) => setRulesText(e.target.value)} spellCheck={false} />
+        <span id="backup-exclusions-help" className="field-hint">{tr('Use paths relative to the server folder.')}</span></div>
+      <div className="local-backup-inline-warning"><AlertTriangle size={15} /><span>{tr('Full restore is blocked for snapshots with user exclusions.')}</span></div>
+      <div className="backup-policy-actions"><Button icon={Eye} disabled={!stopped || policyBusy} onClick={() => void previewPolicy()}>{tr('Preview saved policy')}</Button>
+        <Button kind="primary" icon={Save} disabled={!policyDirty || policyBusy} onClick={() => void savePolicy()}>{tr('Save')}</Button>
+        {policyDirty && <span className="field-hint">{tr('Preview shows saved rules.')}</span>}</div>
+      {policyPreview && <div className="local-backup-exclusions backup-policy-preview"><h3>{tr('Saved policy preview')}</h3><p>{tr('Included entries')} · {policyPreview.entryCount} · {formatBytes(policyPreview.totalBytes)}</p><p>{tr('Excluded paths')} · {policyPreview.excludedCount}</p>{policyPreview.excluded.map((entry) => <div key={entry.path}><code>{entry.path}</code><small>{tr(entry.reason)}</small></div>)}{policyPreview.sample?.map((entry) => <div key={entry.path}><code>{entry.path}</code><small>{entry.kind === 'file' ? formatBytes(entry.sizeBytes) : '—'}</small></div>)}{policyPreview.truncated && <p>{tr('Additional excluded paths are summarized in the manifest.')}</p>}</div>}
     </Card>}
     {preview && <div className="local-file-dialog-backdrop"><section className="local-file-dialog local-backup-preview" role="dialog" aria-modal="true" aria-labelledby="backup-preview-title">
       <div className="local-file-dialog-heading"><span className="local-backup-icon"><RotateCcw size={16} /></span><div><h3 id="backup-preview-title">Preview server restore</h3><p>{new Date(preview.backup.createdAt).toLocaleString()} · {formatBytes(preview.backup.totalFileBytes)} content</p></div><button className="local-backup-close" aria-label="Close restore preview" onClick={() => setPreview(null)}><X size={16} /></button></div>

@@ -2883,7 +2883,51 @@ test('administrator reviews a Russian warning before streaming a stopped server 
   expect(exportRequested).toBe(true)
 })
 
+async function expectBackupPolicyLayout(page: Page, desktop: boolean): Promise<void> {
+  const card = page.locator('.backup-policy-card')
+  await expect(card.locator('textarea')).toBeVisible()
+  const layout = await page.evaluate(() => {
+    const rect = (selector: string) => {
+      const element = document.querySelector(selector)
+      if (!element) throw new Error(`Missing layout element: ${selector}`)
+      const { left, right, top, bottom, height } = element.getBoundingClientRect()
+      return { left, right, top, bottom, height }
+    }
+    const textarea = document.querySelector('.backup-policy-card textarea')!
+    return {
+      card: rect('.backup-policy-card'), field: rect('.backup-policy-card textarea'),
+      preview: rect('.backup-policy-actions .button:first-child'),
+      save: rect('.backup-policy-actions .button:nth-child(2)'),
+      heading: rect('.backup-section-heading .section-heading > div:first-child'),
+      action: rect('.backup-section-heading .backup-heading-actions > .button'),
+      resize: getComputedStyle(textarea).resize,
+      documentWidth: document.documentElement.scrollWidth,
+      viewportWidth: document.documentElement.clientWidth,
+    }
+  })
+  expect(layout.field.left).toBeGreaterThanOrEqual(layout.card.left)
+  expect(layout.field.right).toBeLessThanOrEqual(layout.card.right)
+  expect(['vertical', 'none']).toContain(layout.resize)
+  expect(layout.documentWidth).toBeLessThanOrEqual(layout.viewportWidth)
+  const horizontalGap = layout.save.left - layout.preview.right
+  const verticalGap = layout.save.top - layout.preview.bottom
+  expect(horizontalGap >= 6 || verticalGap >= 6).toBe(true)
+  if (desktop) {
+    expect(layout.action.left - layout.heading.right).toBeGreaterThanOrEqual(10)
+    expect(Math.abs((layout.heading.top + layout.heading.bottom) / 2 - (layout.action.top + layout.action.bottom) / 2)).toBeLessThanOrEqual(2)
+  }
+}
+
+async function setBackupVisualPreferences(page: Page, language: 'en' | 'ru', theme: 'dark' | 'light'): Promise<void> {
+  const status = await page.evaluate(async (preferences) => {
+    const csrf = document.cookie.split(';').map((s) => s.trim()).find((s) => s.startsWith('mmsmanager_csrf='))?.split('=')[1] ?? ''
+    return (await fetch('/api/v1/profile/preferences', { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-mms-csrf': decodeURIComponent(csrf) }, body: JSON.stringify(preferences) })).status
+  }, { language, theme })
+  expect(status).toBe(200)
+}
+
 test('backup management handles selection, policies, archived copies and Russian mobile warnings', async ({ page }) => {
+  test.setTimeout(120_000)
   await signIn(page)
   const { serverId } = await mockLocalServer(page, 'stopped')
   const ids = ['a03c1cf8-e2a1-4a4e-9de4-4536c7796091', 'b03c1cf8-e2a1-4a4e-9de4-4536c7796091']
@@ -2910,8 +2954,9 @@ test('backup management handles selection, policies, archived copies and Russian
       storageLimitBytes: null, storageAvailableBytes: 1000000000, quotaWarning: false, runtimeStatus: 'stopped', userExclusionsActive: policy.exclusions.length > 0 } })
   })
   await page.route(`**/api/v1/admin/servers/${serverId}/backup-policy**`, async (route) => {
-    if (route.request().url().endsWith('/preview')) return route.fulfill({ json: { entryCount: 3, totalBytes: 200, excludedCount: 1,
-      excluded: [{ path: 'backups', reason: 'user-rule' }], truncated: false, rules: policy.exclusions } })
+    if (route.request().url().endsWith('/preview')) return route.fulfill({ json: { entryCount: 3, totalBytes: 200, excludedCount: policy.exclusions.length,
+      excluded: policy.exclusions.map((path) => ({ path, reason: 'user-rule' })), truncated: false, rules: policy.exclusions,
+      sample: [{ path: 'config', kind: 'directory', sizeBytes: 0 }, { path: 'server.properties', kind: 'file', sizeBytes: 200 }] } })
     if (route.request().method() === 'PUT') policy = route.request().postDataJSON() as typeof policy
     return route.fulfill({ json: policy })
   })
@@ -2921,16 +2966,67 @@ test('backup management handles selection, policies, archived copies and Russian
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.goto(`/servers/${serverId}/backups`)
   await expect(page.getByText('Backup policy', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled()
+  const textarea = page.locator('.backup-policy-card textarea')
+  await textarea.fill(`config/${'long-relative-path-'.repeat(12)}file.txt\nbackups`)
+  await expect(page.getByText('Preview shows saved rules.')).toBeVisible()
+  await textarea.focus()
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Shift+Tab')
+  expect(await textarea.evaluate((element) => element.matches(':focus-visible'))).toBe(true)
+  await textarea.scrollIntoViewIfNeeded()
+  const beforeResize = (await textarea.boundingBox())!
+  await page.mouse.move(beforeResize.x + beforeResize.width - 4, beforeResize.y + beforeResize.height - 4)
+  await page.mouse.down()
+  await page.mouse.move(beforeResize.x + beforeResize.width - 4, beforeResize.y + beforeResize.height + 42, { steps: 8 })
+  await page.mouse.up()
+  const afterResize = (await textarea.boundingBox())!
+  expect(afterResize.height).toBeGreaterThan(beforeResize.height + 20)
+  expect(afterResize.width).toBe(beforeResize.width)
+  await expectBackupPolicyLayout(page, true)
+  const skipUnchanged = page.getByRole('checkbox', { name: 'Skip unchanged scheduled backups' })
+  await skipUnchanged.focus()
+  await page.keyboard.press('Space')
+  await expect(skipUnchanged).not.toBeChecked()
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
+  await page.keyboard.press('Space')
+  await expect(skipUnchanged).toBeChecked()
+  await page.getByRole('button', { name: 'Preview saved policy' }).click()
+  await expect(page.locator('.backup-policy-preview')).toContainText('server.properties')
+  expect(policy.exclusions).toEqual([])
   await page.getByLabel('Excluded relative paths, one per line').fill('backups')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await page.getByRole('button', { name: 'Preview saved policy' }).click()
   await expect(page.getByText('Included entries')).toBeVisible()
+  await page.locator('.backup-policy-preview').screenshot({ path: screenshotPath('backup-saved-preview-en-desktop.png'), animations: 'disabled' })
+  for (const width of [1280, 1920, 390]) {
+    for (const language of ['en', 'ru'] as const) {
+      for (const theme of ['dark', 'light'] as const) {
+        await setBackupVisualPreferences(page, language, theme)
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
+        await page.goto(`/servers/${serverId}/backups`)
+        await expect(page.locator('html')).toHaveAttribute('lang', language)
+        await expectBackupPolicyLayout(page, width !== 390)
+        if ((language === 'en' && theme === 'dark') || (language === 'ru' && theme === 'light')) {
+          const suffix = `${language}-${theme}-${width}`
+          await page.screenshot({ path: screenshotPath(`backup-normal-${suffix}.png`), fullPage: true, animations: 'disabled' })
+          await page.locator('.backup-policy-card').screenshot({ path: screenshotPath(`backup-policy-${suffix}.png`), animations: 'disabled' })
+          await page.getByRole('checkbox', { name: language === 'en' ? /Select backup/ : /Выбрать копию/ }).first().check()
+          await page.locator('.backup-section-heading').screenshot({ path: screenshotPath(`backup-selection-${suffix}.png`), animations: 'disabled' })
+          await page.getByRole('checkbox', { name: language === 'en' ? /Select backup/ : /Выбрать копию/ }).first().uncheck()
+        }
+      }
+    }
+  }
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto(`/servers/${serverId}/backups`)
   await page.getByRole('checkbox', { name: /Select backup/ }).nth(0).check()
   await page.getByRole('checkbox', { name: /Select backup/ }).nth(1).check()
   await page.getByRole('button', { name: 'Delete selected' }).click()
   const dialog = page.getByRole('dialog', { name: 'Delete backups' })
   await expect(dialog).toContainText('Selected backups · 2')
-  await page.screenshot({ path: screenshotPath('backup-deletion-en-desktop.png'), fullPage: true, animations: 'disabled' })
+  await dialog.screenshot({ path: screenshotPath('backup-deletion-en-desktop.png'), animations: 'disabled' })
   await dialog.getByRole('button', { name: 'Confirm deletion' }).click()
   await expect(dialog).toContainText('Deleted')
   await expect(dialog).toContainText('In use')
@@ -2961,11 +3057,23 @@ test('backup management handles selection, policies, archived copies and Russian
   await page.getByRole('button', { name: 'Удалить выбранные' }).click()
   await expect(page.getByRole('dialog')).toContainText('Удаление необратимо.')
   await expectNoHorizontalOverflow(page, 'backup management Russian mobile')
-  await page.screenshot({ path: screenshotPath('backup-deletion-ru-mobile.png'), fullPage: true, animations: 'disabled' })
+  await page.getByRole('dialog').screenshot({ path: screenshotPath('backup-deletion-ru-mobile.png'), animations: 'disabled' })
   await page.getByRole('button', { name: 'Отмена' }).click()
   await page.goto('/backups')
   await expect(page.getByText('Копии архивных серверов')).toBeVisible()
   await expect(page.getByText('Archived fixture')).toBeVisible()
+  await page.locator('.backup-archived-card').getByRole('checkbox').first().check()
+  await expect(page.locator('.backup-archived-card').getByRole('button', { name: 'Удалить выбранные' })).toBeEnabled()
+  await expectNoHorizontalOverflow(page, 'archived backups Russian mobile')
+  await page.locator('.backup-archived-card').screenshot({ path: screenshotPath('backup-archived-ru-mobile.png'), animations: 'disabled' })
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/backups')
+  await expect(page.getByText('Archived fixture')).toBeVisible()
+  await page.locator('.workspace-backup-row').getByRole('checkbox').first().check()
+  await expect(page.locator('.page-heading').getByRole('button', { name: 'Delete selected' })).toBeEnabled()
+  await expectNoHorizontalOverflow(page, 'global backups desktop')
+  await page.screenshot({ path: screenshotPath('backup-global-en-desktop.png'), fullPage: true, animations: 'disabled' })
   await restoreEnglishPreferences(page)
   const me = await page.request.get('/api/v1/auth/me')
   const snapshot = await me.json() as { user: { role: string } }
