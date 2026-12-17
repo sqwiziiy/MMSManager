@@ -271,12 +271,15 @@ async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides:
   await page.route(`**/api/v1/servers/${serverId}/mods`, (route) => route.fulfill({ json: { mods: modsInventory() } }))
   await page.route(`**/api/v1/admin/servers/${serverId}/mods**`, async (route) => {
     const path = new URL(route.request().url()).pathname
-    if (path.endsWith('/mods')) {
+    if (path.endsWith('/mods/preview')) {
+      return route.fulfill({ json: { token: 'a'.repeat(64), modId: null, conflict: null, modIdConflicts: [] } })
+    }
+    if (path.endsWith('/mods') || path.endsWith('/mods/install')) {
       const body = route.request().postDataBuffer()?.toString('latin1') ?? ''
       const fileName = /filename="([^"]+)"/.exec(body)?.[1] ?? 'uploaded-fixture.jar'
       modItems.push({ id: fileName, fileName, sizeBytes: 512, state: 'enabled', metadataKind: 'unknown', metadataState: 'unknown', modId: null, name: null, artifactVersion: null, minecraftConstraint: null, loaderConstraint: null, dependencies: [] })
       restartRequired = true
-      return route.fulfill({ status: 201, json: { mods: modsInventory() } })
+      return route.fulfill({ status: 201, json: path.endsWith('/mods/install') ? { installed: true, restartRequired } : { mods: modsInventory() } })
     }
     const restore = /\/quarantine\/([0-9a-f-]{36})\/restore$/.exec(path)
     if (restore) {
@@ -1595,9 +1598,10 @@ test('local Paper plugin inventory uploads and disables only acknowledged files'
   await expect(page.getByText('Fixture Plugin')).toBeVisible()
   await expect(page.getByText('LuckPerms')).toBeVisible()
   await page.locator('input[name="mod-file"]').setInputFiles({ name: 'new-addon.jar', mimeType: 'application/java-archive', buffer: Buffer.from('mock archive fixture') })
-  await page.getByRole('button', { name: 'Upload JAR' }).click()
+  await page.getByRole('button', { name: 'Review JARs', exact: true }).click()
+  await page.getByRole('button', { name: 'Upload JAR', exact: true }).click()
   await expect(page.locator('.local-mod-row').filter({ hasText: 'new-addon.jar' })).toBeVisible()
-  await expect(page.getByText('JAR installed. Restart required before it is loaded.')).toBeVisible()
+  await expect(page.getByText('JAR files installed. Restart required before the changes take effect.')).toBeVisible()
   const fixtureRow = page.locator('.local-mod-row').filter({ hasText: 'Fixture Plugin' })
   await fixtureRow.getByRole('button', { name: 'Disable' }).click()
   await expect(fixtureRow.getByText('disabled', { exact: true })).toBeVisible()
@@ -3228,9 +3232,9 @@ test('backup management handles selection, policies, archived copies and Russian
 
 // A single stored ZIP entry is sufficient for the metadata reader. This is a
 // generated fixture, not a distribution of Fabric API.
-function fabricModFixture(): Buffer {
+function fabricModFixture(id = 'fixture_fabric_api', version = '0.92.13+1.20.1'): Buffer {
   const name = Buffer.from('fabric.mod.json')
-  const contents = Buffer.from(JSON.stringify({ id: 'fixture_fabric_api', name: 'Fabric API fixture', version: '0.92.13+1.20.1' }))
+  const contents = Buffer.from(JSON.stringify({ id, name: 'Fabric API fixture', version }))
   let crc = 0xffffffff
   for (const byte of contents) {
     crc ^= byte
@@ -3301,8 +3305,9 @@ test('real Fabric mod inventory and uploads preserve plus in JAR filenames', asy
     await expect(row).toHaveCount(0)
     const picker = page.locator('.local-mod-upload input[type="file"]')
     await picker.setInputFiles({ name: fileName, mimeType: 'application/java-archive', buffer: bytes })
-    const upload = page.waitForResponse((response) => response.url().endsWith(`/admin/servers/${serverId}/mods`) && response.request().method() === 'POST')
-    await page.getByRole('button', { name: 'Upload JAR' }).click()
+    await page.getByRole('button', { name: 'Review JARs', exact: true }).click()
+    const upload = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/admin/servers/${serverId}/mods/install`) && response.request().method() === 'POST')
+    await page.getByRole('button', { name: 'Upload JAR', exact: true }).click()
     expect((await upload).status()).toBe(201)
     await expect(row).toContainText('0.92.13+1.20.1')
     expect(readFileSync(join(directory, 'mods', fileName))).toEqual(bytes)
@@ -3311,9 +3316,99 @@ test('real Fabric mod inventory and uploads preserve plus in JAR filenames', asy
     await page.reload()
     await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
     await picker.setInputFiles({ name: 'bad@name.jar', mimeType: 'application/java-archive', buffer: bytes })
-    await page.getByRole('button', { name: 'Загрузить JAR-файл' }).click()
-    await expect(page.locator('.local-mods-card').getByRole('alert')).toContainText('Имя не должно содержать путь.')
+    await expect(page.locator('.local-mod-upload')).toContainText('bad@name.jar')
+    await expect(page.locator('.local-mod-upload').getByRole('alert')).toContainText('Имя не должно содержать путь.')
     await expect(row).toContainText(fileName)
+  } finally {
+    await setBackupVisualPreferences(page, 'en', 'dark').catch(() => undefined)
+    db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)
+    db.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('batch JAR review requires an explicit filename decision and preserves the skipped file', async ({ page }) => {
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  const root = process.env['MMSMANAGER_SERVER_ROOT']!
+  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  const serverId = randomUUID()
+  const directory = join(root, 'batch-jar-fixture-' + serverId)
+  const mods = join(directory, 'mods')
+  const original = fabricModFixture('batch_existing', '1.0.0')
+  const replace = fabricModFixture('batch_existing', '2.0.0')
+  const fresh = fabricModFixture('batch_new', '1.0.0')
+  const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
+  db.exec('PRAGMA foreign_keys = ON')
+  const at = new Date().toISOString()
+  try {
+    mkdirSync(mods, { recursive: true })
+    writeFileSync(join(mods, 'existing.jar'), original)
+    db.prepare(`INSERT INTO local_servers (id, name, directory, source, software, version, min_memory_mb, max_memory_mb, eula, managed, world_folders, created_at, updated_at)
+      VALUES (?, ?, ?, 'created', 'fabric', '1.20.1', 512, 1024, 'accepted', 1, '[]', ?, ?)`).run(serverId, 'Batch JAR fixture', directory, at, at)
+    db.prepare('INSERT INTO local_server_runtime (server_id, status, updated_at, restart_required) VALUES (?, ?, ?, 0)').run(serverId, 'stopped', at)
+    await signIn(page)
+    await setBackupVisualPreferences(page, 'en', 'dark')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`/servers/${serverId}/mods`)
+    const picker = page.locator('input[name="mod-file"]')
+    const batch = page.locator('.local-mod-upload')
+    const choose = page.getByRole('button', { name: 'Review JARs', exact: true })
+    const uploadRequests: string[] = []
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith(`/admin/servers/${serverId}/mods/install`)) {
+        uploadRequests.push(new URL(request.url()).searchParams.get('decision') ?? '')
+      }
+    })
+    await picker.setInputFiles([
+      { name: 'EXISTING.jar', mimeType: 'application/java-archive', buffer: replace },
+      { name: 'new-addon.jar', mimeType: 'application/java-archive', buffer: fresh },
+      { name: 'bad-archive.jar', mimeType: 'application/java-archive', buffer: Buffer.from('not a ZIP archive') },
+    ])
+    await expect(batch).toContainText('EXISTING.jar')
+    await expect(batch).toContainText('new-addon.jar')
+    await choose.click()
+    const upload = page.getByRole('button', { name: 'Upload JARs', exact: true })
+    await expect(batch.getByRole('button', { name: 'Replace', exact: true })).toBeVisible()
+    await expect(batch.locator('.jar-batch-item').filter({ hasText: 'bad-archive.jar' }).locator('.jar-batch-status')).toHaveText('Upload error')
+    await expect(upload).toBeDisabled()
+    expect(uploadRequests).toEqual([])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(original)
+    const conflictingFile = batch.locator('.jar-batch-item').filter({ hasText: 'EXISTING.jar' })
+    await conflictingFile.getByRole('button', { name: 'Skip', exact: true }).click()
+    await expect(conflictingFile.locator('.jar-batch-status')).toHaveText('Skipped')
+    await upload.click()
+    await expect(page.locator('.local-mod-row').filter({ hasText: 'new-addon.jar' })).toBeVisible()
+    expect(uploadRequests).toEqual(['add'])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(original)
+    expect(existsSync(join(mods, 'EXISTING.jar'))).toBe(false)
+    expect(readFileSync(join(mods, 'new-addon.jar'))).toEqual(fresh)
+    expect(existsSync(join(mods, 'bad-archive.jar'))).toBe(false)
+    await expectNoHorizontalOverflow(page, 'batch JAR upload mobile')
+
+    const replacementFile = { name: 'EXISTING.jar', mimeType: 'application/java-archive', buffer: replace }
+    await picker.setInputFiles(replacementFile)
+    await choose.click()
+    await conflictingFile.getByRole('button', { name: 'Replace', exact: true }).click()
+    await batch.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(conflictingFile.locator('.jar-batch-status')).toHaveText('Skipped')
+    expect(uploadRequests).toEqual(['add'])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(original)
+
+    await picker.setInputFiles(replacementFile)
+    await choose.click()
+    await conflictingFile.getByRole('button', { name: 'Replace', exact: true }).click()
+    await page.getByRole('button', { name: 'Upload JAR', exact: true }).click()
+    await expect(conflictingFile.locator('.jar-batch-status')).toHaveText('Installed')
+    expect(uploadRequests).toEqual(['add', 'replace'])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(replace)
+    expect(existsSync(join(mods, 'EXISTING.jar'))).toBe(false)
+
+    await picker.setInputFiles({ ...replacementFile, name: 'same-id.jar' })
+    await choose.click()
+    await expect(batch).toContainText('The same mod or plugin ID is used by another JAR')
+    await expect(page.getByRole('button', { name: 'Upload JAR', exact: true })).toBeDisabled()
+    expect(uploadRequests).toEqual(['add', 'replace'])
+    expect(existsSync(join(mods, 'same-id.jar'))).toBe(false)
   } finally {
     await setBackupVisualPreferences(page, 'en', 'dark').catch(() => undefined)
     db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)

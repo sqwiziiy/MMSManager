@@ -61,6 +61,9 @@ import {
   serverPlayerActionRequestSchema,
   serverPlayerActionResultSchema,
   serverModsInventoryResultSchema,
+  serverJarUploadInstallQuerySchema,
+  serverJarUploadPreviewSchema,
+  serverJarUploadResultSchema,
   serverPropertiesResultSchema,
   serverPropertiesUpdateRequestSchema,
   serverPropertiesBackupIdParamSchema,
@@ -381,7 +384,7 @@ export async function createApiApp(options: {
       if (fetchSite && fetchSite !== 'same-origin') return reply.code(403).send({ error: { code: 'CROSS_SITE', message: 'Cross-site requests are not allowed.' } })
       const contentType = request.headers['content-type']?.toLowerCase() ?? ''
       const isAvatarUpload = request.url === '/api/v1/profile/avatar' && request.method === 'POST'
-      const isModUpload = /^\/api\/v1\/admin\/servers\/[0-9a-f-]{36}\/mods$/.test(request.url) && request.method === 'POST'
+      const isModUpload = /^\/api\/v1\/admin\/servers\/[0-9a-f-]{36}\/mods(?:\/(?:preview|install))?(?:\?|$)/.test(request.url) && request.method === 'POST'
       const isFileUpload = /^\/api\/v1\/admin\/servers\/[0-9a-f-]{36}\/files\/upload(?:-batch)?(?:\?|$)/.test(request.url) && request.method === 'POST'
       const isServerZipUpload = request.url === '/api/v1/admin/server-imports/zip' && request.method === 'POST'
       const expectsMultipart = isAvatarUpload || isModUpload || isFileUpload || isServerZipUpload
@@ -513,7 +516,7 @@ export async function createApiApp(options: {
     }
     if (error instanceof ServerModsError) {
       const status = error.code.endsWith('_NOT_FOUND') ? 404
-        : error.code.includes('DUPLICATE') || error.code.endsWith('_BUSY') || error.code === 'SERVER_NOT_PANEL_MANAGED' || error.code === 'MODS_UNSUPPORTED' || error.code === 'PROCESS_NOT_OWNED' ? 409
+        : error.code.includes('DUPLICATE') || error.code.endsWith('_CONFLICT') || error.code === 'MOD_UPLOAD_CHANGED' || error.code === 'MOD_ROLLBACK_REQUIRED' || error.code.endsWith('_BUSY') || error.code === 'SERVER_NOT_PANEL_MANAGED' || error.code === 'MODS_UNSUPPORTED' || error.code === 'PROCESS_NOT_OWNED' ? 409
           : error.code.includes('TOO_LARGE') ? 413
             : error.code.includes('UNAVAILABLE') ? 503 : 400
       return reply.code(status).send({ error: { code: error.code, message: error.message } })
@@ -940,6 +943,31 @@ export async function createApiApp(options: {
     const inventory = await mods.upload(params.serverId, request.principal!.userId, part.filename, part.file, () => part.file.truncated)
     return reply.code(201).send(serverModsInventoryResultSchema.parse({ mods: inventory }))
   })
+  for (const phase of ['preview', 'install'] as const) {
+    app.post(`/api/v1/admin/servers/:serverId/mods/${phase}`, { preHandler: requireAdminMutation }, async (request, reply) => {
+      const { serverId } = parse(localServerIdSchema, request.params)
+      const decision = phase === 'install' ? parse(serverJarUploadInstallQuerySchema, request.query) : null
+      const multipartOptions = { throwFileSizeLimit: false, preservePath: true, limits: { files: 1, fields: 0, parts: 2, fileSize: MAX_MOD_JAR_BYTES + 1 } }
+      const parts = request.parts(multipartOptions)
+      const first = await parts.next()
+      if (first.done || first.value.type !== 'file' || first.value.fieldname !== 'file') throw new InvalidRequestError('A JAR file is required.')
+      const part = first.value
+      const controller = new AbortController()
+      const onClose = () => { if (!reply.raw.writableFinished) controller.abort() }
+      reply.raw.once('close', onClose)
+      if (reply.raw.destroyed) controller.abort()
+      const finish = async () => {
+        if (!(await parts.next()).done) throw new InvalidRequestError('Exactly one JAR file is required.')
+      }
+      try {
+        if (!decision) return serverJarUploadPreviewSchema.parse(await mods.reviewUpload(serverId, request.principal!.userId, part.filename,
+          part.file, () => part.file.truncated, controller.signal, finish))
+        const installed = await mods.installReviewedUpload(serverId, request.principal!.userId, part.filename,
+          part.file, () => part.file.truncated, decision, controller.signal, finish)
+        return reply.code(201).send(serverJarUploadResultSchema.parse(installed))
+      } finally { reply.raw.off('close', onClose) }
+    })
+  }
   app.post('/api/v1/admin/servers/:serverId/mods/:fileName/enable', { preHandler: requireAdminMutation }, async (request) => {
     const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
     const params = parse(localServerIdSchema, { serverId: rawParams.serverId })

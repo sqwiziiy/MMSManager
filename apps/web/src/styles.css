@@ -2782,3 +2782,13 @@ html:has(.backup-policy-dialog[open]) { overflow: hidden; }
 .catalog-choice select { min-width: 0; max-width: 100%; }
 .catalog-experimental { display: flex; flex-direction: column; gap: 8px; }
 .server-software-form > .version-catalog { grid-column: 1 / -1; }
+
+.jar-batch-list { list-style: none; flex: 0 0 100%; min-width: 0; display: grid; gap: 7px; padding: 0; margin: 0; }
+.jar-batch-item { display: grid; gap: 6px; min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); }
+.jar-batch-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.jar-batch-row strong { min-width: 0; overflow-wrap: anywhere; }
+.jar-batch-row small, .jar-batch-status { color: var(--text-muted); }
+.jar-batch-status { margin-inline-start: auto; }
+.jar-batch-warning { margin: 0; overflow-wrap: anywhere; }
+.jar-batch-actions, .jar-batch-buttons { display: flex; flex-wrap: wrap; gap: 7px; }
+.jar-batch-selection { flex: 0 0 100%; }

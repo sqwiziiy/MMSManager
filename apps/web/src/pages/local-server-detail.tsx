@@ -1,3 +1,4 @@
+import { JarBatchUpload } from '../components/jar-batch-upload'
 import { currentLocale, pluralCount } from "../i18n/catalog"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
@@ -11,7 +12,7 @@ import type { InstallSoftware, LocalServerSummary, ServerConsoleEntry, ServerCon
 import {
   confirmLocalServerStopped, createServerFile, downloadServerFile, getAuthoritativePlayers, getMyServerAccess, getServerAccessUsers, getServerConsole, getServerConsoleSessions, getServerRuntime, getServerStatus, getServerFiles, getServerFileRecoveries, getServerFileTrash, getServerWorlds, restoreServerFileRecovery, restoreTrashedServerFile, sendPlayerAction, updateServerAccess, inspectManagedNativeLoader, correctManagedNativeLoader,
   sendLocalServerCommand, startLocalServer, stopLocalServer, restartLocalServer, removeLocalServer,
-  getServerMods, uploadServerMod, uploadServerFiles, setServerModEnabled, quarantineServerMod, restoreQuarantinedMod, moveServerFile, renameServerFile, readServerFile, saveServerFileText, trashServerFile, updateServerMetadata,
+  getServerMods, uploadServerFiles, setServerModEnabled, quarantineServerMod, restoreQuarantinedMod, moveServerFile, renameServerFile, readServerFile, saveServerFileText, trashServerFile, updateServerMetadata,
   getServerSoftwareDetection, correctServerSoftwareRegistration, replaceServerSoftware, rollbackServerSoftware,
 } from '../api/servers'
 import type { ServerFileUploadRequest } from '../api/servers'
@@ -1204,10 +1205,9 @@ function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { 
   const [inventory, setInventory] = useState<ServerModsInventory | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
-  const [progress, setProgress] = useState<number | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [selectedFileName, setSelectedFileName] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<'all' | 'enabled' | 'disabled' | 'quarantined'>('all')
 
@@ -1241,37 +1241,16 @@ function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { 
     } catch (issue) { setError(issue instanceof Error ? issue.message : 'The file operation could not be completed.') }
     finally { setBusy(false) }
   }
-  async function upload(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const input = event.currentTarget.elements.namedItem('mod-file')
-    if (!(input instanceof HTMLInputElement) || !input.files?.[0]) return
-    const file = input.files[0]
-    setBusy(true)
-    setError(null)
-    setNotice(null)
-    setProgress(0)
-    try {
-      const updated = await uploadServerMod(serverId, file, setProgress)
-      setInventory(updated)
-      setNotice(updated.restartRequired ? 'JAR installed. Restart required before it is loaded.' : 'JAR installed. It will be loaded when the server starts.')
-    } catch (issue) { setError(issue instanceof Error ? issue.message : 'The upload could not be completed.') }
-    finally { setBusy(false); setProgress(null); input.value = ''; setSelectedFileName(null) }
-  }
-
   const loaderLabel = software === 'fabric' ? 'Fabric mods' : software === 'paper' ? 'Paper plugins' : 'Mod and plugin files'
   return <div className="local-mods-layout">
     <Card className="local-mods-card">
-      <div className="local-mods-header"><div><div className="card-kicker"><Package size={15} /> File-backed inventory</div><h3>{tr(loaderLabel)}</h3><p>Reads JAR metadata from the registered server directory. Archives are never extracted.</p></div><div className="local-mods-header-actions"><Badge tone={inventory?.supported ? 'good' : 'warn'}>{inventory?.supported ? <span data-no-translate>{inventory.loader}</span> : software === 'vanilla' ? 'Not supported' : 'Unknown loader'}</Badge><Button icon={RefreshCw} disabled={loading || busy} onClick={() => void reload()}>Reload</Button></div></div>
+      <div className="local-mods-header"><div><div className="card-kicker"><Package size={15} /> File-backed inventory</div><h3>{tr(loaderLabel)}</h3><p>Reads JAR metadata from the registered server directory. Archives are never extracted.</p></div><div className="local-mods-header-actions"><Badge tone={inventory?.supported ? 'good' : 'warn'}>{inventory?.supported ? <span data-no-translate>{inventory.loader}</span> : software === 'vanilla' ? 'Not supported' : 'Unknown loader'}</Badge><Button icon={RefreshCw} disabled={loading || busy || batchBusy} onClick={() => void reload()}>Reload</Button></div></div>
       {!managed && <div className="local-inline-note"><Shield size={15} /> Imported server folders are read only.</div>}
       {inventory?.restartRequired && <div className="local-restart-banner"><RefreshCw size={16} /><span><strong>Restart required</strong><small>File changes are saved, but a running server does not hot-load or unload mods.</small></span></div>}
       {error && <div className="local-inline-error" role="alert">{error}</div>}
       {notice && <div className="local-saved-note" role="status"><Check size={15} />{notice}</div>}
-      {inventory?.supported && canManage && managed && <form className="local-mod-upload" onSubmit={(event) => void upload(event)}>
-        <label className="local-mod-file-picker"><Upload size={16} /><span>{selectedFileName ?? 'Choose JAR to install'}</span><input name="mod-file" aria-label="Choose mod or plugin JAR" type="file" accept=".jar,application/java-archive" disabled={busy || !canMutate} onChange={(event) => setSelectedFileName(event.target.files?.[0]?.name ?? null)} required /></label>
-        <Button kind="primary" icon={Upload} disabled={busy || !canMutate}>{progress === null ? 'Upload JAR' : `Uploading ${progress}%`}</Button>
-        <small>Maximum 128 MiB. Duplicate filenames are rejected.</small>
-        {progress !== null && <progress aria-label="JAR upload progress" max="100" value={progress} />}
-      </form>}
+      {inventory?.supported && canManage && managed && <JarBatchUpload key={serverId} serverId={serverId}
+        inventory={inventory.items} disabled={busy || !canMutate} onBusyChange={setBatchBusy} onComplete={() => void reload()} />}
       {loading && !inventory ? <div className="local-mods-state"><span className="loading-pulse" /> Reading the local mod directory…</div>
         : error && !inventory ? <div className="local-mods-state"><AlertTriangle size={20} /><strong>Inventory unavailable</strong><Button icon={RefreshCw} onClick={() => void reload()}>Retry</Button></div>
           : !inventory?.supported ? <div className="local-mods-state"><Package size={20} /><strong>This server type is not supported</strong><span>Stage 5B supports Fabric mods and Paper plugins. Vanilla and unknown loaders do not have a managed mod directory.</span></div>
@@ -1279,7 +1258,7 @@ function LocalMods({ serverId, software, managed, canManage, runtimeStatus }: { 
               <div className="local-mods-toolbar"><label className="local-mod-search"><Search size={15} /><input aria-label={tr('Search mods and plugins')} placeholder={tr('Search files and metadata')} value={query} onChange={(event) => setQuery(event.target.value)} /></label><div className="local-mod-filters" aria-label={tr('Filter mod files')}>{(['all', 'enabled', 'disabled', 'quarantined'] as const).map((value) => <button type="button" key={value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{tr(value === 'all' ? 'All' : value[0]!.toUpperCase() + value.slice(1))}</button>)}</div></div>
               <div className="local-mod-counts"><span><strong>{inventory.items.filter((item) => item.state === 'enabled').length}</strong> {tr('enabled')}</span><span><strong>{inventory.items.filter((item) => item.state === 'disabled').length}</strong> {tr('disabled')}</span><span><strong>{inventory.items.filter((item) => item.state === 'quarantined').length}</strong> {tr('in quarantine')}</span><span className="local-mod-directory"><Folder size={13} /> <span data-no-translate>{inventory.loadDirectory}/</span></span></div>
               {inventory.truncated && <div className="local-inline-note">The inventory reached its safe scan limit. Some files may not be shown.</div>}
-              {visibleItems.length ? <div className="local-mod-list">{visibleItems.map((item) => <LocalModRow key={`${item.state}:${item.id}`} item={item} canMutate={canMutate} busy={busy} onEnable={() => void mutate(() => setServerModEnabled(serverId, item.fileName, true), 'Mod enabled.')} onDisable={() => void mutate(() => setServerModEnabled(serverId, item.fileName, false), 'Mod disabled.')} onQuarantine={() => { if (window.confirm(`Move ${item.fileName} to recoverable quarantine? The file will be preserved outside the loader directory.`)) void mutate(() => quarantineServerMod(serverId, item.fileName), 'File moved to quarantine.') }} onRestore={() => void mutate(() => restoreQuarantinedMod(serverId, item.id), 'File restored to the loader directory.')} />)}</div>
+              {visibleItems.length ? <div className="local-mod-list">{visibleItems.map((item) => <LocalModRow key={`${item.state}:${item.id}`} item={item} canMutate={canMutate} busy={busy || batchBusy} onEnable={() => void mutate(() => setServerModEnabled(serverId, item.fileName, true), 'Mod enabled.')} onDisable={() => void mutate(() => setServerModEnabled(serverId, item.fileName, false), 'Mod disabled.')} onQuarantine={() => { if (window.confirm(`Move ${item.fileName} to recoverable quarantine? The file will be preserved outside the loader directory.`)) void mutate(() => quarantineServerMod(serverId, item.fileName), 'File moved to quarantine.') }} onRestore={() => void mutate(() => restoreQuarantinedMod(serverId, item.id), 'File restored to the loader directory.')} />)}</div>
                 : <div className="local-mods-state"><Package size={20} /><strong>{query ? 'No matching files' : filter === 'all' ? 'No mod or plugin JARs found' : `No ${filter} files`}</strong><span>{query ? 'Try a different search.' : `The ${inventory.loadDirectory}/ directory contains no recognized JAR files.`}</span></div>}
             </>}
       <div className="local-detail-callout"><Shield size={15} /><span>{translateText('Disabled JARs and quarantined files are stored under this managed server\'s private .mmsmanager directory.', currentLocale())}</span></div>

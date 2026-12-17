@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
+import { Readable } from 'node:stream'
 import process from 'node:process'
 import { eq } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
@@ -888,6 +889,56 @@ describe('authenticated local API', () => {
     expect(JSON.parse(events[0]!.detail)).toMatchObject({ fileName, sha256 })
     expect(JSON.parse(events[3]!.detail)).toMatchObject({ fileName, sha256 })
   })
+
+  it('reviews and commits exactly one JAR in the new endpoints with administrator and CSRF checks', async () => {
+    const admin = await bootstrapAdmin()
+    const administrator = auth.authenticate(/mmsmanager_session=([^;]+)/.exec(admin.cookieHeader)?.[1] ?? '')!
+    const password = 'synthetic ordinary route credential 7!'
+    const member = await auth.createUser(administrator, { username: 'jar-member', displayName: 'Jar Member', password, role: 'member' })
+    const memberAuth = await signInCreatedAccount(member.username, password)
+    const serverId = randomUUID()
+    const directory = join(dataDirectory, 'servers', 'jar-upload-route-fixture')
+    await mkdir(join(directory, 'mods'), { recursive: true })
+    const at = new Date().toISOString()
+    await opened.db.insert(localServers).values({
+      id: serverId, name: 'JAR upload route fixture', directory, source: 'created', software: 'fabric', version: '1.20.1',
+      jarName: 'server.jar', javaPath: null, javaMajor: null, minMemoryMb: 512, maxMemoryMb: 1024,
+      port: null, eula: 'accepted', managed: true, worldFolders: '[]', createdAt: at, updatedAt: at,
+    }).run()
+    const name = 'upload+fixture.JAR'
+    const bytes = storedZip([{ path: 'fabric.mod.json', bytes: Buffer.from(JSON.stringify({ id: 'checked_jar', name: 'Checked JAR', version: '1' })) }])
+    const boundary = 'mmsmanager-reviewed-fixture'
+    const base = `/api/v1/admin/servers/${serverId}/mods`
+    const part = (fileName: string) => Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: application/java-archive\r\n\r\n`)
+    const end = Buffer.from(`\r\n--${boundary}--\r\n`)
+    const one = Buffer.concat([part(name), bytes, end])
+    const contentType = { 'content-type': `multipart/form-data; boundary=${boundary}` }
+    const adminHeaders = { ...requestHeaders, ...contentType, cookie: admin.cookieHeader, 'x-mms-csrf': admin.csrfToken }
+    const upload = (phase: string, headers = adminHeaders, payload: Buffer | Readable = one) => app.inject({ method: 'POST', url: `${base}/${phase}`, headers, payload })
+    expect((await upload('preview', { ...adminHeaders, 'x-mms-csrf': '' })).statusCode).toBe(403)
+    expect((await upload('preview', { ...memberAuth.headers, ...contentType })).statusCode).toBe(403)
+    const invalidName = await upload('preview', adminHeaders, Buffer.concat([part('nested/path.jar'), bytes, end]))
+    expect(invalidName.json()).toMatchObject({ error: { code: 'INVALID_FILENAME' } })
+    const review = await upload('preview')
+    expect(review.statusCode, review.body).toBe(200)
+    expect(review.json()).toMatchObject({ token: expect.stringMatching(/^[a-f0-9]{64}$/), conflict: null, modId: 'checked_jar', modIdConflicts: [] })
+    expect(await readdir(join(directory, 'mods'))).toEqual([])
+    const commit = `install?decision=add&token=${review.json().token as string}`
+    expect((await upload(commit, { ...memberAuth.headers, ...contentType })).statusCode).toBe(403)
+    const multiple = Buffer.concat([part(name), bytes, Buffer.from('\r\n'), part('second.jar'), bytes, end])
+    const rejected = await upload(commit, adminHeaders, multiple)
+    expect(rejected.statusCode, rejected.body).toBeGreaterThanOrEqual(400)
+    expect(await readdir(join(directory, 'mods'))).toEqual([])
+    const result = await upload(commit)
+    expect(result.statusCode, result.body).toBe(201)
+    expect(result.json()).toEqual({ installed: true, restartRequired: false })
+    expect(await readFile(join(directory, 'mods', name))).toEqual(bytes)
+    const chunk = Buffer.alloc(1024 * 1024)
+    const oversized = Readable.from([part('much-too-big.jar'), ...Array<Buffer>(129).fill(chunk), end])
+    const overLimit = await upload('preview', adminHeaders, oversized)
+    expect(overLimit.statusCode, overLimit.body).toBe(413)
+    expect(await readdir(join(directory, 'mods'))).toEqual([name])
+  }, 20_000)
 
   it('enforces administrator and CSRF checks for lifecycle controls and managed properties', async () => {
     const admin = await bootstrapAdmin()

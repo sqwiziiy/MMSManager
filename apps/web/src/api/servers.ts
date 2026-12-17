@@ -34,6 +34,8 @@ import {
   serverPlayerActionResultSchema,
   serverPropertiesResultSchema,
   serverModsInventoryResultSchema,
+  serverJarUploadPreviewSchema,
+  serverJarUploadResultSchema,
   serverFileListSchema,
   serverFileReadSchema,
   serverFileTrashListSchema,
@@ -530,35 +532,52 @@ export function downloadServerFile(serverId: string, path: string): Promise<void
   return Promise.resolve()
 }
 
-export function uploadServerMod(serverId: string, file: File, onProgress: (percent: number) => void): Promise<ServerModsInventory> {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest()
-    const url = `/api/v1/admin/servers/${encodeURIComponent(serverId)}/mods`
-    request.open('POST', url)
-    request.withCredentials = true
-    request.setRequestHeader('accept', 'application/json')
-    const csrf = apiCsrfToken()
-    if (csrf) request.setRequestHeader('x-mms-csrf', csrf)
-    request.upload.onprogress = (event) => { if (event.lengthComputable) onProgress(Math.min(99, Math.round(event.loaded / event.total * 100))) }
-    request.onerror = () => reject(apiNetworkError('The mod upload could not reach the local API.'))
-    request.onabort = () => reject(new Error('The mod upload was cancelled.'))
-    request.onload = () => {
-      reportSessionExpiry(request.status, url)
+function sendServerJar<T>(serverId: string, suffix: string, file: File, schema: { parse(input: unknown): T }, signal: AbortSignal,
+  onProgress: (percent: number) => void): Promise<T> {
+  const xhr = new XMLHttpRequest()
+  const url = `/api/v1/admin/servers/${encodeURIComponent(serverId)}/mods/${suffix}`
+  if (signal.aborted) return Promise.reject(signal.reason)
+  xhr.open('POST', url)
+  xhr.withCredentials = true
+  xhr.timeout = 15 * 60 * 1000
+  xhr.setRequestHeader('accept', 'application/json')
+  const csrf = apiCsrfToken()
+  if (csrf) xhr.setRequestHeader('x-mms-csrf', csrf)
+  const cancel = () => xhr.abort()
+  signal.addEventListener('abort', cancel, { once: true })
+  return new Promise<T>((resolve, reject) => {
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.min(99, Math.round(event.loaded / event.total * 100)))
+    }
+    xhr.onerror = () => reject(apiNetworkError('The mod upload could not reach the local API.'))
+    xhr.ontimeout = () => reject(apiErrorFromPayload(408, null, 'The JAR request timed out. Refresh the JAR inventory before retrying.'))
+    xhr.onabort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    xhr.onload = () => {
+      reportSessionExpiry(xhr.status, url)
       let raw: unknown = null
-      try { raw = JSON.parse(request.responseText) as unknown } catch { /* handled as a local API error */ }
-      if (request.status < 200 || request.status >= 300) {
-        reject(apiErrorFromPayload(request.status, raw, 'The mod upload could not be completed.'))
+      try { raw = JSON.parse(xhr.responseText) as unknown } catch { /* handled as a local API error */ }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(apiErrorFromPayload(xhr.status, raw, 'The mod upload could not be completed.', xhr.getResponseHeader('x-mms-request-id')))
         return
       }
       try {
+        const parsed = schema.parse(raw)
         onProgress(100)
-        resolve(serverModsInventoryResultSchema.parse(raw).mods)
+        resolve(parsed)
       } catch { reject(apiInvalidResponseError()) }
     }
     const body = new FormData()
     body.append('file', file, file.name)
-    request.send(body)
-  })
+    xhr.send(body)
+  }).finally(() => signal.removeEventListener('abort', cancel))
+}
+
+export function previewServerJar(serverId: string, file: File, signal: AbortSignal, onProgress: (percent: number) => void) {
+  return sendServerJar(serverId, 'preview', file, serverJarUploadPreviewSchema, signal, onProgress)
+}
+
+export function installServerJar(serverId: string, file: File, token: string, decision: 'add' | 'replace', signal: AbortSignal, onProgress: (percent: number) => void) {
+  return sendServerJar(serverId, `install?${new URLSearchParams({ token, decision })}`, file, serverJarUploadResultSchema, signal, onProgress)
 }
 
 async function modMutation(serverId: string, suffix: string): Promise<ServerModsInventory> {

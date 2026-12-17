@@ -808,6 +808,31 @@ export const serverModsInventorySchema = z.object({
   runtimeStatus: z.enum(['stopped', 'starting', 'running', 'stopping', 'crashed', 'error', 'external/unmanaged', 'unavailable']),
 }).strict()
 export const serverModsInventoryResultSchema = z.object({ mods: serverModsInventorySchema }).strict()
+export const MAX_SERVER_JAR_BYTES = 128 * 1024 * 1024
+export const MAX_SERVER_JAR_BATCH_FILES = 12
+export const serverJarFilenameSchema = z.string().min(5).max(180)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._ +\-]*\.jar$/i)
+  .refine((value) => !/[. ]$/.test(value.slice(0, -4)))
+const jarUploadConflictSchema = z.object({
+  fileName: serverJarFilenameSchema,
+  state: z.enum(['enabled', 'disabled']),
+}).strict()
+export const serverJarUploadPreviewSchema = z.object({
+  token: z.string().regex(/^[a-f0-9]{64}$/),
+  modId: z.string().max(128).nullable(),
+  conflict: jarUploadConflictSchema.nullable(),
+  modIdConflicts: z.array(jarUploadConflictSchema).max(500),
+}).strict()
+export const serverJarUploadInstallQuerySchema = z.object({
+  token: z.string().regex(/^[a-f0-9]{64}$/),
+  decision: z.enum(['add', 'replace']),
+}).strict()
+export const serverJarUploadResultSchema = z.object({
+  installed: z.literal(true),
+  restartRequired: z.boolean(),
+}).strict()
+export type ServerJarUploadPreview = z.infer<typeof serverJarUploadPreviewSchema>
+export type ServerJarUploadInstallQuery = z.infer<typeof serverJarUploadInstallQuerySchema>
 export const serverModMutationResultSchema = z.object({ ok: z.literal(true), restartRequired: z.boolean() }).strict()
 export const serverConsoleEntrySchema = z.object({
   id: z.number().int().positive(),

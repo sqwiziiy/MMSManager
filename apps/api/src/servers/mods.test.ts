@@ -212,6 +212,115 @@ describe('managed server mod files', () => {
     expect(await readdir(join(fabricDirectory, 'mods'))).toEqual([])
   })
 
+  const fabricJar = (id: string, version: string) => makeJar({ 'fabric.mod.json': JSON.stringify({ id, name: 'Fixture', version }) })
+  const stream = (bytes: Buffer) => Readable.from([bytes])
+
+  it('previews without installing and adds the reviewed JAR with the original metadata and audit', async () => {
+    const bytes = fabricJar('new_mod', '1')
+    const name = 'new+mod.JAR'
+    const checked = await service.reviewUpload(fabricId, userId, name, stream(bytes), () => false)
+    expect(checked).toMatchObject({ conflict: null, modId: 'new_mod', modIdConflicts: [] })
+    expect((await service.list(fabricId)).items).toEqual([])
+    await expect(service.installReviewedUpload(fabricId, userId, name, stream(bytes), () => false, {
+      decision: 'add', token: checked.token,
+    })).resolves.toEqual({ installed: true, restartRequired: false })
+    expect(await readFile(join(fabricDirectory, 'mods', name))).toEqual(bytes)
+    expect(await readdir(join(fabricDirectory, '.mmsmanager', 'mod-upload'))).toEqual([])
+    expect(opened.db.select().from(localServerEvents).all().filter((event) => event.outcome === 'success')
+      .map((event) => ({ action: event.action, detail: JSON.parse(event.detail) }))).toMatchObject([{
+      action: 'mod-uploaded', detail: { fileName: name, sha256: createHash('sha256').update(bytes).digest('hex') },
+    }])
+  })
+
+  it('requires explicit Replace for a case-insensitive conflict and preserves the disabled path and state', async () => {
+    const original = fabricJar('same_mod', '1')
+    const replacement = fabricJar('same_mod', '2')
+    const oldName = 'Existing.jar'
+    const name = 'existing.JAR'
+    await service.upload(fabricId, userId, oldName, stream(original), () => false)
+    await service.setEnabled(fabricId, userId, oldName, false)
+    const disabled = join(fabricDirectory, '.mmsmanager', 'disabled-mods', 'fabric')
+    const path = join(disabled, (await readdir(disabled))[0]!)
+    const checked = await service.reviewUpload(fabricId, userId, name, stream(replacement), () => false)
+    expect(checked.conflict).toEqual({ fileName: oldName, state: 'disabled' })
+    await expect(service.installReviewedUpload(fabricId, userId, name, stream(replacement), () => false, {
+      decision: 'add', token: checked.token,
+    })).rejects.toMatchObject({ code: 'MOD_DUPLICATE' })
+    expect(await readFile(path)).toEqual(original)
+    await service.installReviewedUpload(fabricId, userId, name, stream(replacement), () => false, {
+      decision: 'replace', token: checked.token,
+    })
+    expect(await readFile(path)).toEqual(replacement)
+    expect(await readdir(join(fabricDirectory, 'mods'))).toEqual([])
+    expect((await service.list(fabricId)).items).toMatchObject([{ fileName: oldName, state: 'disabled', artifactVersion: '2' }])
+    expect(opened.db.select().from(localServerEvents).all().filter((event) => event.action === 'mod-replaced').map((event) => event.outcome)).toEqual(['success'])
+  })
+
+  it('leaves old bytes unchanged when input is invalid, large, or cancelled, and clears staged files', async () => {
+    const old = fabricJar('keep', '1')
+    const newer = fabricJar('keep', '2')
+    const path = join(fabricDirectory, 'mods', 'keep.jar')
+    await service.upload(fabricId, userId, 'keep.jar', stream(old), () => false)
+    const checked = await service.reviewUpload(fabricId, userId, 'keep.jar', stream(newer), () => false)
+    const decision = { decision: 'replace', token: checked.token } as const
+    await expect(service.installReviewedUpload(fabricId, userId, 'keep.jar', stream(Buffer.from('Not a JAR')), () => false, decision))
+      .rejects.toMatchObject({ code: 'INVALID_ARCHIVE' })
+    await expect(service.installReviewedUpload(fabricId, userId, 'keep.jar', stream(newer), () => true, decision))
+      .rejects.toMatchObject({ code: 'MOD_TOO_LARGE' })
+    await expect(service.installReviewedUpload(fabricId, userId, 'keep.jar', stream(newer), () => false, decision, AbortSignal.abort()))
+      .rejects.toMatchObject({ name: 'AbortError' })
+    expect(await readFile(path)).toEqual(old)
+    expect(await readdir(join(fabricDirectory, '.mmsmanager', 'mod-upload'))).toEqual([])
+  })
+
+  it('restores the original bytes and removes temporary links if auditing a replacement fails', async () => {
+    const old = fabricJar('keep', '1')
+    const newer = fabricJar('keep', '2')
+    await service.upload(fabricId, userId, 'keep.jar', stream(old), () => false)
+    const path = join(fabricDirectory, 'mods', 'keep.jar')
+    const before = await lstat(path)
+    const checked = await service.reviewUpload(fabricId, userId, 'keep.jar', stream(newer), () => false)
+    opened.native.exec(`CREATE TRIGGER reject_fixture_audit BEFORE INSERT ON local_server_events
+      WHEN NEW.action = 'mod-replaced' AND NEW.outcome = 'success'
+      BEGIN SELECT RAISE(FAIL, 'fixture audit failure'); END`)
+    await expect(service.installReviewedUpload(fabricId, userId, 'keep.jar', stream(newer), () => false,
+      { decision: 'replace', token: checked.token })).rejects.toThrow('fixture audit failure')
+    expect(await readFile(path)).toEqual(old)
+    expect(await lstat(path)).toMatchObject({ ino: before.ino, nlink: 1 })
+    expect(await readdir(join(fabricDirectory, '.mmsmanager', 'mod-recovery'))).toEqual([])
+    expect(opened.db.select().from(localServerEvents).all().filter((event) => event.action === 'mod-replaced').map((event) => event.outcome)).toEqual(['failure'])
+  })
+
+  it('rejects stale preflights if the candidate is swapped or the original is edited', async () => {
+    const old = fabricJar('keep', '1')
+    const newer = fabricJar('keep', '2')
+    const changed = fabricJar('keep', '3')
+    await service.upload(fabricId, userId, 'keep.jar', stream(old), () => false)
+    const path = join(fabricDirectory, 'mods', 'keep.jar')
+    const checked = await service.reviewUpload(fabricId, userId, 'keep.jar', stream(newer), () => false)
+    const decision = { decision: 'replace', token: checked.token } as const
+    await expect(service.installReviewedUpload(fabricId, userId, 'keep.jar', stream(changed), () => false, decision))
+      .rejects.toMatchObject({ code: 'MOD_UPLOAD_CHANGED' })
+    expect(await readFile(path)).toEqual(old)
+    await rm(path)
+    await writeFile(path, changed)
+    await expect(service.installReviewedUpload(fabricId, userId, 'keep.jar', stream(newer), () => false, decision))
+      .rejects.toMatchObject({ code: 'MOD_UPLOAD_CHANGED' })
+    expect(await readFile(path)).toEqual(changed)
+  })
+
+  it('reports modId conflicts across different names and prevents stale adds after an earlier install', async () => {
+    const bytes = fabricJar('same_id', '1')
+    const a = await service.reviewUpload(fabricId, userId, 'a.jar', stream(bytes), () => false)
+    const b = await service.reviewUpload(fabricId, userId, 'b.jar', stream(bytes), () => false)
+    await service.installReviewedUpload(fabricId, userId, 'a.jar', stream(bytes), () => false, { decision: 'add', token: a.token })
+    const fresh = await service.reviewUpload(fabricId, userId, 'b.jar', stream(bytes), () => false)
+    expect(fresh).toMatchObject({ conflict: null, modId: 'same_id', modIdConflicts: [{ fileName: 'a.jar', state: 'enabled' }] })
+    await expect(service.installReviewedUpload(fabricId, userId, 'b.jar', stream(bytes), () => false, { decision: 'add', token: b.token }))
+      .rejects.toMatchObject({ code: 'MOD_ID_CONFLICT' })
+    expect(await readdir(join(fabricDirectory, 'mods'))).toEqual(['a.jar'])
+  })
+
   it('keeps imports read only, rejects unsupported loaders and refuses symlinked mod directories', async () => {
     await expect(service.setEnabled(importedId, userId, 'anything.jar', false)).rejects.toMatchObject({ code: 'SERVER_NOT_PANEL_MANAGED' })
     await expect(service.list(vanillaId)).resolves.toMatchObject({ supported: false, loader: 'unsupported', items: [] })
