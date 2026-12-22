@@ -21,3 +21,6 @@ apps/web/blob-report/
 *.md
 !README.md
 !THIRD_PARTY_NOTICES.md
+
+# Published operator documentation
+!docs/**/*.md

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { use, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useAuth } from '../state/use-auth'
-import { translateText } from './catalog'
+import { ChunkBoundary } from '../components/chunk-boundary'
+import { loadRussianCatalog, translateText } from './catalog'
 import { UiContext, useUiPreferences } from './locale-context'
 import type { UiLanguage, UiPreferences } from './locale-context'
 
@@ -76,21 +77,29 @@ function translateSubtree(root: Node, language: UiLanguage) {
 }
 
 function useDocumentLanguage(language: UiLanguage) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.getElementById('root')
-    document.documentElement.lang = language
     if (!root) return
-    let frame = 0
-    const observer = new MutationObserver(() => {
-      if (frame) return
-      frame = window.requestAnimationFrame(() => {
-        frame = 0
-        translateSubtree(root, language)
-      })
+    // A lazy route or a request can commit between animation frames. Translate
+    // its mutations in the DOM observer microtask, before painting or exposing
+    // the new UI, without walking the entire workspace on every live update.
+    const observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (!root.contains(mutation.target)) continue
+        if (mutation.type === 'childList') {
+          for (const node of mutation.addedNodes) if (root.contains(node)) translateSubtree(node, language)
+        } else if (mutation.type === 'characterData' && mutation.target instanceof Text) {
+          translateSubtree(mutation.target, language)
+        } else if (mutation.target instanceof Element) {
+          translateAttributes(mutation.target, language)
+        }
+      }
+      // Ignore the records produced by our own synchronous translations.
+      observer.takeRecords()
     })
-    observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: [...translatableAttributes] })
     translateSubtree(root, language)
-    return () => { observer.disconnect(); if (frame) window.cancelAnimationFrame(frame) }
+    observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: [...translatableAttributes] })
+    return () => observer.disconnect()
   }, [language])
 }
 
@@ -99,7 +108,6 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   const user = auth.snapshot?.user
   const [browserLanguage, setBrowserLanguage] = useState<UiLanguage>(getBrowserLanguage)
   const [preview, setPreviewState] = useState<Partial<UiPreferences>>({})
-  const [, refreshLocaleFormatting] = useState(0)
   const saved = user?.preferences
   const preferences = useMemo<UiPreferences>(() => ({
     language: saved?.language ?? browserLanguage,
@@ -110,15 +118,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     ...preview,
   }), [saved?.language, saved?.theme, saved?.accent, saved?.density, saved?.reducedMotion, browserLanguage, preview])
 
-  useLayoutEffect(() => {
-    if (document.documentElement.lang !== preferences.language) {
-      document.documentElement.lang = preferences.language
-      refreshLocaleFormatting((revision) => revision + 1)
-    }
-  }, [preferences.language])
-
   useEffect(() => { setPreviewState({}) }, [user?.id])
-  useDocumentLanguage(preferences.language)
 
   const setPreview = useCallback((next: Partial<UiPreferences>) => setPreviewState((current) => ({ ...current, ...next })), [])
   const clearPreview = useCallback(() => setPreviewState({}), [])
@@ -131,7 +131,21 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, [user])
 
   const context = useMemo(() => ({ preferences, language: preferences.language, setLanguage, setPreview, clearPreview }), [preferences, setLanguage, setPreview, clearPreview])
-  return <UiContext.Provider value={context}>{children}</UiContext.Provider>
+  return <ChunkBoundary language={preferences.language}><LocaleReady context={context}>{children}</LocaleReady></ChunkBoundary>
+}
+
+// Keep one component identity across switches; Suspense hides, rather than
+// unmounts, an already-open form while the Russian dictionary arrives.
+function LocaleReady({ context, children }: { context: ReturnType<typeof useUiPreferences>; children: ReactNode }) {
+  const language = context.language
+  if (language === 'ru') use(loadRussianCatalog())
+  const [committed, setCommitted] = useState<typeof context | null>(null)
+  useLayoutEffect(() => {
+    document.documentElement.lang = language
+    setCommitted(context)
+  }, [context, language])
+  useDocumentLanguage(committed?.language ?? language)
+  return committed && <UiContext.Provider value={committed}>{children}</UiContext.Provider>
 }
 
 export function LanguagePicker() {

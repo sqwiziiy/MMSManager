@@ -74,4 +74,21 @@ describe('persisted operational notifications', () => {
     expect(notifications.list(adminId, 'administrator').items[0]?.readAt).toBeNull()
     expect(opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, serverId)).all()).toHaveLength(1)
   })
+  it('bulk reads only the visible account history and retains original read times on reopen', async () => {
+    await opened.db.insert(localServerRuntime).values({ serverId, status: 'stopped', updatedAt: at, restartRequired: true })
+    await opened.db.insert(auditEvents).values({ actorUserId: adminId, subjectUserId: adminId, action: 'login.failed', outcome: 'failure', occurredAt: at })
+    const hidden = { serverIds: [], playerServerIds: [], backupServerIds: [], automationServerIds: [] }
+    expect(notifications.markAllRead(memberId, 'member', hidden)).toEqual({ items: [], unreadCount: 0 })
+    expect(opened.db.select().from(userNotificationReads).all()).toHaveLength(0)
+    expect(notifications.markAllRead(memberId, 'member').unreadCount).toBe(0)
+    opened.native.close()
+    opened = await openDatabase({ path: databasePath })
+    notifications = new NotificationService(opened.db, new ActivityFeedService(opened.db), () => Date.parse(at) + 60_000)
+    expect(notifications.markAllRead(memberId, 'member').items[0]?.readAt).toBe(at)
+    expect(opened.db.select().from(userNotificationReads).all()).toHaveLength(1)
+    expect(notifications.list(adminId, 'administrator').unreadCount).toBe(2)
+    await opened.db.insert(localServerEvents).values({ serverId, action: 'server-install-failed', outcome: 'failure', occurredAt: new Date(Date.parse(at) + 60_000).toISOString(), detail: 'fixture' })
+    expect(notifications.list(memberId, 'member').unreadCount).toBe(1)
+  })
+
 })

@@ -7,7 +7,7 @@ import { hashPassword, makeDummyPasswordHash, validatePasswordBytes, verifyPassw
 
 const BOOTSTRAP_TTL_MS = 30 * 60 * 1000
 const SESSION_ABSOLUTE_MS = 7 * 24 * 60 * 60 * 1000
-const SESSION_IDLE_MS = 12 * 60 * 60 * 1000
+export const SESSION_IDLE_MS = 12 * 60 * 60 * 1000
 const PASSWORD_CHANGE_SESSION_MS = 15 * 60 * 1000
 const SESSION_REFRESH_MS = 60 * 1000
 const COOKIE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{40,80}$/

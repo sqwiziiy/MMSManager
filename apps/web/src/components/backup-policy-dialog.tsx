@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AlertTriangle, Eye, RefreshCw, X } from 'lucide-react'
-import { previewBackupPolicy } from '../api/servers'
+import { previewBackupPolicy, type ManagedFilesTarget } from '../api/servers'
 import { apiErrorMessage } from '../api/client'
 import { currentLocale, translateText } from '../i18n/catalog'
 import { formatBytes } from '../lib/format'
@@ -18,7 +18,7 @@ const reasonLabels: Record<string, string> = {
   'unsafe-path': 'Unsafe path',
 }
 
-export function BackupPolicyDialog({ serverId, dirty, onClose }: { serverId: string; dirty: boolean; onClose: () => void }) {
+export function BackupPolicyDialog({ serverId, dirty, onClose }: { serverId: ManagedFilesTarget; dirty: boolean; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const [attempt, setAttempt] = useState(0)

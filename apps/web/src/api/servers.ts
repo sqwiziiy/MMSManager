@@ -1,3 +1,4 @@
+import { remoteDataMutation } from './remote-data-operations'
 import { backupPolicySchema, backupPolicyPreviewSchema, backupInventorySchema, backupDeleteResultSchema } from '@mmsmanager/shared'
 import {
   javaRuntimeListSchema,
@@ -34,6 +35,8 @@ import {
   serverPlayerActionResultSchema,
   serverPropertiesResultSchema,
   serverModsInventoryResultSchema,
+  serverJarUploadPreviewSchema,
+  serverJarUploadResultSchema,
   serverFileListSchema,
   serverFileReadSchema,
   serverFileTrashListSchema,
@@ -42,7 +45,7 @@ import {
   serverPropertiesRestorePreviewResultSchema,
   serverPropertiesRestoreResultSchema,
   serverWorldsResultSchema,
-  worldRenameResultSchema,
+  worldRenameResultSchema, worldTrashListSchema, worldTrashResultSchema,
   serverBackupsResultSchema,
   serverBackupCreateResultSchema,
   serverBackupPreviewResultSchema,
@@ -62,7 +65,7 @@ import {
 } from '@mmsmanager/shared'
 import type { JavaRuntime, LocalServerSummary, ServerImportPreview, ServerInventory, UnregisteredServer, ServerConsoleResponse, ServerConsoleSession, ServerRuntime, ServerRuntimeSettings, ServerRuntimeSettingsUpdate, ServerAutomation, ServerAutomationUpdate, ServerRestartScheduleUpdate, ServerStatus, ServerPlayerList, ServerPlayerAction, ServerPlayerActionResult, ServerPropertiesResponse, ServerPropertiesRestorePreview, ServerPropertiesUpdate, ServerFileList, ServerFileRead, ServerFileRecovery, ServerFileTrash, ServerWorlds, ServerHistoryCalendar, ServerHistoryDay, ServerHistoryScope, ServerBackupsInventory, ServerBackup, ServerBackupPreview, ServerBackupRestoreResult, ServerMetadataUpdate, ServerAccessPermissions, ServerAccessGrantUser, ServerZipImportPreview, ServerRemovalOperation, NativeLoaderCorrectionPreview } from '@mmsmanager/shared'
 import type { DashboardPlayerSummary, InstallCatalog, InstallOperation, InstallSoftware, ServerInstallRequest, ServerSoftwareChangeRequest, ServerSoftwareCorrectionRequest, ServerSoftwareDetection } from '@mmsmanager/shared'
-import type { ServerModsInventory } from '@mmsmanager/shared'
+import type { ServerModsInventory, ServerJarUploadPreview } from '@mmsmanager/shared'
 import { apiCsrfToken, apiErrorFromPayload, apiInvalidResponseError, apiNetworkError, apiRequest, apiRequestHeaders, apiRequestResponse, reportSessionExpiry } from './client'
 
 function request<T>(url: string, schema: { parse: (value: unknown) => T }, init: RequestInit = {}): Promise<T> {
@@ -284,62 +287,65 @@ export async function updateServerRuntimeSettings(serverId: string, input: Serve
   return response.settings
 }
 
-export async function getServerAutomation(serverId: string, signal?: AbortSignal): Promise<ServerAutomation> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/automation`, serverAutomationResultSchema, { signal })
+export async function getServerAutomation(serverId: ManagedFilesTarget, signal?: AbortSignal): Promise<ServerAutomation> {
+  const response = await request(`${managedFilesBase(serverId)}/automation`, serverAutomationResultSchema, { signal })
   return response.automation
 }
 
-export async function updateServerAutomation(serverId: string, input: ServerAutomationUpdate): Promise<ServerAutomation> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/automation`, serverAutomationResultSchema, { method: 'PUT', body: JSON.stringify(input) })
+export async function updateServerAutomation(serverId: ManagedFilesTarget, input: ServerAutomationUpdate): Promise<ServerAutomation> {
+  const response = await dataMutation(serverId, '/automation', serverAutomationResultSchema, { method: 'PUT', body: JSON.stringify(input) })
   return response.automation
 }
 
-export async function updateServerRestartSchedule(serverId: string, input: ServerRestartScheduleUpdate): Promise<ServerAutomation> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/automation/restart-schedule`, serverAutomationResultSchema, { method: 'PUT', body: JSON.stringify(input) })
+export async function updateServerRestartSchedule(serverId: ManagedFilesTarget, input: ServerRestartScheduleUpdate): Promise<ServerAutomation> {
+  const response = await dataMutation(serverId,typeof serverId==="string"?"/automation/restart-schedule":"/automation/restart", serverAutomationResultSchema, { method: 'PUT', body: JSON.stringify(input) })
   return response.automation
 }
 
-export async function acknowledgeServerAutomationJob(serverId: string, jobId: string): Promise<ServerAutomation> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/automation/jobs/${encodeURIComponent(jobId)}/acknowledge`, serverAutomationResultSchema, { method: 'POST', body: JSON.stringify({}) })
+export async function acknowledgeServerAutomationJob(serverId: ManagedFilesTarget, jobId: string): Promise<ServerAutomation> {
+  const response = await dataMutation(serverId,`/automation/jobs/${encodeURIComponent(jobId)}/acknowledge`, serverAutomationResultSchema, { method: 'POST', body: JSON.stringify({}) })
   return response.automation
 }
 
-export async function getServerBackups(serverId: string, signal?: AbortSignal): Promise<ServerBackupsInventory> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups`, serverBackupsResultSchema, { signal })
+export async function getServerBackups(serverId: ManagedFilesTarget, signal?: AbortSignal): Promise<ServerBackupsInventory> {
+  return request(`${managedFilesBase(serverId)}/backups`, serverBackupsResultSchema, { signal })
 }
 
-export async function createServerBackup(serverId: string): Promise<ServerBackup> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups`, serverBackupCreateResultSchema, { method: 'POST', body: JSON.stringify({}) })
+export async function createServerBackup(serverId: ManagedFilesTarget): Promise<ServerBackup> {
+  const response = await dataMutation(serverId, '/backups', serverBackupCreateResultSchema, { method: 'POST', body: JSON.stringify({}) })
   return response.backup
 }
 
-export async function previewServerBackup(serverId: string, backupId: string): Promise<ServerBackupPreview> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups/${encodeURIComponent(backupId)}/preview`, serverBackupPreviewResultSchema)
+export async function previewServerBackup(serverId: ManagedFilesTarget, backupId: string): Promise<ServerBackupPreview> {
+  const response = await request(`${managedFilesBase(serverId)}/backups/${encodeURIComponent(backupId)}/preview`, serverBackupPreviewResultSchema)
   return response.preview
 }
 
-export async function restoreServerBackup(serverId: string, backupId: string, confirmation: string): Promise<ServerBackupRestoreResult> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups/${encodeURIComponent(backupId)}/restore`, serverBackupRestoreResultSchema, { method: 'POST', body: JSON.stringify({ confirmation }) })
+export async function restoreServerBackup(serverId: ManagedFilesTarget, backupId: string, confirmation: string): Promise<ServerBackupRestoreResult> {
+  return dataMutation(serverId, `/backups/${encodeURIComponent(backupId)}/restore`, serverBackupRestoreResultSchema, { method: 'POST', body: JSON.stringify({ confirmation }) })
 }
 
-export async function downloadServerBackup(serverId: string, backupId: string): Promise<Blob> {
-  const response = await apiRequestResponse(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups/${encodeURIComponent(backupId)}/download`, {
+export async function downloadServerBackup(serverId: ManagedFilesTarget, backupId: string): Promise<Blob> {
+  const response = await apiRequestResponse(`${managedFilesBase(serverId)}/backups/${encodeURIComponent(backupId)}/download`, {
     method: 'GET', headers: { accept: 'application/octet-stream' },
   })
   return response.blob()
 }
 
-export async function getServerConsoleSessions(serverId: string, signal?: AbortSignal): Promise<ServerConsoleSession[]> {
-  const response = await request(`/api/v1/servers/${encodeURIComponent(serverId)}/console/sessions`, serverConsoleSessionsResponseSchema, { signal })
+export async function getServerConsoleSessions(serverId: string, signal?: AbortSignal,nodeId?:string): Promise<ServerConsoleSession[]> {
+  const response = await request(nodeId ? remoteWorkspaceBase(nodeId,serverId)+'/sessions' : `/api/v1/servers/${encodeURIComponent(serverId)}/console/sessions`, serverConsoleSessionsResponseSchema, { signal })
   return response.sessions
 }
 
-export async function getServerConsole(serverId: string, options: { after?: number; before?: number; sessionId?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ServerConsoleResponse> {
-  const query = new URLSearchParams({ limit: String(options.limit ?? 200) })
+export const remoteWorkspaceBase = (nodeId:string,serverId:string) => '/api/v1/admin/nodes/'+encodeURIComponent(nodeId)+'/servers/'+encodeURIComponent(serverId)+'/workspace'
+export async function getServerConsole(serverId: string, options: { after?: number; before?: number; sessionId?: string; limit?: number; signal?: AbortSignal;search?:string;severity?:string } = {},nodeId?:string): Promise<ServerConsoleResponse> {
+  const query = new URLSearchParams({ limit: String(nodeId ? Math.min(options.limit??24,24) : options.limit ?? 200) })
+  if(nodeId && options.search)query.set('search',options.search)
+  if(nodeId && options.severity)query.set('severity',options.severity)
   if (options.after !== undefined) query.set('after', String(options.after))
   if (options.before !== undefined) query.set('before', String(options.before))
   if (options.sessionId) query.set('sessionId', options.sessionId)
-  return request(`/api/v1/servers/${encodeURIComponent(serverId)}/console?${query}`, serverConsoleResponseSchema, { signal: options.signal })
+  return request(nodeId ? remoteWorkspaceBase(nodeId,serverId)+'/logs?'+query : `/api/v1/servers/${encodeURIComponent(serverId)}/console?${query}`, serverConsoleResponseSchema, { signal: options.signal })
 }
 
 export async function startLocalServer(serverId: string): Promise<ServerRuntime> {
@@ -368,8 +374,19 @@ export async function sendLocalServerCommand(serverId: string, command: string):
   await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/console`, { parse: () => undefined }, { method: 'POST', body: JSON.stringify({ command }) })
 }
 
-export async function getServerProperties(serverId: string, signal?: AbortSignal): Promise<ServerPropertiesResponse> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/properties`, serverPropertiesResultSchema, { signal })
+export type { TransferDetail } from './remote-file-transfer'
+import type { PickedFile, TransferProgress } from './remote-file-transfer'
+
+export type ManagedFilesTarget = string | { nodeId: string; serverId: string }
+
+export function managedFilesBase(target: ManagedFilesTarget): string {
+  return typeof target === 'string'
+    ? `/api/v1/admin/servers/${encodeURIComponent(target)}`
+    : `/api/v1/admin/nodes/${encodeURIComponent(target.nodeId)}/servers/${encodeURIComponent(target.serverId)}`
+}
+
+export async function getServerProperties(serverId: ManagedFilesTarget, signal?: AbortSignal): Promise<ServerPropertiesResponse> {
+  const response = await request(`${managedFilesBase(serverId)}/properties`, serverPropertiesResultSchema, { signal })
   return response.properties
 }
 
@@ -382,32 +399,32 @@ export type ServerPropertiesConfirmations = {
 }
 
 export async function updateServerProperties(
-  serverId: string,
+  serverId: ManagedFilesTarget,
   update: ServerPropertiesUpdate,
   expectedSha256: string,
   advancedProperties: Record<string, string> = {},
   confirmations: ServerPropertiesConfirmations = {},
 ): Promise<ServerPropertiesResponse> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/properties`, serverPropertiesResultSchema, {
+  const response = await request(`${managedFilesBase(serverId)}/properties`, serverPropertiesResultSchema, {
     method: 'PATCH', body: JSON.stringify({ ...update, advancedProperties, expectedSha256, ...confirmations }),
   })
   return response.properties
 }
 
-export async function previewServerPropertiesRestore(serverId: string, backupId: string): Promise<ServerPropertiesRestorePreview> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/properties/backups/${encodeURIComponent(backupId)}/preview`, serverPropertiesRestorePreviewResultSchema)
+export async function previewServerPropertiesRestore(serverId: ManagedFilesTarget, backupId: string): Promise<ServerPropertiesRestorePreview> {
+  const response = await request(`${managedFilesBase(serverId)}/properties/backups/${encodeURIComponent(backupId)}/preview`, serverPropertiesRestorePreviewResultSchema)
   return response.preview
 }
 
-export async function restoreServerProperties(serverId: string, backupId: string, expectedCurrentSha256: string): Promise<{ properties: ServerPropertiesResponse; recoveryBackupId: string | null }> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/properties/backups/${encodeURIComponent(backupId)}/restore`, serverPropertiesRestoreResultSchema, { method: 'POST', body: JSON.stringify({ expectedCurrentSha256 }) })
+export async function restoreServerProperties(serverId: ManagedFilesTarget, backupId: string, expectedCurrentSha256: string): Promise<{ properties: ServerPropertiesResponse; recoveryBackupId: string | null }> {
+  return request(`${managedFilesBase(serverId)}/properties/backups/${encodeURIComponent(backupId)}/restore`, serverPropertiesRestoreResultSchema, { method: 'POST', body: JSON.stringify({ expectedCurrentSha256 }) })
 }
 
-export async function getServerWorlds(serverId: string, signal?: AbortSignal): Promise<ServerWorlds> {
-  return (await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/worlds`, serverWorldsResultSchema, { signal })).worlds
+export async function getServerWorlds(serverId: ManagedFilesTarget, signal?: AbortSignal): Promise<ServerWorlds> {
+  return (await request(`${managedFilesBase(serverId)}/worlds`, serverWorldsResultSchema, { signal })).worlds
 }
 export function renameServerWorld(serverId: string, source: string, destination: string, confirmation: string, signal: AbortSignal) {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/worlds/rename`, worldRenameResultSchema, {
+  return request(`${managedFilesBase(serverId)}/worlds/rename`, worldRenameResultSchema, {
     method: 'POST', body: JSON.stringify({ source, destination, confirmation }), signal,
   })
 }
@@ -422,57 +439,63 @@ export async function getServerHistoryDay(scope: ServerHistoryScope, date: strin
   return (await request('/api/v1/admin/server-history/day?' + query, serverHistoryDayResultSchema, { signal })).day
 }
 
-export async function getServerFiles(serverId: string, path = '', signal?: AbortSignal): Promise<ServerFileList> {
+export async function getServerFiles(serverId: ManagedFilesTarget, path = '', signal?: AbortSignal): Promise<ServerFileList> {
   const query = new URLSearchParams({ path })
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files?${query}`, serverFileListSchema, { signal })
+  return request(`${managedFilesBase(serverId)}/files?${query}`, serverFileListSchema, { signal })
 }
 
-export async function readServerFile(serverId: string, path: string): Promise<ServerFileRead> {
+export async function readServerFile(serverId: ManagedFilesTarget, path: string): Promise<ServerFileRead> {
   const query = new URLSearchParams({ path })
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/read?${query}`, serverFileReadSchema)
+  return request(`${managedFilesBase(serverId)}/files/read?${query}`, serverFileReadSchema)
 }
 
-export async function createServerFile(serverId: string, path: string, kind: 'file' | 'folder', text?: string): Promise<ServerFileList> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/create`, serverFileListSchema, { method: 'POST', body: JSON.stringify(text === undefined ? { path, kind } : { path, kind, text }) })
+export async function createServerFile(serverId: ManagedFilesTarget, path: string, kind: 'file' | 'folder', text?: string): Promise<ServerFileList> {
+  return request(`${managedFilesBase(serverId)}/files/create`, serverFileListSchema, { method: 'POST', body: JSON.stringify(text === undefined ? { path, kind } : { path, kind, text }) })
 }
 
-export async function renameServerFile(serverId: string, path: string, newName: string): Promise<ServerFileList> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/rename`, serverFileListSchema, { method: 'POST', body: JSON.stringify({ path, newName }) })
+export async function renameServerFile(serverId: ManagedFilesTarget, path: string, newName: string): Promise<ServerFileList> {
+  return request(`${managedFilesBase(serverId)}/files/rename`, serverFileListSchema, { method: 'POST', body: JSON.stringify({ path, newName }) })
 }
 
-export async function moveServerFile(serverId: string, sourcePath: string, destinationDirectory: string): Promise<ServerFileList> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/move`, serverFileListSchema, { method: 'POST', body: JSON.stringify({ sourcePath, destinationDirectory }) })
+export async function moveServerFile(serverId: ManagedFilesTarget, sourcePath: string, destinationDirectory: string): Promise<ServerFileList> {
+  return request(`${managedFilesBase(serverId)}/files/move`, serverFileListSchema, { method: 'POST', body: JSON.stringify({ sourcePath, destinationDirectory }) })
 }
 
-export async function trashServerFile(serverId: string, path: string): Promise<{ item: ServerFileTrash; inventory: ServerFileList }> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files`, serverFileTrashResultSchema, { method: 'DELETE', body: JSON.stringify({ path }) })
+export async function copyServerFile(target: Exclude<ManagedFilesTarget, string>, sourcePath: string, destinationDirectory: string): Promise<ServerFileList> {
+  return request(`${managedFilesBase(target)}/files/copy`, serverFileListSchema, {
+    method: 'POST', body: JSON.stringify({ sourcePath, destinationDirectory }),
+  })
 }
 
-export async function getServerFileTrash(serverId: string): Promise<ServerFileTrash[]> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/trash`, serverFileTrashListSchema)
+export async function trashServerFile(serverId: ManagedFilesTarget, path: string): Promise<{ item: ServerFileTrash; inventory: ServerFileList }> {
+  return request(`${managedFilesBase(serverId)}/files`, serverFileTrashResultSchema, { method: 'DELETE', body: JSON.stringify(typeof serverId === 'string' ? { path } : { path, confirm: true }) })
+}
+
+export async function getServerFileTrash(serverId: ManagedFilesTarget): Promise<ServerFileTrash[]> {
+  const response = await request(`${managedFilesBase(serverId)}/files/trash`, serverFileTrashListSchema)
   return response.items
 }
 
-export async function restoreTrashedServerFile(serverId: string, id: string): Promise<ServerFileList> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/trash/${encodeURIComponent(id)}/restore`, serverFileListSchema, { method: 'POST', body: JSON.stringify({ id }) })
+export async function restoreTrashedServerFile(serverId: ManagedFilesTarget, id: string): Promise<ServerFileList> {
+  return request(`${managedFilesBase(serverId)}/files/trash/${encodeURIComponent(id)}/restore`, serverFileListSchema, { method: 'POST', body: JSON.stringify({ id }) })
 }
 
-export async function saveServerFileText(serverId: string, path: string, text: string, expectedSha256: string): Promise<ServerFileRead> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files`, serverFileReadSchema, { method: 'PUT', body: JSON.stringify({ path, text, expectedSha256 }) })
+export async function saveServerFileText(serverId: ManagedFilesTarget, path: string, text: string, expectedSha256: string): Promise<ServerFileRead> {
+  return request(`${managedFilesBase(serverId)}/files`, serverFileReadSchema, { method: 'PUT', body: JSON.stringify({ path, text, expectedSha256 }) })
 }
 
-export async function getServerFileRecoveries(serverId: string, path: string): Promise<ServerFileRecovery[]> {
+export async function getServerFileRecoveries(serverId: ManagedFilesTarget, path: string): Promise<ServerFileRecovery[]> {
   const query = new URLSearchParams({ path })
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/recoveries?${query}`, serverFileRecoveryListSchema)
+  const response = await request(`${managedFilesBase(serverId)}/files/recoveries?${query}`, serverFileRecoveryListSchema)
   return response.items
 }
 
-export async function restoreServerFileRecovery(serverId: string, id: string, expectedCurrentSha256: string): Promise<ServerFileRead> {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/recoveries/${encodeURIComponent(id)}/restore`, serverFileReadSchema, { method: 'POST', body: JSON.stringify({ expectedCurrentSha256 }) })
+export async function restoreServerFileRecovery(serverId: ManagedFilesTarget, id: string, expectedCurrentSha256: string): Promise<ServerFileRead> {
+  return request(`${managedFilesBase(serverId)}/files/recoveries/${encodeURIComponent(id)}/restore`, serverFileReadSchema, { method: 'POST', body: JSON.stringify({ expectedCurrentSha256 }) })
 }
 
-export async function getServerMods(serverId: string, signal?: AbortSignal): Promise<ServerModsInventory> {
-  const response = await request(`/api/v1/servers/${encodeURIComponent(serverId)}/mods`, serverModsInventoryResultSchema, { signal })
+export async function getServerMods(serverId: ManagedFilesTarget, signal?: AbortSignal): Promise<ServerModsInventory> {
+  const response = await request((typeof serverId === 'string' ? `/api/v1/servers/${encodeURIComponent(serverId)}/mods` : `${managedFilesBase(serverId)}/mods`), serverModsInventoryResultSchema, { signal })
   return response.mods
 }
 
@@ -480,15 +503,34 @@ export type ServerFileUploadItem = { file: File; relativePath: string }
 export type ServerFileUploadRequest = { promise: Promise<ServerFileList>; cancel: () => void }
 
 export function uploadServerFiles(
-  serverId: string,
+  serverId: ManagedFilesTarget,
   directory: string,
   files: ServerFileUploadItem[],
   directories: string[],
-  onProgress: (percent: number) => void,
+  onProgress: TransferProgress,
 ): ServerFileUploadRequest {
+  if (typeof serverId !== 'string') {
+    const controller = new AbortController()
+    const promise = import('./remote-file-transfer').then(async ({ uploadRemoteFile }) => {
+      if (!files.length || directories.length || files.some((item) => item.relativePath.includes('/') || item.relativePath.includes('\\'))) {
+        throw new Error('Create folders first, then upload files to the open folder.')
+      }
+      let result: ServerFileList | undefined
+      for (let index = 0; index < files.length; index += 1) {
+        controller.signal.throwIfAborted()
+        const item = files[index]!
+        const target = directory ? `${directory}/${item.relativePath}` : item.relativePath
+        result = await uploadRemoteFile(managedFilesBase(serverId), target, item.file, controller.signal,
+          (percent, detail) => onProgress(Math.floor((index + percent / 100) * 100 / files.length), detail))
+      }
+      onProgress(100)
+      return result!
+    })
+    return { promise, cancel: () => controller.abort() }
+  }
   const xhr = new XMLHttpRequest()
   const query = new URLSearchParams({ path: directory })
-  const url = `/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/upload-batch?${query}`
+  const url = `${managedFilesBase(serverId)}/files/upload-batch?${query}`
   xhr.open('POST', url)
   xhr.withCredentials = true
   xhr.timeout = 15 * 60 * 1000
@@ -519,77 +561,168 @@ export function uploadServerFiles(
   return { promise, cancel: () => xhr.abort() }
 }
 
-export function downloadServerFile(serverId: string, path: string): Promise<void> {
+export function downloadServerFile(serverId: ManagedFilesTarget, path: string): Promise<void> {
   const query = new URLSearchParams({ path })
   const anchor = document.createElement('a')
-  anchor.href = `/api/v1/admin/servers/${encodeURIComponent(serverId)}/files/download?${query}`
-  anchor.download = ''
+  anchor.href = `${managedFilesBase(serverId)}/files/download?${query}`
+  if (typeof serverId === 'string') anchor.download = ''
+  else {
+    // Let the server's attachment header initiate native download. An HTTP
+    // error must not be downloaded as if it were the requested content.
+    anchor.target = '_blank'
+    anchor.rel = 'noopener noreferrer'
+  }
   document.body.append(anchor)
   anchor.click()
   anchor.remove()
   return Promise.resolve()
 }
 
-export function uploadServerMod(serverId: string, file: File, onProgress: (percent: number) => void): Promise<ServerModsInventory> {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest()
-    const url = `/api/v1/admin/servers/${encodeURIComponent(serverId)}/mods`
-    request.open('POST', url)
-    request.withCredentials = true
-    request.setRequestHeader('accept', 'application/json')
-    const csrf = apiCsrfToken()
-    if (csrf) request.setRequestHeader('x-mms-csrf', csrf)
-    request.upload.onprogress = (event) => { if (event.lengthComputable) onProgress(Math.min(99, Math.round(event.loaded / event.total * 100))) }
-    request.onerror = () => reject(apiNetworkError('The mod upload could not reach the local API.'))
-    request.onabort = () => reject(new Error('The mod upload was cancelled.'))
-    request.onload = () => {
-      reportSessionExpiry(request.status, url)
+type SavePicker = Window & { showSaveFilePicker?: (options: { suggestedName: string }) => Promise<PickedFile> }
+
+export function downloadManagedFile(target: ManagedFilesTarget, path: string, onProgress: TransferProgress) {
+  const selection = typeof target !== 'string' ? (window as SavePicker).showSaveFilePicker : undefined
+  if (!selection) return { native: true as const, promise: downloadServerFile(target, path), cancel: () => undefined }
+  const controller = new AbortController()
+  // The chooser must open while the original click still has browser activation.
+  const destination = selection.call(window, { suggestedName: path.split('/').at(-1) || 'download' })
+  const promise = destination.then(async (picked) => {
+    const { downloadRemoteFile } = await import('./remote-file-transfer')
+    await downloadRemoteFile(managedFilesBase(target), path, controller.signal, onProgress, picked)
+  })
+  return { native: false as const, promise, cancel: () => controller.abort() }
+}
+
+function sendServerJar<T>(serverId: ManagedFilesTarget, suffix: string, file: File, schema: { parse(input: unknown): T }, signal: AbortSignal,
+  onProgress: (percent: number) => void): Promise<T> {
+  const xhr = new XMLHttpRequest()
+  const url = `${managedFilesBase(serverId)}/mods/${suffix}`
+  if (signal.aborted) return Promise.reject(signal.reason)
+  xhr.open('POST', url)
+  xhr.withCredentials = true
+  xhr.timeout = 15 * 60 * 1000
+  xhr.setRequestHeader('accept', 'application/json')
+  const csrf = apiCsrfToken()
+  if (csrf) xhr.setRequestHeader('x-mms-csrf', csrf)
+  const cancel = () => xhr.abort()
+  signal.addEventListener('abort', cancel, { once: true })
+  return new Promise<T>((resolve, reject) => {
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.min(99, Math.round(event.loaded / event.total * 100)))
+    }
+    xhr.onerror = () => reject(apiNetworkError('The mod upload could not reach the local API.'))
+    xhr.ontimeout = () => reject(apiErrorFromPayload(408, null, 'The JAR request timed out. Refresh the JAR inventory before retrying.'))
+    xhr.onabort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    xhr.onload = () => {
+      reportSessionExpiry(xhr.status, url)
       let raw: unknown = null
-      try { raw = JSON.parse(request.responseText) as unknown } catch { /* handled as a local API error */ }
-      if (request.status < 200 || request.status >= 300) {
-        reject(apiErrorFromPayload(request.status, raw, 'The mod upload could not be completed.'))
+      try { raw = JSON.parse(xhr.responseText) as unknown } catch { /* handled as a local API error */ }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(apiErrorFromPayload(xhr.status, raw, 'The mod upload could not be completed.', xhr.getResponseHeader('x-mms-request-id')))
         return
       }
       try {
+        const parsed = schema.parse(raw)
         onProgress(100)
-        resolve(serverModsInventoryResultSchema.parse(raw).mods)
+        resolve(parsed)
       } catch { reject(apiInvalidResponseError()) }
     }
     const body = new FormData()
     body.append('file', file, file.name)
-    request.send(body)
-  })
+    xhr.send(body)
+  }).finally(() => signal.removeEventListener('abort', cancel))
 }
 
-async function modMutation(serverId: string, suffix: string): Promise<ServerModsInventory> {
-  const response = await request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/mods/${suffix}`, serverModsInventoryResultSchema, { method: 'POST', body: JSON.stringify({}) })
+export function previewServerJar(serverId: ManagedFilesTarget, file: File, signal: AbortSignal, onProgress: TransferProgress): Promise<ServerJarUploadPreview & { sha256?: string }> {
+  if (typeof serverId !== 'string') return import('./remote-file-transfer')
+    .then(({ previewRemoteJar }) => previewRemoteJar(managedFilesBase(serverId), file, signal, onProgress))
+  return sendServerJar(serverId, 'preview', file, serverJarUploadPreviewSchema, signal, onProgress)
+}
+
+export function installServerJar(serverId: ManagedFilesTarget, file: File, token: string, decision: 'add' | 'replace', signal: AbortSignal, onProgress: TransferProgress) {
+  if (typeof serverId !== 'string') return import('./remote-file-transfer')
+    .then(({ installRemoteJar }) => installRemoteJar(managedFilesBase(serverId), token, decision, signal, onProgress))
+  return sendServerJar(serverId, `install?${new URLSearchParams({ token, decision })}`, file, serverJarUploadResultSchema, signal, onProgress)
+}
+
+export function discardPreparedServerJar(target: ManagedFilesTarget, token: string): void {
+  if (typeof target === 'string') return
+  void import('./remote-file-transfer').then(({ discardRemoteJar }) => discardRemoteJar(managedFilesBase(target), token)).catch(() => undefined)
+}
+
+async function modMutation(serverId: ManagedFilesTarget, suffix: string): Promise<ServerModsInventory> {
+  const response = await request(`${managedFilesBase(serverId)}/mods/${suffix}`, serverModsInventoryResultSchema, { method: 'POST', body: JSON.stringify({}) })
   return response.mods
 }
 
-export function setServerModEnabled(serverId: string, fileName: string, enabled: boolean): Promise<ServerModsInventory> {
+export function setServerModEnabled(serverId: ManagedFilesTarget, fileName: string, enabled: boolean): Promise<ServerModsInventory> {
   return modMutation(serverId, `${encodeURIComponent(fileName)}/${enabled ? 'enable' : 'disable'}`)
 }
-export function quarantineServerMod(serverId: string, fileName: string): Promise<ServerModsInventory> {
+export function quarantineServerMod(serverId: ManagedFilesTarget, fileName: string): Promise<ServerModsInventory> {
   return modMutation(serverId, `${encodeURIComponent(fileName)}/quarantine`)
 }
-export function restoreQuarantinedMod(serverId: string, id: string): Promise<ServerModsInventory> {
+export function restoreQuarantinedMod(serverId: ManagedFilesTarget, id: string): Promise<ServerModsInventory> {
   return modMutation(serverId, `quarantine/${encodeURIComponent(id)}/restore`)
 }
 
-export async function deleteServerBackup(serverId: string, backupId: string) {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backups/${encodeURIComponent(backupId)}/delete`,
+export async function deleteServerBackup(serverId: ManagedFilesTarget, backupId: string) {
+  return dataMutation(serverId, `/backups/${encodeURIComponent(backupId)}/delete`,
     backupDeleteResultSchema, { method: 'POST', body: JSON.stringify({ confirmation: `DELETE ${backupId}` }) })
 }
 export function getBackupInventory(offset = 0) {
   return request(`/api/v1/admin/backup-inventory?limit=500&offset=${offset}&archived=true`, backupInventorySchema)
 }
-export async function getBackupPolicy(serverId: string) {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy`, backupPolicySchema)
+export async function getBackupPolicy(serverId: ManagedFilesTarget) {
+  return request(`${managedFilesBase(serverId)}/backup-policy`, backupPolicySchema)
 }
-export async function saveBackupPolicy(serverId: string, policy: { skipUnchanged: boolean; exclusions: string[] }) {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy`, backupPolicySchema, { method: 'PUT', body: JSON.stringify(policy) })
+export async function saveBackupPolicy(serverId: ManagedFilesTarget, policy: { skipUnchanged: boolean; exclusions: string[] }) {
+  return dataMutation(serverId, '/backup-policy', backupPolicySchema, { method: 'PUT', body: JSON.stringify(policy) })
 }
 
-export async function previewBackupPolicy(serverId: string, signal?: AbortSignal) {
-  return request(`/api/v1/admin/servers/${encodeURIComponent(serverId)}/backup-policy/preview`, backupPolicyPreviewSchema, { signal })
+export async function previewBackupPolicy(serverId: ManagedFilesTarget, signal?: AbortSignal) {
+  return request(`${managedFilesBase(serverId)}/backup-policy/preview`, backupPolicyPreviewSchema, { signal })
+}
+
+export function getWorldTrash(serverId: ManagedFilesTarget, signal?: AbortSignal) {
+  return request(`${managedFilesBase(serverId)}/worlds/trash`, worldTrashListSchema, {signal})
+}
+export function changeWorldTrash(serverId: ManagedFilesTarget, operation: 'move'|'restore'|'purge'|'recover', id: string, body: Record<string,string>) {
+  const base = '/worlds/trash'
+  return dataMutation(serverId, operation === 'move' ? base : `${base}/${encodeURIComponent(id)}/${operation}`, worldTrashResultSchema, {method:'POST',body:JSON.stringify(body)})
+}
+
+function dataMutation<T>(target: ManagedFilesTarget, path: string, schema: { parse(value: unknown): T }, init: RequestInit): Promise<T> {
+  const base = managedFilesBase(target)
+  return typeof target === 'string' ? request(base + path, schema, init) : remoteDataMutation(base, path, schema, init)
+}
+
+export function switchActiveWorld(target: Exclude<ManagedFilesTarget, string>, destination: string, expectedSha256: string, confirmation: string) {
+  return dataMutation(target, '/worlds/active', { parse(value: unknown) {
+    const id = (value as { safetyBackupId?: unknown })?.safetyBackupId
+    if (typeof id !== 'string') throw apiInvalidResponseError()
+    return { safetyBackupId: id }
+  } }, { method: 'POST', body: JSON.stringify({ destination, expectedSha256, confirmation }) })
+}
+
+export function downloadRemoteBackup(target: Exclude<ManagedFilesTarget, string>, backup: Pick<ServerBackup, 'id' | 'archiveSha256'>, onProgress: TransferProgress) {
+  const backupId = backup.id
+  const url = `${managedFilesBase(target)}/backups/${encodeURIComponent(backupId)}/download`
+  const selection = (window as SavePicker).showSaveFilePicker
+  if (!selection) {
+    const link = document.createElement('a')
+    link.href = url
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
+    document.body.append(link)
+    link.click()
+    link.remove()
+    return { native: true as const }
+  }
+  const controller = new AbortController()
+  const file = selection.call(window, { suggestedName: `mmsmanager-${target.serverId}-${backupId}.mmsbackup` })
+  const promise = file.then(async (picked) => {
+    const { downloadVerifiedRemote } = await import('./remote-file-transfer')
+    await downloadVerifiedRemote(url, controller.signal, onProgress, picked, { maxBytes: 256 * 1024 ** 3, expectedSha256: backup.archiveSha256 })
+  })
+  return { native: false as const, promise, cancel: () => controller.abort() }
 }

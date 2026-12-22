@@ -64,6 +64,21 @@ describe('managed server.properties editor', () => {
     return manager.update(managedId, userId, settings, { ...options, expectedSha256: current.sha256 })
   }
 
+  it('reads and preserves legacy view-distance 2 on an unrelated edit without accepting it as a new setting', async () => {
+    const file = join(managedDirectory, 'server.properties')
+    const legacy = original.replace('view-distance=10', 'view-distance=2')
+    await writeFile(file, legacy)
+    const loaded = await manager.get(managedId)
+    expect(loaded.settings.viewDistance).toBe(2)
+    expect(await readFile(file, 'utf8')).toBe(legacy)
+    const changed = await updateProperties({ motd: 'Without touching view distance' })
+    expect(changed.settings.viewDistance).toBe(2)
+    expect(await readFile(file, 'utf8')).toBe(legacy.replace('motd=Old', 'motd=Without touching view distance'))
+    await expect(updateProperties({ viewDistance: 1 })).rejects.toMatchObject({ code: 'PROPERTY_VALUE_INVALID' })
+    await expect(updateProperties({ viewDistance: 2 })).rejects.toMatchObject({ code: 'PROPERTY_VALUE_INVALID' })
+    expect((await updateProperties({ viewDistance: 3 })).settings.viewDistance).toBe(3)
+  })
+
   it('coordinates property edits and recovery with the stopped-server operation lock', async () => {
     const saved = await updateProperties({ motd: 'A new fixture value' })
     const lockManager = new ServerPropertiesManager(opened.db, registry, processes)

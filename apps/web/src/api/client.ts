@@ -1,4 +1,5 @@
 import { currentLocale, translateApiError } from '../i18n/catalog'
+import { remoteFileErrorText } from '../i18n/remote-file-errors'
 
 export type ApiErrorKind = 'unauthenticated' | 'forbidden' | 'conflict' | 'validation' | 'rate-limited' | 'http' | 'network' | 'invalid-response'
 
@@ -94,7 +95,9 @@ function payloadMessage(payload: unknown): { message: string | null; code: strin
 export function apiErrorFromPayload(status: number, payload: unknown, fallback?: string, requestId: string | null = null): ApiRequestError {
   const detail = payloadMessage(payload)
   const message = detail.message ?? statusFallback(status, fallback)
-  return new ApiRequestError(status, translateApiError(message, detail.code, currentLocale()), detail.code, errorKind(status), requestId)
+  const locale = currentLocale()
+  const translated = message === detail.code ? remoteFileErrorText(detail.code, locale) : undefined
+  return new ApiRequestError(status, translated ?? translateApiError(message, detail.code, locale), detail.code, errorKind(status), requestId)
 }
 
 export function apiNetworkError(fallback: string): ApiRequestError {
@@ -107,7 +110,7 @@ export function apiInvalidResponseError(): ApiRequestError {
 }
 
 export function apiErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof ApiRequestError) return translateApiError(error.message, error.code, currentLocale())
+  if (error instanceof ApiRequestError) return remoteFileErrorText(error.code, currentLocale()) ?? translateApiError(error.message, error.code, currentLocale())
   if (error instanceof Error && error.message) return error.message
   return translateApiError(fallback, null, currentLocale())
 }

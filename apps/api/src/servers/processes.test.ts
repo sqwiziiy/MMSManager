@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -46,6 +46,13 @@ while IFS= read -r line; do
     if [ "$4" = "ignore-stop.jar" ]; then exec /usr/bin/sleep 60; fi
     exit 0
   fi
+  if [ "$line" = "fixture-log-burst" ]; then
+    /usr/bin/awk 'BEGIN { for (i=1; i<=5208; ++i) printf("[Server thread/INFO]: burst-line-%04d\\n", i) }'
+    printf '[Server thread/INFO]: burst-finished\\n'
+    continue
+  fi
+  if [ "$line" = "fixture-exit-seven" ]; then exit 7; fi
+  if [ "$line" = "fixture-exit-by-signal" ]; then kill -TERM $$; fi
   if [ "$line" = "list" ]; then printf '[Server thread/INFO]: There are 2 of a max of 20 players online: MiraWoods, Alex_123\\n'; continue; fi
   if [ "$line" = "kick MiraWoods" ]; then printf '[Server thread/INFO]: Kicked MiraWoods from the game\\n'; continue; fi
   if [ "$line" = "whitelist list" ]; then printf '[Server thread/INFO]: There are no whitelisted players.\\n'; continue; fi
@@ -109,7 +116,7 @@ done
     throw new Error(`Timed out waiting for ${target}`)
   }
 
-  async function waitForServerStatus(serverId: string, target: 'running' | 'stopped', attempts = 200) {
+  async function waitForServerStatus(serverId: string, target: 'running' | 'stopped' | 'crashed', attempts = 200) {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const runtime = await manager.get(serverId)
       if (runtime.status === target) return runtime
@@ -118,11 +125,50 @@ done
     throw new Error(`Timed out waiting for ${serverId} to become ${target}`)
   }
 
+  it('advertises the active stopped-server maintenance fence without changing process status', async () => {
+    expect((await manager.get(managedId)).maintenancePending).toBeUndefined()
+    const release = await manager.acquireStoppedServerOperation(managedId)
+    try {
+      expect(await manager.get(managedId)).toMatchObject({ status: 'stopped', maintenancePending: true })
+      await expect(manager.start(managedId, userId)).rejects.toMatchObject({ code: 'SERVER_FILE_BUSY' })
+    } finally { release() }
+    expect((await manager.get(managedId)).maintenancePending).toBeUndefined()
+  })
+
+  it('retains the newest 5000 rows in ID order after a 5208-line owned-process burst', async () => {
+    await opened.db.insert(localServerConsoleEntries).values({
+      serverId: stubbornId, sessionId: null, occurredAt: new Date().toISOString(),
+      source: 'system', severity: 'info', message: 'Independent server row',
+    }).run()
+    await manager.start(managedId, userId)
+    await waitForStatus('running')
+    await manager.sendCommand(managedId, userId, 'fixture-log-burst')
+    await expect.poll(async () => (await manager.console(managedId, 0, 1)).entries.at(-1)?.message, {
+      timeout: 8000, interval: 25,
+    }).toContain('burst-finished')
+    const rows = opened.native.prepare('SELECT id, message, session_id FROM local_server_console_entries WHERE server_id = ? ORDER BY id').all(managedId) as { id: number; message: string; session_id: string }[]
+    expect(rows).toHaveLength(5000)
+    expect(rows[0]?.message).toContain('burst-line-0210')
+    expect(rows.at(-2)?.message).toContain('burst-line-5208')
+    expect(rows.at(-1)?.message).toContain('burst-finished')
+    expect(new Set(rows.map((row) => row.id)).size).toBe(5000)
+    expect(new Set(rows.map((row) => row.session_id)).size).toBe(1)
+    expect((await manager.console(stubbornId, 0, 2)).entries[0]?.message).toBe('Independent server row')
+  }, 12000)
+
+  it('does not report process observations from persisted running state without a verified owned handle', async () => {
+    const at=new Date(Date.now()-60000).toISOString()
+    await opened.db.insert(localServerRuntime).values({serverId:managedId,status:'running',startedAt:at,updatedAt:at,
+      processPid:process.pid,processStartMarker:'fixture-unverified',processBootId:'fixture-unverified'}).run()
+    expect(await manager.get(managedId,true)).toMatchObject({cpuPercent:null,memoryRssBytes:null,uptimeSeconds:null})
+  })
+
   it('starts only a panel-created server, waits for readiness, forwards commands and stops gracefully', async () => {
     await expect(manager.start(importedId, userId)).rejects.toMatchObject({ code: 'SERVER_NOT_PANEL_MANAGED' })
     const legacyAt = new Date(Date.now() - 86_400_000).toISOString()
     await opened.db.insert(localServerConsoleEntries).values({ serverId: managedId, sessionId: null, occurredAt: legacyAt, source: 'system', severity: 'info', message: 'Legacy fixture output' })
     await opened.db.insert(localServerRuntime).values({ serverId: managedId, status: 'stopped', updatedAt: new Date().toISOString(), restartRequired: true }).run()
+    expect(await manager.get(managedId)).toMatchObject({ lastExitCode: null, lastExitStatus: 'none', cpuSampleState: 'inactive' })
     const starting = await manager.start(managedId, userId)
     expect(starting).toMatchObject({ status: 'starting', restartRequired: true })
     const ready = await waitForStatus('running')
@@ -141,7 +187,7 @@ done
     expect(newestPage.olderThan).toBeTruthy()
     const previousPage = await manager.console(managedId, 0, 1, firstConsoleSession.id, newestPage.olderThan!)
     expect(previousPage.entries[0]!.id).toBeLessThan(newestPage.entries[0]!.id)
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 100))
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1050))
     expect((await manager.get(managedId)).cpuPercent).toEqual(expect.any(Number))
     expect(await manager.players(importedId)).toMatchObject({ state: 'unavailable', names: [] })
     await expect(manager.players(managedId)).resolves.toMatchObject({ state: 'authoritative', source: 'owned-console-list', names: ['MiraWoods', 'Alex_123'] })
@@ -172,7 +218,11 @@ done
     expect(beforeStop.entries.some((entry) => entry.source === 'command' && entry.message.includes('content not stored'))).toBe(true)
     expect(beforeStop.entries.some((entry) => entry.source === 'stdout' && entry.message.includes('say fixture-console-check'))).toBe(true)
     expect((await manager.stop(managedId, userId)).status).toBe('stopping')
-    expect((await waitForStatus('stopped')).lastExitCode).toBe(0)
+    expect(await waitForStatus('stopped')).toMatchObject({ lastExitCode: 0, lastExitStatus: 'code',lastExit:{reason:'graceful-stop',signal:null} })
+    const reopened = await openDatabase({ path: join(temp, 'state.sqlite') })
+    try {
+      expect(reopened.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, managedId)).get()?.lastExitCode).toBe(0)
+    } finally { reopened.native.close() }
     const structuredTypes = new Set(opened.db.select({ eventType: localServerStructuredEvents.eventType }).from(localServerStructuredEvents).where(eq(localServerStructuredEvents.serverId, managedId)).all().map((entry) => entry.eventType))
     expect(['server_ready', 'player_joined', 'player_kicked', 'server_shutdown_started', 'server_stopped'].every((eventType) => structuredTypes.has(eventType))).toBe(true)
     expect(opened.db.select().from(localServerSessions).where(eq(localServerSessions.serverId, managedId)).all()).toEqual([
@@ -183,6 +233,7 @@ done
     expect(endedEntries.entries.at(-1)?.message).toBe('The server process stopped.')
     await manager.start(managedId, userId)
     await waitForStatus('running')
+    expect(await manager.get(managedId)).toMatchObject({ lastExitCode: 0, lastExitStatus: 'code' })
     const restartedSessions = await manager.consoleSessions(managedId)
     expect(restartedSessions).toHaveLength(3)
     expect(restartedSessions[0]).toMatchObject({ outcome: 'running', live: true })
@@ -196,6 +247,35 @@ done
     const raw = await readFile(join(temp, 'server-logs', stdoutLog), 'utf8')
     expect(raw).toContain('[Server thread/INFO]: Done')
     expect(raw).toContain('say fixture-console-check')
+  })
+
+  it('persists a real close despite a failed raw-log fsync, then allows a fresh owned launch',async()=>{
+    await manager.start(managedId,userId);await waitForStatus('running')
+    const owned=(manager as unknown as {children:Map<string,{segments:{stdout:{handle:import('node:fs/promises').FileHandle}|null}}>}).children.get(managedId)!
+    await vi.waitFor(()=>expect(owned.segments.stdout).not.toBeNull())
+    vi.spyOn(owned.segments.stdout!.handle,'sync').mockRejectedValueOnce(Object.assign(Error('disk full'),{code:'ENOSPC'}))
+    await manager.stop(managedId,userId)
+    expect(await waitForStatus('stopped')).toMatchObject({lastExitCode:0,lastExit:{reason:'graceful-stop'}})
+    const stopped=opened.db.select().from(localServerEvents).all().filter(e=>e.serverId===managedId&&e.action==='server-stopped').at(-1)
+    expect(JSON.parse(stopped!.detail)).toMatchObject({rawLogComplete:false})
+    await manager.start(managedId,userId);await waitForStatus('running')
+    await manager.stop(managedId,userId);await waitForStatus('stopped')
+  })
+
+  it('keeps the previous code until an actual exit, including termination without a numeric code', async () => {
+    await manager.start(managedId, userId)
+    await waitForStatus('running')
+    await manager.sendCommand(managedId, userId, 'fixture-exit-seven')
+    expect(await waitForStatus('crashed')).toMatchObject({ lastExitCode: 7, lastExitStatus: 'code',lastExit:{reason:'nonzero-exit',signal:null} })
+    expect(await manager.start(managedId, userId)).toMatchObject({ lastExitCode: 7, lastExitStatus: 'code' })
+    await waitForStatus('running')
+    await manager.sendCommand(managedId, userId, 'fixture-exit-by-signal')
+    expect(await waitForStatus('crashed')).toMatchObject({ lastExitCode: null, lastExitStatus: 'unavailable',lastExit:{reason:'signal',signal:'SIGTERM'} })
+    const recent=opened.db.select().from(localServerEvents).all().filter(e=>e.serverId===managedId&&e.action==='server-crashed').at(-1)
+    expect(JSON.parse(recent!.detail)).toMatchObject({generation:expect.any(String),pid:expect.any(Number),startTicks:expect.any(String),lastState:'running',stopRequested:false,startedAt:expect.any(String),lastResources:{rssBytes:expect.any(Number)},exit:{reason:'signal',signal:'SIGTERM'}})
+    const again=new ServerProcessManager(opened.db,registry)
+    await again.prepare()
+    expect((await again.get(managedId)).lastExit).toMatchObject({reason:'signal',signal:'SIGTERM'})
   })
 
   it('rejects a start when server.properties conflicts with another registered server port', async () => {
@@ -279,8 +359,12 @@ done
     expect(await manager.get(stubbornId)).toMatchObject({ status: 'stopping', ready: false })
     expect(opened.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, stubbornId)).get()?.processPid).toBe(pid)
     await expect(manager.start(stubbornId, userId)).rejects.toMatchObject({ code: 'SERVER_ALREADY_RUNNING' })
+    // The harness, not the manager, terminates the child. A requested stop
+    // must not mask this independently observed signal as a graceful exit.
     process.kill(pid!, 'SIGTERM')
-    await waitForServerStatus(stubbornId, 'stopped')
+    expect(await waitForServerStatus(stubbornId,'crashed')).toMatchObject({lastExit:{reason:'signal',signal:'SIGTERM'}})
+    const event=opened.db.select().from(localServerEvents).all().filter(e=>e.serverId===stubbornId&&e.action==='server-crashed').at(-1)
+    expect(JSON.parse(event!.detail)).toMatchObject({stopRequested:true,stopOperation:{kind:'panel',action:'restart'}})
   })
 
   it('bounds API shutdown and releases its pipes without killing an unresponsive child', async () => {
@@ -356,7 +440,7 @@ done
       await expect(manager.confirmStopped(managedId, userId)).rejects.toMatchObject({ code: 'PROCESS_STILL_RUNNING' })
       fake.kill('SIGTERM')
       await new Promise<void>((resolveExit) => fake.once('exit', () => resolveExit()))
-      await expect(manager.confirmStopped(managedId, userId)).resolves.toMatchObject({ status: 'stopped' })
+      await expect(manager.confirmStopped(managedId, userId)).resolves.toMatchObject({ status: 'stopped', lastExitCode: null, lastExitStatus: 'unavailable' })
 
       const noEulaId = randomUUID()
       const noEulaDirectory = join(root, 'no-eula-fixture')

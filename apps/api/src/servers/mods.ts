@@ -1,19 +1,23 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { closeSync, constants, fsyncSync } from 'node:fs'
+import { linkSync, lstatSync, openSync, renameSync, unlinkSync } from './scoped-filesystem.js'
+import type { Stats } from 'node:fs'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { link, lstat, mkdir, open, opendir, realpath, unlink, chmod } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
+import { link, lstat, mkdir, open, opendir, unlink, chmod } from './scoped-filesystem.js'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
-import { Transform } from 'node:stream'
+import { Transform, Writable } from 'node:stream'
 import { eq } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
 import { localServerEvents, localServerRuntime, localServers } from '../db/schema.js'
-import type { ServerModEntry, ServerModsInventory } from '@mmsmanager/shared'
+import { MAX_SERVER_JAR_BYTES, serverJarFilenameSchema } from '@mmsmanager/shared'
+import type { ServerJarUploadInstallQuery, ServerJarUploadPreview, ServerModEntry, ServerModsInventory } from '@mmsmanager/shared'
 import type { ServerRegistry } from './registry.js'
 import type { ServerProcessManager } from './processes.js'
 
-export const MAX_MOD_JAR_BYTES = 128 * 1024 * 1024
+export const MAX_MOD_JAR_BYTES = MAX_SERVER_JAR_BYTES
 const MAX_DIRECTORY_ENTRIES = 500
 const MAX_JARS = 250
 const MAX_CENTRAL_DIRECTORY_BYTES = 2 * 1024 * 1024
@@ -36,8 +40,16 @@ function isWithin(root: string, candidate: string): boolean {
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path) && !path.includes('\0'))
 }
 function safeJarName(name: string): boolean {
-  return name.length > 4 && name.length <= 180 && name.toLowerCase().endsWith('.jar')
-    && /^[A-Za-z0-9][A-Za-z0-9._ +-]*\.jar$/.test(name) && !/[. ]$/.test(name.slice(0, -4)) && name !== '.' && name !== '..'
+  return serverJarFilenameSchema.safeParse(name).success
+}
+type JarUploadTarget = { path: string; storageName: string; fileName: string; state: 'enabled' | 'disabled'; stat: Stats }
+function sameJar(before: Stats, after: Stats): boolean {
+  return after.isFile() && before.dev === after.dev && before.ino === after.ino
+    && before.size === after.size && before.mtimeMs === after.mtimeMs
+}
+function syncDirectory(path: string): void {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 function zipPathSafe(name: string): boolean {
   if (!name || name.startsWith('/') || name.startsWith('\\') || name.includes('\\') || name.includes('\0') || /^[A-Za-z]:/.test(name)) return false
@@ -165,87 +177,89 @@ function parseForgeToml(text: string, loader: 'forge' | 'neoforge'): JarMetadata
 export async function inspectModJar(filePath: string): Promise<JarMetadata> {
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null)
   if (!handle) throw new ServerModsError('UNSAFE_FILE', 'The JAR could not be opened as a safe regular file.')
-  try {
-    const stat = await handle.stat()
-    if (!stat.isFile() || stat.size < 22 || stat.size > MAX_MOD_JAR_BYTES) throw new ServerModsError('INVALID_ARCHIVE', 'Upload a JAR archive no larger than 128 MiB.')
-    const tailSize = Math.min(stat.size, 65_557)
-    const tail = await readAt(handle, stat.size - tailSize, tailSize)
-    let eocd = -1
-    for (let index = tail.byteLength - 22; index >= 0; index -= 1) {
-      if (tail.readUInt32LE(index) === EOCD_SIGNATURE && index + 22 + tail.readUInt16LE(index + 20) === tail.byteLength) { eocd = index; break }
+  try { return await inspectModJarHandle(handle) } finally { await handle.close() }
+}
+
+async function inspectModJarHandle(handle: Awaited<ReturnType<typeof open>>): Promise<JarMetadata> {
+  const stat = await handle.stat()
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size < 22 || stat.size > MAX_MOD_JAR_BYTES) throw new ServerModsError('INVALID_ARCHIVE', 'Upload a JAR archive no larger than 128 MiB.')
+  const tailSize = Math.min(stat.size, 65_557)
+  const tail = await readAt(handle, stat.size - tailSize, tailSize)
+  let eocd = -1
+  for (let index = tail.byteLength - 22; index >= 0; index -= 1) {
+    if (tail.readUInt32LE(index) === EOCD_SIGNATURE && index + 22 + tail.readUInt16LE(index + 20) === tail.byteLength) { eocd = index; break }
+  }
+  if (eocd < 0) throw new ServerModsError('INVALID_ARCHIVE', 'The upload is not a complete JAR/ZIP archive.')
+  const disk = tail.readUInt16LE(eocd + 4)
+  const directoryDisk = tail.readUInt16LE(eocd + 6)
+  const entriesOnDisk = tail.readUInt16LE(eocd + 8)
+  const entriesTotal = tail.readUInt16LE(eocd + 10)
+  const directorySize = tail.readUInt32LE(eocd + 12)
+  const directoryOffset = tail.readUInt32LE(eocd + 16)
+  const absoluteEocd = stat.size - tailSize + eocd
+  if (disk !== 0 || directoryDisk !== 0 || entriesOnDisk !== entriesTotal || entriesTotal === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff
+    || entriesTotal > MAX_ARCHIVE_ENTRIES || directorySize > MAX_CENTRAL_DIRECTORY_BYTES || directoryOffset + directorySize > absoluteEocd) {
+    throw new ServerModsError('INVALID_ARCHIVE', 'The JAR archive uses unsupported or oversized ZIP directory structures.')
+  }
+  const directory = await readAt(handle, directoryOffset, directorySize)
+  let offset = 0
+  const metadataEntries = new Map<string, { method: number; compressedSize: number; size: number; crc: number; localOffset: number }>()
+  for (let index = 0; index < entriesTotal; index += 1) {
+    if (offset + 46 > directory.byteLength) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR central directory is truncated.')
+    if (readExact(directory, offset, 4).readUInt32LE(0) !== CENTRAL_SIGNATURE) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR central directory is malformed.')
+    const flags = directory.readUInt16LE(offset + 8)
+    const method = directory.readUInt16LE(offset + 10)
+    const crc = directory.readUInt32LE(offset + 16)
+    const compressedSize = directory.readUInt32LE(offset + 20)
+    const size = directory.readUInt32LE(offset + 24)
+    const nameLength = directory.readUInt16LE(offset + 28)
+    const extraLength = directory.readUInt16LE(offset + 30)
+    const commentLength = directory.readUInt16LE(offset + 32)
+    const diskStart = directory.readUInt16LE(offset + 34)
+    const externalAttributes = directory.readUInt32LE(offset + 38)
+    const localOffset = directory.readUInt32LE(offset + 42)
+    const recordLength = 46 + nameLength + extraLength + commentLength
+    const rawName = readExact(directory, offset + 46, nameLength)
+    offset += recordLength
+    if (diskStart !== 0 || !zipPathSafe(rawName.toString(flags & 0x800 ? 'utf8' : 'latin1')) || flags & 1 || ![0, 8].includes(method)
+      || compressedSize === 0xffffffff || size === 0xffffffff || localOffset === 0xffffffff) {
+      throw new ServerModsError('INVALID_ARCHIVE', 'The JAR contains an unsafe, encrypted, multi-disk, or unsupported ZIP entry.')
     }
-    if (eocd < 0) throw new ServerModsError('INVALID_ARCHIVE', 'The upload is not a complete JAR/ZIP archive.')
-    const disk = tail.readUInt16LE(eocd + 4)
-    const directoryDisk = tail.readUInt16LE(eocd + 6)
-    const entriesOnDisk = tail.readUInt16LE(eocd + 8)
-    const entriesTotal = tail.readUInt16LE(eocd + 10)
-    const directorySize = tail.readUInt32LE(eocd + 12)
-    const directoryOffset = tail.readUInt32LE(eocd + 16)
-    const absoluteEocd = stat.size - tailSize + eocd
-    if (disk !== 0 || directoryDisk !== 0 || entriesOnDisk !== entriesTotal || entriesTotal === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff
-      || entriesTotal > MAX_ARCHIVE_ENTRIES || directorySize > MAX_CENTRAL_DIRECTORY_BYTES || directoryOffset + directorySize > absoluteEocd) {
-      throw new ServerModsError('INVALID_ARCHIVE', 'The JAR archive uses unsupported or oversized ZIP directory structures.')
+    const dataStart = localOffset + 30 + nameLength + extraLength
+    if (localOffset + 30 > directoryOffset || dataStart + compressedSize > directoryOffset) throw new ServerModsError('INVALID_ARCHIVE', 'A JAR entry points outside the archive data area.')
+    const unixMode = externalAttributes >>> 16
+    if ((unixMode & 0xf000) === 0xa000) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR contains a symbolic-link entry.')
+    const fileName = rawName.toString(flags & 0x800 ? 'utf8' : 'latin1')
+    if (['fabric.mod.json', 'plugin.yml', 'paper-plugin.yml', 'meta-inf/mods.toml', 'meta-inf/neoforge.mods.toml'].includes(fileName.toLowerCase())) {
+      if (metadataEntries.has(fileName) || size > MAX_METADATA_BYTES || compressedSize > MAX_METADATA_BYTES) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata is duplicated or exceeds the 64 KiB limit.')
+      metadataEntries.set(fileName, { method, compressedSize, size, crc, localOffset })
     }
-    const directory = await readAt(handle, directoryOffset, directorySize)
-    let offset = 0
-    const metadataEntries = new Map<string, { method: number; compressedSize: number; size: number; crc: number; localOffset: number }>()
-    for (let index = 0; index < entriesTotal; index += 1) {
-      if (offset + 46 > directory.byteLength) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR central directory is truncated.')
-      if (readExact(directory, offset, 4).readUInt32LE(0) !== CENTRAL_SIGNATURE) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR central directory is malformed.')
-      const flags = directory.readUInt16LE(offset + 8)
-      const method = directory.readUInt16LE(offset + 10)
-      const crc = directory.readUInt32LE(offset + 16)
-      const compressedSize = directory.readUInt32LE(offset + 20)
-      const size = directory.readUInt32LE(offset + 24)
-      const nameLength = directory.readUInt16LE(offset + 28)
-      const extraLength = directory.readUInt16LE(offset + 30)
-      const commentLength = directory.readUInt16LE(offset + 32)
-      const diskStart = directory.readUInt16LE(offset + 34)
-      const externalAttributes = directory.readUInt32LE(offset + 38)
-      const localOffset = directory.readUInt32LE(offset + 42)
-      const recordLength = 46 + nameLength + extraLength + commentLength
-      const rawName = readExact(directory, offset + 46, nameLength)
-      offset += recordLength
-      if (diskStart !== 0 || !zipPathSafe(rawName.toString(flags & 0x800 ? 'utf8' : 'latin1')) || flags & 1 || ![0, 8].includes(method)
-        || compressedSize === 0xffffffff || size === 0xffffffff || localOffset === 0xffffffff) {
-        throw new ServerModsError('INVALID_ARCHIVE', 'The JAR contains an unsafe, encrypted, multi-disk, or unsupported ZIP entry.')
-      }
-      const dataStart = localOffset + 30 + nameLength + extraLength
-      if (localOffset + 30 > directoryOffset || dataStart + compressedSize > directoryOffset) throw new ServerModsError('INVALID_ARCHIVE', 'A JAR entry points outside the archive data area.')
-      const unixMode = externalAttributes >>> 16
-      if ((unixMode & 0xf000) === 0xa000) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR contains a symbolic-link entry.')
-      const fileName = rawName.toString(flags & 0x800 ? 'utf8' : 'latin1')
-      if (['fabric.mod.json', 'plugin.yml', 'paper-plugin.yml', 'meta-inf/mods.toml', 'meta-inf/neoforge.mods.toml'].includes(fileName.toLowerCase())) {
-        if (metadataEntries.has(fileName) || size > MAX_METADATA_BYTES || compressedSize > MAX_METADATA_BYTES) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata is duplicated or exceeds the 64 KiB limit.')
-        metadataEntries.set(fileName, { method, compressedSize, size, crc, localOffset })
-      }
-    }
-    if (offset !== directory.byteLength) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR central directory length does not match its entries.')
-    const readMetadata = async (entry: NonNullable<ReturnType<typeof metadataEntries.get>>): Promise<Buffer> => {
-      const header = await readAt(handle, entry.localOffset, 30)
-      if (header.readUInt32LE(0) !== LOCAL_SIGNATURE) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata entry has an invalid local header.')
-      const nameLength = header.readUInt16LE(26)
-      const extraLength = header.readUInt16LE(28)
-      const start = entry.localOffset + 30 + nameLength + extraLength
-      if (start + entry.compressedSize > directoryOffset) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata entry points outside its file data area.')
-      const compressed = await readAt(handle, start, entry.compressedSize)
-      let output: Buffer
-      try {
-        output = entry.method === 0 ? compressed : inflateRawSync(compressed, { maxOutputLength: MAX_METADATA_BYTES })
-      } catch { throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata could not be safely decompressed.') }
-      if (output.byteLength !== entry.size || crc32(output) !== entry.crc) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata checksum or uncompressed size is invalid.')
-      return output
-    }
-    const fabric = metadataEntries.get('fabric.mod.json')
-    if (fabric) return parseFabricJson((await readMetadata(fabric)).toString('utf8'))
-    const paper = metadataEntries.get('paper-plugin.yml') ?? metadataEntries.get('plugin.yml')
-    if (paper) return parsePaperYaml((await readMetadata(paper)).toString('utf8'))
-    const forge = metadataEntries.get('META-INF/mods.toml') ?? metadataEntries.get('meta-inf/mods.toml')
-    if (forge) return parseForgeToml((await readMetadata(forge)).toString('utf8'), 'forge')
-    const neoforge = metadataEntries.get('META-INF/neoforge.mods.toml') ?? metadataEntries.get('meta-inf/neoforge.mods.toml')
-    if (neoforge) return parseForgeToml((await readMetadata(neoforge)).toString('utf8'), 'neoforge')
-    return { metadataKind: 'unknown', metadataState: 'unknown', modId: null, name: null, artifactVersion: null, minecraftConstraint: null, loaderConstraint: null, dependencies: null }
-  } finally { await handle.close() }
+  }
+  if (offset !== directory.byteLength) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR central directory length does not match its entries.')
+  const readMetadata = async (entry: NonNullable<ReturnType<typeof metadataEntries.get>>): Promise<Buffer> => {
+    const header = await readAt(handle, entry.localOffset, 30)
+    if (header.readUInt32LE(0) !== LOCAL_SIGNATURE) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata entry has an invalid local header.')
+    const nameLength = header.readUInt16LE(26)
+    const extraLength = header.readUInt16LE(28)
+    const start = entry.localOffset + 30 + nameLength + extraLength
+    if (start + entry.compressedSize > directoryOffset) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata entry points outside its file data area.')
+    const compressed = await readAt(handle, start, entry.compressedSize)
+    let output: Buffer
+    try {
+      output = entry.method === 0 ? compressed : inflateRawSync(compressed, { maxOutputLength: MAX_METADATA_BYTES })
+    } catch { throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata could not be safely decompressed.') }
+    if (output.byteLength !== entry.size || crc32(output) !== entry.crc) throw new ServerModsError('INVALID_ARCHIVE', 'The JAR metadata checksum or uncompressed size is invalid.')
+    return output
+  }
+  const fabric = metadataEntries.get('fabric.mod.json')
+  if (fabric) return parseFabricJson((await readMetadata(fabric)).toString('utf8'))
+  const paper = metadataEntries.get('paper-plugin.yml') ?? metadataEntries.get('plugin.yml')
+  if (paper) return parsePaperYaml((await readMetadata(paper)).toString('utf8'))
+  const forge = metadataEntries.get('META-INF/mods.toml') ?? metadataEntries.get('meta-inf/mods.toml')
+  if (forge) return parseForgeToml((await readMetadata(forge)).toString('utf8'), 'forge')
+  const neoforge = metadataEntries.get('META-INF/neoforge.mods.toml') ?? metadataEntries.get('meta-inf/neoforge.mods.toml')
+  if (neoforge) return parseForgeToml((await readMetadata(neoforge)).toString('utf8'), 'neoforge')
+  return { metadataKind: 'unknown', metadataState: 'unknown', modId: null, name: null, artifactVersion: null, minecraftConstraint: null, loaderConstraint: null, dependencies: null }
 }
 
 export class ServerModsService {
@@ -315,6 +329,234 @@ export class ServerModsService {
       }
       void serverPath
     })
+  }
+
+  // Opaque preflight credentials bind the exact candidate bytes and existing inode
+  // to this server and authenticated actor. No uploaded drafts are retained.
+  private readonly uploadKey = randomBytes(32)
+
+  async reviewUpload(serverId: string, actorUserId: string, name: string, stream: NodeJS.ReadableStream, truncated: () => boolean, signal?: AbortSignal, finish?: () => Promise<void>): Promise<ServerJarUploadPreview> {
+    return this.withJarUpload(serverId, name, async (serverPath, loadPath, disabledPath) =>
+      this.withStagedJar(serverPath, stream, truncated, signal, finish, async (staged) => {
+        const review = await this.inspectUploadTarget(loadPath, disabledPath, name, staged.metadata.modId)
+        const token = this.uploadToken(serverId, actorUserId, name, staged.digest, review.target)
+        return { token, modId: staged.metadata.modId, conflict: review.target
+          ? { fileName: review.target.fileName, state: review.target.state } : null, modIdConflicts: review.modIdConflicts }
+      }))
+  }
+
+  async installReviewedUpload(serverId: string, actorUserId: string, name: string, stream: NodeJS.ReadableStream, truncated: () => boolean, decision: ServerJarUploadInstallQuery, signal?: AbortSignal, finish?: () => Promise<void>): Promise<{ installed: true; restartRequired: boolean }> {
+    const action = decision.decision === 'replace' ? 'mod-replaced' : 'mod-uploaded'
+    try {
+      return await this.withJarUpload(serverId, name, async (serverPath, loadPath, disabledPath, running) =>
+        this.withStagedJar(serverPath, stream, truncated, signal, finish, async (staged) => {
+          const { target, modIdConflicts } = await this.inspectUploadTarget(loadPath, disabledPath, name, staged.metadata.modId)
+          if (decision.decision === 'add' && target) throw new ServerModsError('MOD_DUPLICATE', 'A mod or plugin with that filename already exists.')
+          if ((decision.decision === 'replace' && !target) || this.uploadToken(serverId, actorUserId, name, staged.digest, target) !== decision.token) {
+            throw new ServerModsError('MOD_UPLOAD_CHANGED', 'The selected JAR or existing file changed. Review the upload again.')
+          }
+          if (modIdConflicts.length) throw new ServerModsError('MOD_ID_CONFLICT', 'Another JAR uses the same ID. No file was replaced.')
+          const directory = target?.path ?? loadPath
+          await mkdir(directory, { mode: 0o700, recursive: true })
+          await this.assertRealDirectory(directory)
+          const recoveryDirectory = target ? await this.privatePath(serverPath, 'mod-recovery', true) : null
+          // Repeat the filename scan immediately before publishing, not just during preview.
+          const current = await this.findUploadTarget(loadPath, disabledPath, name)
+          if (this.uploadToken(serverId, actorUserId, name, staged.digest, current) !== decision.token) {
+            throw new ServerModsError('MOD_UPLOAD_CHANGED', 'The selected JAR or existing file changed. Review the upload again.')
+          }
+          signal?.throwIfAborted()
+          const targetPath = join(directory, target?.storageName ?? name)
+          const recoverPath = recoveryDirectory && join(recoveryDirectory, `${randomUUID()}--${target!.fileName}.bak`)
+          let restartRequired = running
+          this.publishJar(staged.path, targetPath, staged.stat, target, recoverPath, () => {
+            this.db.transaction((tx) => {
+              const at = new Date(this.now()).toISOString()
+              tx.insert(localServerEvents).values({ serverId, actorUserId, action, outcome: 'success', occurredAt: at,
+                detail: JSON.stringify({ fileName: target?.fileName ?? name, state: target?.state ?? 'enabled',
+                  sizeBytes: staged.stat.size, sha256: staged.digest, metadataKind: staged.metadata.metadataKind, metadataState: staged.metadata.metadataState,
+                  ...(target ? { originalSizeBytes: target.stat.size } : {}) }) }).run()
+              if (running) tx.update(localServerRuntime).set({ restartRequired: true, updatedAt: at }).where(eq(localServerRuntime.serverId, serverId)).run()
+              restartRequired ||= tx.select({ restartRequired: localServerRuntime.restartRequired }).from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()?.restartRequired ?? false
+            })
+          })
+          return { installed: true, restartRequired }
+        }))
+    } catch (error) {
+      // The public API already preauthorizes administrators. Invalid server IDs
+      // or database failures must not hide the original error.
+      await this.audit(serverId, actorUserId, action, 'failure', { code: error instanceof ServerModsError ? error.code : 'MOD_OPERATION_FAILED' }).catch(() => undefined)
+      throw error
+    }
+  }
+
+  private publishJar(stagedPath: string, path: string, stagedStat: Stats, old: JarUploadTarget | null, recovery: string | null, record: () => void): void {
+    let saved = false
+    let published = false
+    const directory = resolve(path, '..')
+    try {
+      const staged = lstatSync(stagedPath)
+      if (!sameJar(stagedStat, staged) || staged.ctimeMs !== stagedStat.ctimeMs || staged.nlink !== 1) {
+        throw new ServerModsError('MOD_UPLOAD_CHANGED', 'The selected JAR or existing file changed. Review the upload again.')
+      }
+      if (old && recovery) {
+        const before = lstatSync(path)
+        if (!sameJar(old.stat, before) || old.stat.ctimeMs !== before.ctimeMs || before.nlink !== 1) {
+          throw new ServerModsError('MOD_UPLOAD_CHANGED', 'The selected JAR or existing file changed. Review the upload again.')
+        }
+        // Keep the previous inode at a private non-loadable name. Both operations
+        // require the same filesystem and fail closed before losing the old path.
+        linkSync(path, recovery)
+        saved = true
+        syncDirectory(resolve(recovery, '..'))
+        syncDirectory(resolve(recovery, '../..'))
+        const backup = lstatSync(recovery)
+        const current = lstatSync(path)
+        if (!sameJar(old.stat, backup) || !sameJar(old.stat, current) || current.nlink !== 2) {
+          throw new ServerModsError('MOD_UPLOAD_CHANGED', 'The selected JAR or existing file changed. Review the upload again.')
+        }
+        renameSync(stagedPath, path)
+      } else {
+        try { linkSync(stagedPath, path) } catch (error) {
+          if (isNodeError(error) && error.code === 'EEXIST') throw new ServerModsError('MOD_DUPLICATE', 'A mod or plugin with that filename already exists.')
+          throw error
+        }
+      }
+      published = true
+      syncDirectory(directory)
+      record()
+    } catch (error) {
+      if (published) {
+        try {
+          if (!sameJar(stagedStat, lstatSync(path))) throw new Error('Published JAR changed.')
+          if (saved && recovery) {
+            renameSync(recovery, path)
+            saved = false
+          } else unlinkSync(path)
+          syncDirectory(directory)
+        } catch {
+          // Deliberately retain any old bytes under mod-recovery. Never erase a
+          // concurrent third-party update just to put our old inode back.
+          throw new ServerModsError('MOD_ROLLBACK_REQUIRED', saved ? 'The replacement could not be rolled back automatically. The previous JAR was kept in recovery storage.'
+            : 'The installation could not be rolled back automatically. Refresh the JAR inventory before retrying.')
+        }
+      }
+      if (saved && recovery) {
+        try { unlinkSync(recovery) } catch { /* Leave a recoverable original. */ }
+      }
+      throw error
+    }
+    if (saved && recovery) {
+      try { unlinkSync(recovery) } catch { /* The new JAR is committed; retain the old copy on cleanup failure. */ }
+    }
+  }
+
+  private async withJarUpload<T>(serverId: string, name: string, perform: (serverPath: string, loadPath: string, disabledPath: string, running: boolean) => Promise<T>): Promise<T> {
+    if (!safeJarName(name)) throw new ServerModsError('INVALID_FILENAME', 'Choose a JAR file with a simple filename (letters, numbers, spaces, dot, underscore, plus or hyphen).')
+    return this.processes.withServerFileMutation(serverId, async (running) => {
+      const server = this.serverRow(serverId)
+      const software = server.loader ?? server.software
+      const loader = software === 'paper' ? 'plugins' : ['fabric', 'forge', 'neoforge'].includes(software) ? 'mods' : null
+      if (!loader) throw new ServerModsError('MODS_UNSUPPORTED', 'File management supports Fabric, Forge and NeoForge mods, plus Paper plugins.')
+      if (server.source !== 'created' || !server.managed) throw new ServerModsError('SERVER_NOT_PANEL_MANAGED', 'Imported server folders are read only.')
+      const serverPath = await this.serverPath(server)
+      return perform(serverPath, await this.loadPath(serverPath, loader, false),
+        await this.privatePath(serverPath, join('disabled-mods', software), false), running)
+    })
+  }
+
+  private async withStagedJar<T>(serverPath: string, stream: NodeJS.ReadableStream, truncated: () => boolean, signal: AbortSignal | undefined, finish: (() => Promise<void>) | undefined,
+    work: (staged: { path: string; digest: string; metadata: JarMetadata; stat: Stats }) => Promise<T>): Promise<T> {
+    const temp = await this.privatePath(serverPath, 'mod-upload', true)
+    const path = join(temp, `${randomUUID()}.part`)
+    const hash = createHash('sha256')
+    let size = 0
+    const handle = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW, 0o600)
+    const created = await handle.stat()
+    const writer = new Writable({ write(chunk: Buffer, _encoding, callback) {
+      size += chunk.byteLength
+      if (size > MAX_MOD_JAR_BYTES) { callback(new ServerModsError('MOD_TOO_LARGE', 'A mod or plugin JAR may not exceed 128 MiB.')); return }
+      hash.update(chunk)
+      void (async () => {
+        for (let offset = 0; offset < chunk.length;) {
+          const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset)
+          if (bytesWritten <= 0) throw new Error('The staged JAR could not be written.')
+          offset += bytesWritten
+        }
+      })().then(() => callback(), (error: Error) => callback(error))
+    } })
+    try {
+      await pipeline(stream, writer, { signal })
+      if (truncated()) throw new ServerModsError('MOD_TOO_LARGE', 'The upload exceeded the 128 MiB limit.')
+      await finish?.()
+      if (!size) throw new ServerModsError('INVALID_ARCHIVE', 'The uploaded JAR is empty.')
+      signal?.throwIfAborted()
+      const stat = await handle.stat()
+      const metadata = await inspectModJarHandle(handle)
+      const digest = hash.digest('hex')
+      const diskHash = createHash('sha256')
+      const buffer = Buffer.alloc(Math.min(size, 1024 * 1024))
+      for (let position = 0; position < size;) {
+        signal?.throwIfAborted()
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position)
+        if (!bytesRead) throw new ServerModsError('UNSAFE_FILE', 'The staged upload is not a regular file.')
+        diskHash.update(buffer.subarray(0, bytesRead))
+        position += bytesRead
+      }
+      const checked = await handle.stat()
+      if (!sameJar(stat, checked) || stat.ctimeMs !== checked.ctimeMs || checked.nlink !== 1 || checked.size !== size || diskHash.digest('hex') !== digest) {
+        throw new ServerModsError('UNSAFE_FILE', 'The staged upload is not a regular file.')
+      }
+      await handle.sync()
+      return await work({ path, digest, metadata, stat })
+    } finally {
+      await handle.close().catch(() => undefined)
+      try {
+        const current = lstatSync(path)
+        if (current.dev === created.dev && current.ino === created.ino) unlinkSync(path)
+      } catch { /* Already moved, or cleanup must not hide the operation result. */ }
+    }
+  }
+
+  private async findUploadTarget(active: string, disabled: string, name: string): Promise<JarUploadTarget | null> {
+    const matches: JarUploadTarget[] = []
+    for (const [path, state] of [[active, 'enabled'], [disabled, 'disabled']] as const) {
+      for (const storageName of await this.listLoadNames(path)) {
+        const fileName = state === 'enabled' ? storageName : storageName.replace(/^disabled-[a-f0-9]{8}--/i, '')
+        if (fileName.toLowerCase() !== name.toLowerCase()) continue
+        const stat = await lstat(join(path, storageName)).catch(() => null)
+        if (!stat?.isFile() || stat.nlink !== 1 || stat.size > MAX_MOD_JAR_BYTES
+          || (state === 'disabled' && storageName !== this.disabledName(fileName))) {
+          throw new ServerModsError('UNSAFE_FILE', 'The existing JAR cannot be safely replaced.')
+        }
+        matches.push({ path, storageName, fileName, state, stat })
+      }
+    }
+    if (matches.length > 1) throw new ServerModsError('MOD_AMBIGUOUS_CONFLICT', 'More than one existing JAR matches this filename. Resolve the names before uploading.')
+    return matches[0] ?? null
+  }
+
+  private async inspectUploadTarget(active: string, disabled: string, name: string, modId: string | null) {
+    const target = await this.findUploadTarget(active, disabled, name)
+    const modIdConflicts: ServerJarUploadPreview['modIdConflicts'] = []
+    if (modId !== null) {
+      for (const [path, state] of [[active, 'enabled'], [disabled, 'disabled']] as const) {
+        const inventory = await this.readJarDirectory(path, state, '', state === 'disabled')
+        if (inventory.truncated) throw new ServerModsError('MOD_DIRECTORY_LIMIT', 'The mod directory has too many entries to mutate safely.')
+        for (const entry of inventory.items) {
+          if (entry.fileName.toLowerCase() !== name.toLowerCase() && entry.modId?.toLowerCase() === modId.toLowerCase()) {
+            modIdConflicts.push({ fileName: entry.fileName, state })
+          }
+        }
+      }
+    }
+    return { target, modIdConflicts }
+  }
+
+  private uploadToken(serverId: string, actorUserId: string, name: string, digest: string, target: JarUploadTarget | null): string {
+    return createHmac('sha256', this.uploadKey).update(JSON.stringify([serverId, actorUserId, name, digest, target && [
+      target.path, target.storageName, target.state, target.stat.dev, target.stat.ino, target.stat.size, target.stat.mtimeMs, target.stat.ctimeMs,
+    ]])).digest('hex')
   }
 
   async setEnabled(serverId: string, actorUserId: string, fileName: string, enabled: boolean): Promise<ServerModsInventory> {
@@ -432,7 +674,6 @@ export class ServerModsService {
   private async assertRealDirectory(path: string): Promise<void> {
     const stat = await lstat(path)
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ServerModsError('UNSAFE_DIRECTORY', 'A mod storage folder is not a safe directory.')
-    await chmod(path, 0o700)
     if (await realpath(path) !== resolve(path)) throw new ServerModsError('UNSAFE_DIRECTORY', 'A mod storage folder resolved through a symbolic link.')
   }
 
@@ -457,7 +698,7 @@ export class ServerModsService {
       if (!safeJarName(fileName)) continue
       const filePath = join(path, storedName)
       const fileStat = await lstat(filePath)
-      if (!fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.size > MAX_MOD_JAR_BYTES) continue
+      if (!fileStat.isFile() || fileStat.nlink !== 1 || fileStat.isSymbolicLink() || fileStat.size > MAX_MOD_JAR_BYTES) continue
       let metadata: JarMetadata
       try { metadata = await inspectModJar(filePath) } catch {
         metadata = { metadataKind: 'unknown', metadataState: 'unknown', modId: null, name: null, artifactVersion: null, minecraftConstraint: null, loaderConstraint: null, dependencies: null }
@@ -472,6 +713,7 @@ export class ServerModsService {
   private async listLoadNames(path: string): Promise<string[]> {
     const names: string[] = []
     try {
+      await this.assertRealDirectory(path)
       for await (const entry of await opendir(path)) {
         if (names.length >= MAX_DIRECTORY_ENTRIES) throw new ServerModsError('MOD_DIRECTORY_LIMIT', 'The mod directory has too many entries to mutate safely.')
         names.push(entry.name)
@@ -495,7 +737,7 @@ export class ServerModsService {
     const source = join(sourceDirectory, sourceName)
     const target = join(targetDirectory, targetName)
     const before = await lstat(source).catch(() => null)
-    if (!before?.isFile() || before.isSymbolicLink() || before.size > MAX_MOD_JAR_BYTES) throw new ServerModsError('MOD_NOT_FOUND', 'The selected mod or plugin file is missing or unsafe.')
+    if (!before?.isFile() || before.nlink !== 1 || before.isSymbolicLink() || before.size > MAX_MOD_JAR_BYTES) throw new ServerModsError('MOD_NOT_FOUND', 'The selected mod or plugin file is missing or unsafe.')
     await link(source, target).catch((error: unknown) => {
       if (isNodeError(error) && error.code === 'EEXIST') throw new ServerModsError('MOD_DUPLICATE', 'A file with the target name already exists.')
       throw error

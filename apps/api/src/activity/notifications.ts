@@ -52,12 +52,21 @@ export class NotificationService {
     return { items, unreadCount: items.filter((item) => item.readAt === null).length }
   }
 
+  markAllRead(userId: string, role: UserRole, access?: ActivityAccessScope): NotificationsResponse {
+    const { items } = this.list(userId, role, access)
+    const readAt = new Date(this.now()).toISOString()
+    const rows = items.filter(item => item.readAt === null).map(({ eventId }) => ({ userId, eventId, readAt }))
+    // One atomic insert; never acknowledge another account's or an inaccessible server's alerts.
+    if (rows.length) this.db.insert(userNotificationReads).values(rows).onConflictDoNothing().run()
+    return this.list(userId, role, access)
+  }
+
   markRead(userId: string, role: UserRole, eventId: string, access?: ActivityAccessScope): NotificationsResponse {
     if (!this.list(userId, role, access).items.some((item) => item.eventId === eventId)) {
       throw new NotificationError('NOTIFICATION_NOT_FOUND', 'This notification is not available in your local workspace view.')
     }
     this.db.insert(userNotificationReads).values({ userId, eventId, readAt: new Date(this.now()).toISOString() })
-      .onConflictDoUpdate({ target: [userNotificationReads.userId, userNotificationReads.eventId], set: { readAt: new Date(this.now()).toISOString() } }).run()
+      .onConflictDoNothing().run()
     return this.list(userId, role, access)
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile, utimes } from 'node:fs/promises'
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, symlink, writeFile, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -325,6 +325,47 @@ describe('managed server backup and restore', () => {
     expect(snapshots.map((row) => row.kind).sort()).toEqual(['manual', 'pre-restore'])
     expect(opened.db.select().from(localServerBackupRestores).where(eq(localServerBackupRestores.id, result.restoreId)).get()?.status).toBe('completed')
     expect(opened.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()?.restartRequired).toBe(false)
+  })
+
+  it('refuses a remote full restore when links or excluded credentials are missing from the safety archive', async () => {
+    const backup = await service.create(serverId, actorId)
+    await expect(service.restore(serverId,actorId,backup.id,'RESTORE Managed Fixture',undefined,true))
+      .rejects.toMatchObject({code:'RESTORE_SAFETY_INCOMPLETE'})
+    expect(await readFile(join(serverDirectory,'.env'),'utf8')).toContain('SHOULD_NOT_BE_ARCHIVED')
+    expect(opened.db.select().from(localServerBackupRestores).all()).toHaveLength(0)
+  })
+
+  it('preserves an unexpected live tree while the original is parked, and recovers after explicit operator review', async () => {
+    const backup=await service.create(serverId,actorId)
+    const faulty = new ServerBackupService(opened.db,servers,processes,now,{beforeInstall:async()=>{
+      await mkdir(serverDirectory)
+      await writeFile(join(serverDirectory,'operator-note.txt'),'must not replace')
+      await writeFile(join(serverDirectory,'server.properties'),'server-port=25565\n')
+    }})
+    await expect(faulty.restore(serverId,actorId,backup.id,'RESTORE Managed Fixture')).rejects.toMatchObject({code:'RESTORE_ROLLBACK_FAILED'})
+    const intent=opened.db.select().from(localServerBackupRestores).get()!
+    await service.prepare()
+    expect(await readFile(join(serverDirectory,'operator-note.txt'),'utf8')).toBe('must not replace')
+    expect(await readFile(join(servers.managedRoot,intent.rollbackName,'.env'),'utf8')).toContain('SHOULD_NOT_BE_ARCHIVED')
+    await expect(processes.start(serverId,actorId)).rejects.toMatchObject({code:'SERVER_RESTORE_RECOVERY_REQUIRED'})
+    await rename(serverDirectory,join(temp,'operator-preserved'))
+    await service.prepare()
+    expect(await readFile(join(serverDirectory,'.env'),'utf8')).toContain('SHOULD_NOT_BE_ARCHIVED')
+    expect(opened.db.select().from(localServerBackupRestores).get()?.status).toBe('rolled-back')
+    expect(await readFile(join(temp,'operator-preserved','operator-note.txt'),'utf8')).toBe('must not replace')
+  })
+
+  it('reports bytes written to the verified staging tree and retains live-only data omitted by policy on a local restore',async()=>{
+    const backup=await service.create(serverId,actorId)
+    const progress:number[]=[]
+    await service.restore(serverId,actorId,backup.id,'RESTORE Managed Fixture',bytes=>progress.push(bytes))
+    expect(progress.at(-1)).toBe(backup.totalFileBytes)
+    expect(progress).toEqual([...progress].sort((a,b)=>a-b))
+    const row=opened.db.select().from(localServerBackupRestores).get()!
+    const keep=join(servers.managedRoot,row.rollbackName+'.retained')
+    expect(await readFile(join(keep,'.env'),'utf8')).toContain('SHOULD_NOT_BE_ARCHIVED')
+    await service.prepare()
+    expect(await readFile(join(keep,'.env'),'utf8')).toContain('SHOULD_NOT_BE_ARCHIVED')
   })
 
   it('rejects checksum mismatch before restore changes the live tree', async () => {

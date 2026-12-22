@@ -1,0 +1,20 @@
+
+[data-guide-layer] {display:contents}
+.guided-invite { display:flex; align-items:center; gap:10px; padding:9px 13px; margin:0 0 13px; border:1px solid var(--accent-border); border-radius:var(--radius-control); background:var(--surface); color:var(--text); min-width:0 }
+.guided-invite>svg,.guided-kicker>svg { flex:none;color:var(--accent) }
+.guided-invite strong,.guided-invite small { display:block }
+.guided-invite strong { font-size:12px }.guided-invite small { font-size:11px;color:var(--text-secondary) }
+.guided-invite-actions { display:flex;flex-wrap:wrap;gap:4px;margin-left:auto; }
+.wizard-dialog>.guided-invite { margin:0 12px 6px; flex:none }
+.guided-mask {position:fixed;inset:0;z-index:220;overflow:hidden;isolation:isolate}
+.guided-ring {position:fixed;border:2px solid var(--accent-focus);border-radius:8px;box-shadow:0 0 0 200vmax rgb(0 0 0 / 54%);pointer-events:none}
+.guided-waiting {background:rgb(0 0 0 / 54%)}
+.guided-dialog {position:fixed;max-width:calc(100vw - 20px);width:326px;max-height:calc(100dvh - 20px);overflow:auto;border:1px solid var(--accent-border);border-radius:var(--radius-card);padding:15px;background:var(--surface);color:var(--text);box-shadow:var(--shadow-modal);outline:none}
+.guided-kicker,.guided-controls,.guided-controls>div {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.guided-kicker {font-size:11px;color:var(--text-secondary)}.guided-kicker>span {margin-left:auto;font-variant-numeric:tabular-nums}
+.guided-dialog h2 {margin:9px 0 5px;font-size:17px}.guided-dialog p {margin:0 0 13px;color:var(--text-secondary);font-size:13px;line-height:1.45}
+.guided-controls {justify-content:space-between}.guided-settings {display:grid;gap:8px;padding:14px}.guided-settings-row {display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line-quiet);padding:7px 0}
+.guided-settings-row strong,.guided-settings-row small {display:block}.guided-settings-row small {color:var(--text-secondary)}
+.guided-settings .guided-reset {justify-self:start}
+[data-guide-target] { scroll-margin-block:65px 10px }
+@media(max-width:520px){.guided-invite{flex-wrap:wrap}.guided-invite>div:not(.guided-invite-actions){flex:1;min-width:0}.guided-invite-actions{margin-left:0}.guided-controls .button {padding-inline:7px}}

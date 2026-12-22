@@ -1,15 +1,24 @@
+import { fsop } from './world-fs.js'
+import { parseJavaProperties } from './java-properties.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { chmod, lstat, mkdir, open, opendir, realpath, rename, rm, rmdir, statfs, utimes } from 'node:fs/promises'
+import { realpath, statfs } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, opendir, rename, rm, rmdir, utimes } from './scoped-filesystem.js'
 import type { FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { backupSettingsSchema, DEFAULT_BACKUP_SETTINGS } from '@mmsmanager/shared'
 import type { BackupSettings } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
-import { backupDeletions, serverBackupPolicies, backupSettings as backupSettingsTable, localServerBackupRestores, localServerBackups, localServerEvents, localServerRuntime, localServerWorldOperations, localServers, users } from '../db/schema.js'
+import { backupDeletions, serverBackupPolicies, backupSettings as backupSettingsTable, localServerBackupRestores, localServerBackups, localServerEvents, localServerRuntime, localServerWorldOperations, worldTrash, localServers, users } from '../db/schema.js'
 import type { ServerProcessManager } from './processes.js'
 import type { ServerRegistry } from './registry.js'
+
+export function validateBackupDeletion(serverId: string, backupId: string, confirmation: string): void {
+  if (confirmation !== `DELETE ${backupId}`) throw new ServerBackupError('BACKUP_DELETE_CONFIRMATION_FAILED', 'Confirm the selected backup before deleting it.')
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(serverId)
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(backupId)) throw new ServerBackupError('BACKUP_UNSAFE', 'Invalid backup identifier.')
+}
 
 const ARCHIVE_MAGIC = Buffer.from('MMSBACK1')
 const ARCHIVE_END = Buffer.from('MMSBEND1')
@@ -52,7 +61,9 @@ type ScannedEntry = ManifestEntry & { dev: number; ino: number; nlink: number; c
 type DirectoryIdentity = { path: string; dev: number; ino: number; mtimeMs: number; ctimeMs: number }
 type ServerRow = typeof localServers.$inferSelect
 type BackupRow = typeof localServerBackups.$inferSelect
+type RestoreRow = typeof localServerBackupRestores.$inferSelect
 type ServiceHooks = {
+  restorePhase?: (point:'staging'|'parked'|'installed'|'committed') => void | Promise<void>
   beforeInstall?: () => void | Promise<void>
   operationClock?: () => number
   availableBytes?: (path: string) => Promise<number>
@@ -86,7 +97,7 @@ export class BackupUnchanged extends Error {
 function exclusion(path: string): ExclusionReason | null {
   const parts = path.split('/')
   if (parts.length === 1 && /^\.mmsmanager-software-stage-[0-9a-f-]{36}$/i.test(parts[0]!)) return 'private-system-data'
-  if (parts[0] === '.mmsmanager' && parts[1] === 'software-rollback') return 'private-system-data'
+  if (parts[0] === '.mmsmanager' && ['software-rollback', 'world-trash'].includes(parts[1] ?? '')) return 'private-system-data'
   if (parts.some((part) => PRIVATE_SEGMENTS.has(part))) return 'private-system-data'
   const name = (parts.at(-1) ?? '').toLowerCase()
   if (/^mmsmanager\.sqlite(?:-(?:wal|shm))?$/.test(name)) return 'private-system-data'
@@ -157,6 +168,7 @@ function entryHeader(entry: ManifestEntry): Buffer {
   return Buffer.concat([header, pathBytes])
 }
 
+const unsafeRestoreOmissions=(m:BackupManifest,softwareScope=false)=>m.excludedPathsTruncated || m.excludedCount!==m.excluded.length || m.excluded.some(e=>!(e.reason==='private-system-data' && (e.path==='.mmsmanager/world-trash'||softwareScope&&e.path==='.mmsmanager/software-rollback')))
 export class ServerBackupService {
   private readonly backupRoot: string
   private readonly now: () => number
@@ -247,9 +259,7 @@ export class ServerBackupService {
   }
 
   async deleteBackup(serverId: string, backupId: string, actorUserId: string, confirmation: string) {
-    if (confirmation !== `DELETE ${backupId}`) throw new ServerBackupError('BACKUP_DELETE_CONFIRMATION_FAILED', 'Confirm the selected backup before deleting it.')
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(serverId)
-      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(backupId)) throw new ServerBackupError('BACKUP_UNSAFE', 'Invalid backup identifier.')
+    validateBackupDeletion(serverId, backupId, confirmation)
     const server = this.serverRow(serverId)
     const existing = this.db.select().from(localServerBackups).where(and(eq(localServerBackups.id, backupId), eq(localServerBackups.serverId, serverId))).get()
     if (!existing) {
@@ -269,7 +279,7 @@ export class ServerBackupService {
           .where(sql`${localServerBackupRestores.backupId} = ${backupId} OR ${localServerBackupRestores.safetyBackupId} = ${backupId}`).get()
         const worldReference = this.db.select({ id: localServerWorldOperations.id }).from(localServerWorldOperations)
           .where(eq(localServerWorldOperations.safetyBackupId, backupId)).get()
-        if (reference || worldReference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is retained by a recovery record and cannot be deleted safely.')
+        if (reference || worldReference || this.db.select({ id: worldTrash.id }).from(worldTrash).where(eq(worldTrash.safetyBackupId, backupId)).get()) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'This backup is retained by a recovery record and cannot be deleted safely.')
         this.requireNoSoftwareReference(serverId, backupId)
         const at = new Date(this.now()).toISOString()
         this.db.insert(backupDeletions).values({ backupId, serverId, actorUserId, createdAt: at }).onConflictDoNothing().run()
@@ -314,6 +324,26 @@ export class ServerBackupService {
     return snapshot.id
   }
 
+  async verifyRecoveryArchiveLocked(server:string,id:string){
+    const row=this.backupRow(server,id)
+    await this.verifyBackup(row,null)
+  }
+  async verifiedServerRemovalManifest(server:string,id:string){
+    const row=this.backupRow(server,id)
+    if(row.kind!=='pre-restore'||row.origin!=='system')throw new ServerBackupError('SAFETY_BACKUP_REQUIRED','A complete system safety snapshot is required.')
+    const {manifest}=await this.verifyBackup(row,null)
+    if(!manifest.userExclusions||manifest.userExclusions.length||manifest.excludedPathsTruncated||manifest.excludedCount!==manifest.excluded.length||manifest.excluded.some(e=>!(e.path==='.mmsmanager'||e.path.startsWith('.mmsmanager/'))))
+      throw new ServerBackupError('SAFETY_BACKUP_INCOMPLETE','The snapshot omitted data outside the retained panel journal directory.')
+    return manifest
+  }
+
+  async requireCoreDisjoint(serverId:string,backupId:string,jarName:string|null){
+    const row=this.backupRow(serverId,backupId), {manifest}=await this.verifyBackup(row,null)
+    const paths=new Set(['libraries','versions','server.jar','start.sh',...(jarName?[jarName]:[])].map(v=>v.toLowerCase()))
+    const reserved=(p:string)=>paths.has(p.split('/')[0]!.toLowerCase())
+    if((await this.worldCandidates(await this.safeServerDirectory(serverId))).some(reserved)||manifest.worldPaths.some(reserved)||manifest.entries.some(e=>reserved(e.path)&&/(?:^|\/)level\.dat(?:_old)?$/i.test(e.path)))
+      throw new ServerBackupError('SOFTWARE_WORLD_OVERLAP','A registered or detected world overlaps a server core path.')
+  }
   async verifyWorldSafetyLocked(serverId: string, backupId: string, worldPath: string): Promise<BackupManifest> {
     const row = this.backupRow(serverId, backupId)
     if (row.kind !== 'pre-restore' || row.origin !== 'system') throw new ServerBackupError('WORLD_SAFETY_INVALID', 'A system safety snapshot is required.')
@@ -349,7 +379,7 @@ export class ServerBackupService {
       .where(sql`${localServerBackupRestores.backupId} = ${backupId} OR ${localServerBackupRestores.safetyBackupId} = ${backupId}`).get()
     const worldReference = this.db.select({ id: localServerWorldOperations.id }).from(localServerWorldOperations)
       .where(eq(localServerWorldOperations.safetyBackupId, backupId)).get()
-    if (reference || worldReference) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'A recovery record still references this backup.')
+    if (reference || worldReference || this.db.select({ id: worldTrash.id }).from(worldTrash).where(eq(worldTrash.safetyBackupId, backupId)).get()) throw new ServerBackupError('BACKUP_DELETE_CONFLICT', 'A recovery record still references this backup.')
     this.requireNoSoftwareReference(serverId, backupId)
     const root = resolve(this.backupRoot)
     const rootStat = await lstat(root)
@@ -455,7 +485,7 @@ export class ServerBackupService {
     })
   }
 
-  async preview(serverId: string, backupId: string) {
+  async preview(serverId: string, backupId: string, requireComplete=false,softwareScope=false) {
     const server = this.serverRow(serverId)
     this.requireManaged(server)
     const row = this.backupRow(serverId, backupId)
@@ -474,12 +504,13 @@ export class ServerBackupService {
     try {
       const { manifest } = await this.verifyBackup(row, null)
       const status = this.runtimeStatus(serverId)
+      const omitted=requireComplete && unsafeRestoreOmissions(manifest,softwareScope)
       return {
         ...base,
         integrityValid: true,
         serverStopped: status === 'stopped',
-        canRestore: status === 'stopped' && !this.hasUnresolvedRestore(serverId) && !manifest.userExclusions?.length,
-        issue: manifest.userExclusions?.length ? 'Full restore is blocked because this snapshot excludes user data.' : status === 'stopped' ? null : `Restore is available only while stopped. Current state: ${status}.`,
+        canRestore: !omitted && status === 'stopped' && !this.hasUnresolvedRestore(serverId) && !manifest.userExclusions?.length,
+        issue: omitted ? 'The snapshot omitted linked, private or unsafe data. Full restore is blocked.' : manifest.userExclusions?.length ? 'Full restore is blocked because this snapshot excludes user data.' : status === 'stopped' ? null : `Restore is available only while stopped. Current state: ${status}.`,
         entries: manifest.entries.slice(0, 100).map(({ path, kind, sizeBytes, sha256 }) => ({ path, kind, sizeBytes, sha256 })),
         entriesTruncated: manifest.entries.length > 100,
         excludedPaths: manifest.excluded.slice(0, 50),
@@ -539,8 +570,11 @@ export class ServerBackupService {
       && archive?.isFile() && !archive.isSymbolicLink() && archive.nlink === 1 && (archive.mode & 0o077) === 0 && archive.size === row.archiveSizeBytes)
   }
 
-  async restore(serverId: string, actorUserId: string, backupId: string, confirmation: string) {
+  async restore(serverId: string, actorUserId: string, backupId: string, confirmation: string, onProgress?: (bytes:number)=>void, requireComplete = false) {
     return this.processes.withStoppedServerOperation(serverId, async () => {
+      if (this.db.select({id:worldTrash.id}).from(worldTrash).where(and(eq(worldTrash.serverId,serverId),eq(worldTrash.phase,'available'))).get()) {
+        throw new ServerBackupError('SERVER_WORLD_TRASH_NOT_EMPTY', 'Restore or permanently delete the worlds in trash before replacing the server directory.')
+      }
       const settings = await this.getSettings()
       const operationDeadline = this.deadline(settings)
       const server = await this.safeServerDirectory(serverId)
@@ -551,41 +585,54 @@ export class ServerBackupService {
       const { manifest } = await this.verifyBackup(selected, null, operationDeadline)
       if (manifest.userExclusions?.length) throw new ServerBackupError('RESTORE_EXCLUSIONS_CONFLICT', 'Full restore is blocked because this snapshot excludes user data.')
       const safety = await this.createSnapshot(server, actorUserId, 'pre-restore', 'system', { settings, deadline: operationDeadline })
+      const safetyManifest = (await this.verifyBackup(this.backupRow(serverId,safety.id),null,operationDeadline)).manifest
+      if (requireComplete && (unsafeRestoreOmissions(safetyManifest) || unsafeRestoreOmissions(manifest))) {
+        throw new ServerBackupError('RESTORE_SAFETY_INCOMPLETE','Remote restore requires complete game data; an excluded, linked or unsafe entry needs operator review.')
+      }
       const restoreId = randomUUID()
       const stageName = `.mmsmanager-restore-${restoreId}.stage`
       const rollbackName = `.mmsmanager-restore-${restoreId}.rollback`
       const stagePath = join(this.servers.managedRoot, stageName)
       const rollbackPath = join(this.servers.managedRoot, rollbackName)
       const startedAt = new Date(this.now()).toISOString()
-      this.db.insert(localServerBackupRestores).values({
+      const row: RestoreRow = {
+        rootIdentity: server.rootDevice+':'+server.rootInode, originalIdentity: server.rootDevice+':'+server.serverInode, stagedIdentity: null,
         id: restoreId, serverId, backupId, safetyBackupId: safety.id, actorUserId, startedAt, completedAt: null,
         status: 'prepared', stagingName: stageName, rollbackName, errorCode: null,
-      }).run()
-      let currentMoved = false
+      }
+      this.db.insert(localServerBackupRestores).values(row).run()
+      const move = (from:string,to:string,identity:string) => this.moveRestoreDirectory(server.root,row.rootIdentity!,from,to,identity)
       try {
-        const extracted = await this.verifyBackup(selected, stagePath, operationDeadline)
+        const extracted = await this.verifyBackup(selected, stagePath, operationDeadline, onProgress, async identity=>{
+          this.db.update(localServerBackupRestores).set({stagedIdentity:identity}).where(eq(localServerBackupRestores.id,row.id)).run()
+          row.stagedIdentity=identity
+          await this.hooks.restorePhase?.('staging')
+        })
         if (extracted.manifest.archiveSha256 !== manifest.archiveSha256) throw new ServerBackupError('BACKUP_CHECKSUM_FAILED', 'The selected archive changed before restore.')
         await this.assertSameServerDirectory(server)
         await this.ensureSiblingPathAvailable(rollbackPath)
         const stagedRoot = await lstat(stagePath)
         if (!stagedRoot.isDirectory() || stagedRoot.isSymbolicLink() || await realpath(stagePath) !== stagePath) throw new ServerBackupError('RESTORE_STAGE_UNSAFE', 'The restored server staging directory changed before installation.')
-        await rename(server.directory, rollbackPath)
-        currentMoved = true
+        if (!row.stagedIdentity || row.stagedIdentity !== stagedRoot.dev+':'+stagedRoot.ino) throw new ServerBackupError('RESTORE_STAGE_UNSAFE','Staging identity changed.')
+        await this.verifyRestoreTree(server.root,row,stageName,row.stagedIdentity,manifest)
+        await move(basename(server.directory),rollbackName,row.originalIdentity!)
+        await this.hooks.restorePhase?.('parked')
         await this.hooks.beforeInstall?.()
-        await rename(stagePath, server.directory)
-        const installedStat = await lstat(server.directory)
-        if (!installedStat.isDirectory() || installedStat.isSymbolicLink() || installedStat.dev !== stagedRoot.dev || installedStat.ino !== stagedRoot.ino || await realpath(server.directory) !== server.directory) {
-          throw new ServerBackupError('RESTORE_INSTALL_FAILED', 'The restored server directory did not pass its post-install identity check.')
-        }
+        await move(stageName,basename(server.directory),row.stagedIdentity)
+        await this.hooks.restorePhase?.('installed')
+        await this.verifyRestoreTree(server.root,row,basename(server.directory),row.stagedIdentity,manifest)
         const completedAt = new Date(this.now()).toISOString()
         this.db.transaction((tx) => {
           tx.update(localServerRuntime).set({ restartRequired: false, updatedAt: completedAt }).where(eq(localServerRuntime.serverId, serverId)).run()
           tx.update(localServerBackupRestores).set({ status: 'completed', completedAt, errorCode: null }).where(eq(localServerBackupRestores.id, restoreId)).run()
           tx.insert(localServerEvents).values({ serverId, actorUserId, action: 'server-backup-restore', outcome: 'success', occurredAt: completedAt, detail: JSON.stringify({ backupId, safetyBackupId: safety.id, restoreId, fileCount: manifest.fileCount, totalFileBytes: manifest.totalFileBytes }) }).run()
         })
+        // Once the transaction commits an interruption must never return the previous game to service.
         let rollbackCleanupPending = false
-        try { await this.removeOwnedTree(rollbackPath, this.servers.managedRoot) }
-        catch { rollbackCleanupPending = true }
+        try {
+          await this.hooks.restorePhase?.('committed')
+          await this.finishCommittedRestore(row,safetyManifest)
+        } catch { rollbackCleanupPending = true }
         return {
           ok: true as const, restoreId, backupId, safetyBackupId: safety.id, restoredFileCount: manifest.fileCount,
           restoredDirectoryCount: manifest.entryCount - manifest.fileCount, restoredBytes: manifest.totalFileBytes,
@@ -593,28 +640,16 @@ export class ServerBackupService {
         }
       } catch (error) {
         let rollbackFailed = false
-        let stagingCleanupFailed = false
-        if (currentMoved) {
-          try {
-            const targetStat = await lstat(server.directory).catch(() => null)
-            if (targetStat) await this.removeOwnedTree(server.directory, this.servers.managedRoot)
-            await rename(rollbackPath, server.directory)
-            currentMoved = false
-          } catch { rollbackFailed = true }
-        }
-        if (!currentMoved && !rollbackFailed) {
-          try { await this.removeOwnedTree(stagePath, this.servers.managedRoot) }
-          catch { stagingCleanupFailed = true }
-        }
-        if (!currentMoved && !rollbackFailed && !stagingCleanupFailed) {
-          this.db.update(localServerBackupRestores).set({ status: 'rolled-back', completedAt: new Date(this.now()).toISOString(), errorCode: error instanceof ServerBackupError ? error.code : 'RESTORE_FAILED' }).where(eq(localServerBackupRestores.id, restoreId)).run()
-        } else {
-          this.db.update(localServerBackupRestores).set({ status: 'recovery-required', errorCode: rollbackFailed ? 'RESTORE_ROLLBACK_FAILED' : 'RESTORE_STAGE_CLEANUP_FAILED' }).where(eq(localServerBackupRestores.id, restoreId)).run()
-        }
         const failureAt = new Date(this.now()).toISOString()
+        try {
+          await this.reconcileRestore(row)
+          this.db.update(localServerBackupRestores).set({status:'rolled-back',completedAt:failureAt,errorCode:'RESTORE_FAILED'}).where(eq(localServerBackupRestores.id,row.id)).run()
+        } catch {
+          rollbackFailed=true
+          this.db.update(localServerBackupRestores).set({status:'recovery-required',errorCode:'RESTORE_ROLLBACK_FAILED'}).where(eq(localServerBackupRestores.id,row.id)).run()
+        }
         this.recordEvent(serverId, actorUserId, 'server-backup-restore', 'failure', { backupId, safetyBackupId: safety.id, restoreId, code: error instanceof ServerBackupError ? error.code : 'RESTORE_FAILED' }, failureAt)
         if (rollbackFailed) throw new ServerBackupError('RESTORE_ROLLBACK_FAILED', 'Restore failed and the original directory could not be put back. Server start is blocked until recovery is reviewed.')
-        if (stagingCleanupFailed) throw new ServerBackupError('RESTORE_RECOVERY_REQUIRED', 'The original server folder remains in place, but a private staging folder could not be safely removed. Server start is blocked until startup recovery succeeds.')
         if (error instanceof ServerBackupError) throw error
         throw new ServerBackupError('RESTORE_FAILED', 'The snapshot could not be installed. The original server directory was restored.')
       }
@@ -817,12 +852,7 @@ export class ServerBackupService {
           const bytes = await handle.readFile()
           if (bytes.byteLength <= 65_536) {
             const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-            for (const rawLine of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-              const line = rawLine.trim()
-              if (!line || line.startsWith('#') || line.startsWith('!')) continue
-              const separator = line.indexOf('=')
-              if (separator > 0 && line.slice(0, separator).trim() === 'level-name') levelName = line.slice(separator + 1).trim()
-            }
+            levelName = parseJavaProperties(text).get('level-name') || 'world'
           }
         }
       } catch { /* A missing or invalid properties file keeps Minecraft's default world candidate. */ }
@@ -971,13 +1001,13 @@ export class ServerBackupService {
     return { entries, directories, excluded, excludedCount, totalBytes }
   }
 
-  private async verifyBackup(row: BackupRow, extractRoot: string | null, deadline?: number) {
+  private async verifyBackup(row: BackupRow, extractRoot: string | null, deadline?: number, onProgress?: (bytes:number)=>void, onStage?: (identity:string)=>Promise<void>) {
     const release = this.acquireReader(row.id)
-    try { return await this.verifyBackupContents(row, extractRoot, deadline) }
+    try { return await this.verifyBackupContents(row, extractRoot, deadline, onProgress, onStage) }
     finally { release() }
   }
 
-  private async verifyBackupContents(row: BackupRow, extractRoot: string | null, deadline?: number) {
+  private async verifyBackupContents(row: BackupRow, extractRoot: string | null, deadline?: number, onProgress?: (bytes:number)=>void, onStage?: (identity:string)=>Promise<void>) {
     const operationDeadline = deadline ?? this.deadline(await this.getSettings())
     const { archiveHandle, archiveStat, manifest } = await this.openVerifiedArchive(row)
     try {
@@ -995,6 +1025,7 @@ export class ServerBackupService {
         await mkdir(extractRoot, { recursive: false, mode: 0o700 })
         const stageStat = await lstat(extractRoot)
         if (!stageStat.isDirectory() || stageStat.isSymbolicLink() || await realpath(extractRoot) !== extractRoot) throw new ServerBackupError('RESTORE_STAGE_UNSAFE', 'The restore staging directory is linked or unavailable.')
+        await onStage?.(stageStat.dev+':'+stageStat.ino)
         await chmod(extractRoot, 0o700)
       }
       const seen = new Set<string>()
@@ -1069,7 +1100,7 @@ export class ServerBackupService {
               consumed += buffer.byteLength
               entryHash.update(buffer)
               archiveHash.update(buffer)
-              if (output) await writeAll(output, buffer)
+              if (output) { await writeAll(output, buffer); onProgress?.(totalFileBytes+consumed) }
             }
             const digestBytes = await readAndHash(position, 32)
             position += 32
@@ -1103,7 +1134,9 @@ export class ServerBackupService {
           await chmod(directory.path, safeMode(directory.mode))
           const modifiedAt = new Date(directory.modifiedAtMs)
           await utimes(directory.path, modifiedAt, modifiedAt)
+          await this.syncDirectory(directory.path)
         }
+        await this.syncDirectory(extractRoot)
       }
       return { manifest, archiveIdentity: finalArchiveStat }
     } finally { await archiveHandle.close() }
@@ -1280,25 +1313,77 @@ export class ServerBackupService {
     } finally { await rootHandle.close().catch(() => undefined) }
   }
 
+  private restoreLocations(row:RestoreRow) {
+    const server = this.serverRow(row.serverId), root = resolve(this.servers.managedRoot)
+    this.requireManaged(server)
+    if (!row.originalIdentity || !row.rootIdentity || dirname(resolve(server.directory)) !== root ||
+        !/^[0-9a-f-]{36}$/.test(row.id) || row.stagingName !== '.mmsmanager-restore-'+row.id+'.stage' ||
+        row.rollbackName !== '.mmsmanager-restore-'+row.id+'.rollback' || basename(server.directory).startsWith('.mmsmanager-')) {
+      throw new ServerBackupError('RESTORE_RECOVERY_REQUIRED','Operation identities cannot be verified; preserved all directories for operator review.')
+    }
+    return {root, live:basename(server.directory)}
+  }
+  private restoreIdentity(root:string,row:RestoreRow,name:string) {
+    return fsop<string>('identity',{dir:root,rootIdentity:row.rootIdentity,name})
+  }
+  private moveRestoreDirectory(dir:string,rootIdentity:string,name:string,toName:string,identity:string) {
+    return fsop('move',{dir,rootIdentity,name,identity,toDir:dir,toRootIdentity:rootIdentity,toName})
+  }
+  private verifyRestoreTree(root:string,row:RestoreRow,name:string,identity:string,m:BackupManifest) {
+    return fsop('check',{dir:root,rootIdentity:row.rootIdentity,name,identity,entries:[{path:'',kind:'directory'},...m.entries]})
+  }
+  private async finishCommittedRestore(row:RestoreRow,knownManifest?:BackupManifest) {
+    const {root}=this.restoreLocations(row)
+    const observed=await this.restoreIdentity(root,row,row.rollbackName)
+    if (!observed) return
+    if (observed !== row.originalIdentity) throw new ServerBackupError('RESTORE_RECOVERY_REQUIRED','Unexpected rollback tree was preserved.')
+    const m=knownManifest ?? (await this.verifyBackup(this.backupRow(row.serverId,row.safetyBackupId),null)).manifest
+    if (m.excludedCount) {
+      // Credentials and other excluded data must not be silently erased. Keep the whole
+      // operator-only local tree instead of recursively deleting any unarchived bytes.
+      await this.moveRestoreDirectory(root,row.rootIdentity!,row.rollbackName,row.rollbackName+'.retained',observed)
+      return
+    }
+    await fsop('backup-clean',{dir:root,rootIdentity:row.rootIdentity,name:row.rollbackName,identity:observed,
+      operation:row.id,entries:[{path:'',kind:'directory'},...m.entries]})
+  }
+  private async reconcileRestore(row:RestoreRow) {
+    const {root,live}=this.restoreLocations(row)
+    const id=(name:string)=>this.restoreIdentity(root,row,name)
+    const move=(a:string,b:string,identity:string)=>this.moveRestoreDirectory(root,row.rootIdentity!,a,b,identity)
+    let target=await id(live),stage=await id(row.stagingName)
+    const rollback=await id(row.rollbackName)
+    if ((stage && stage !== row.stagedIdentity) || (rollback && rollback !== row.originalIdentity)) throw Error('unowned restore directory')
+    if (rollback) {
+      if (target) {
+        if (target!==row.stagedIdentity || stage) throw Error('ambiguous restore target')
+        const selected=(await this.verifyBackup(this.backupRow(row.serverId,row.backupId),null)).manifest
+        await this.verifyRestoreTree(root,row,live,target,selected)
+        await move(live,row.stagingName,target)
+        stage=target
+      }
+      await move(row.rollbackName,live,rollback)
+      target=await id(live)
+    }
+    if (target!==row.originalIdentity) throw Error('original not identified')
+    if (stage) {
+      // A torn extract or an unrecognized change can carry unique bytes. Never delete
+      // it on restart unless its contents match the selected, reverified archive.
+      const m=(await this.verifyBackup(this.backupRow(row.serverId,row.backupId),null)).manifest
+      try { await this.verifyRestoreTree(root,row,row.stagingName,stage,m) }
+      catch { await move(row.stagingName,row.stagingName+'.retained',stage); return }
+      await fsop('backup-clean',{dir:root,rootIdentity:row.rootIdentity,name:row.stagingName,identity:stage,
+        operation:row.id,entries:[{path:'',kind:'directory'},...m.entries]})
+    }
+  }
+
   private async recoverInterruptedRestores(): Promise<void> {
     const pending = this.db.select().from(localServerBackupRestores)
       .where(sql`${localServerBackupRestores.status} IN ('prepared', 'recovery-required')`).all()
     for (const row of pending) {
       try {
         await this.processes.withStoppedServerOperation(row.serverId, async () => {
-          const server = await this.safeServerDirectory(row.serverId)
-          const stagePath = join(server.root, row.stagingName)
-          const rollbackPath = join(server.root, row.rollbackName)
-          const rollbackStat = await lstat(rollbackPath).catch(() => null)
-          const targetStat = await lstat(server.directory).catch(() => null)
-          if (rollbackStat) {
-            if (!rollbackStat.isDirectory() || rollbackStat.isSymbolicLink() || dirname(rollbackPath) !== server.root) throw new ServerBackupError('RESTORE_ROLLBACK_FAILED', 'A pending rollback directory is unsafe.')
-            if (targetStat) await this.removeOwnedTree(server.directory, server.root)
-            await rename(rollbackPath, server.directory)
-          } else if (!targetStat?.isDirectory() || targetStat.isSymbolicLink()) {
-            throw new ServerBackupError('RESTORE_ROLLBACK_FAILED', 'The original server directory is missing and there is no safe rollback directory.')
-          }
-          await this.removeOwnedTree(stagePath, server.root)
+          await this.reconcileRestore(row)
           this.db.update(localServerBackupRestores).set({ status: 'rolled-back', completedAt: new Date(this.now()).toISOString(), errorCode: 'API_RESTARTED_DURING_RESTORE' }).where(eq(localServerBackupRestores.id, row.id)).run()
           this.recordEvent(row.serverId, row.actorUserId, 'server-backup-restore-recovery', 'success', { restoreId: row.id, outcome: 'rolled-back' }, new Date(this.now()).toISOString())
         }, true)
@@ -1310,10 +1395,8 @@ export class ServerBackupService {
     const completed = this.db.select().from(localServerBackupRestores)
       .where(eq(localServerBackupRestores.status, 'completed')).all()
     for (const row of completed) {
-      const server = this.db.select().from(localServers).where(eq(localServers.id, row.serverId)).get()
-      if (!server || dirname(resolve(server.directory)) !== resolve(this.servers.managedRoot) || !/^\.mmsmanager-restore-[0-9a-f-]{36}\.rollback$/.test(row.rollbackName)) continue
-      const rollback = join(this.servers.managedRoot, row.rollbackName)
-      await this.removeOwnedTree(rollback, resolve(this.servers.managedRoot)).catch(() => undefined)
+      if (!row.originalIdentity) continue // Old ledgers cannot prove ownership of leftovers.
+      await this.finishCommittedRestore(row).catch(() => undefined)
     }
   }
 

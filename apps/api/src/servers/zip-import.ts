@@ -9,7 +9,7 @@ import yauzl from 'yauzl'
 import type { Entry, ZipFile } from 'yauzl'
 import type { LocalServerSummary, ServerZipImportPreview } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
-import { localServerEvents, localServers, serverZipImports } from '../db/schema.js'
+import { localServerEvents, localServerRuntime, localServers, serverZipImports } from '../db/schema.js'
 import type { JavaRuntimeRegistry } from './java.js'
 import type { ServerRegistry } from './registry.js'
 import { parseServerPort } from './java-properties.js'
@@ -513,6 +513,7 @@ export class ServerZipImportService {
         port: preview.port, eula: options.acceptEula ? 'accepted' : 'not-accepted', managed: true,
         worldFolders: JSON.stringify(preview.worldFolders), createdBy: actorUserId, createdAt: at, updatedAt: at, removedAt: null,
       }).run()
+      tx.insert(localServerRuntime).values({serverId,status:'stopped',updatedAt:at}).run()
       tx.insert(localServerEvents).values({
         serverId, actorUserId, action: 'server-zip-imported', outcome: 'success', occurredAt: at,
         detail: JSON.stringify({ uploadName: preview.uploadName, archiveSha256: stored.archiveSha256, trustedExecutable: options.trustExecutable, eulaAccepted: options.acceptEula, expandedBytes: preview.extractedBytes }),

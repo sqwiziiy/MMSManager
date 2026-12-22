@@ -11,6 +11,7 @@ import { ServerProcessManager } from './processes.js'
 import { ServerRegistry } from './registry.js'
 import { ServerBackupService } from './backups.js'
 import { ServerInstallService } from './install.js'
+import { inFileScope } from './scoped-filesystem.js'
 import { ServerSoftwareError, ServerSoftwareService } from './software.js'
 
 async function fixtureArchive(files: Record<string, string>): Promise<Buffer> {
@@ -65,10 +66,10 @@ describe('managed server software changes', () => {
   let java: JavaRuntimeRegistry
   let actorId: string
   let serverId: string
-  const jarBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4, 5])
-  const sha1 = createHash('sha1').update(jarBytes).digest('hex')
+  let jarBytes: Buffer
 
   beforeEach(async () => {
+    jarBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4, 5])
     temp = await mkdtemp(join(tmpdir(), 'mmsmanager-software-'))
     root = join(temp, 'servers')
     opened = await openDatabase({ path: join(temp, 'state.sqlite') })
@@ -86,7 +87,7 @@ describe('managed server software changes', () => {
     const fetch = async (input: string | URL): Promise<Response> => {
       const url = String(input)
       if (url === 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json') return Response.json({ versions: [{ id: '1.21.4', type: 'release', url: 'https://piston-meta.mojang.com/version.json' }] })
-      if (url === 'https://piston-meta.mojang.com/version.json') return Response.json({ id: '1.21.4', javaVersion: { majorVersion: 21 }, downloads: { server: { url: 'https://piston-data.mojang.com/server.jar', size: jarBytes.byteLength, sha1 } } })
+      if (url === 'https://piston-meta.mojang.com/version.json') return Response.json({ id: '1.21.4', javaVersion: { majorVersion: 21 }, downloads: { server: { url: 'https://piston-data.mojang.com/server.jar', size: jarBytes.byteLength, sha1:createHash('sha1').update(jarBytes).digest('hex') } } })
       if (url === 'https://piston-data.mojang.com/server.jar') return new Response(jarBytes, { headers: { 'content-type': 'application/java-archive', 'content-length': String(jarBytes.byteLength) } })
       throw new Error(`Unexpected software replacement fixture URL: ${url}`)
     }
@@ -147,6 +148,41 @@ describe('managed server software changes', () => {
     expect(await software.inspect(serverId)).toMatchObject({ detectedSoftware: null, detectedVersion: null })
   })
 
+  const scoped=<T>(fn:()=>Promise<T>)=>inFileScope([root,join(temp,'node-software-recovery'),join(temp,'server-backups'),join(temp,'properties-backups')],fn,1024)
+  const watch=(ctl=new AbortController())=>({signal:ctl.signal,started:()=>{},publishing:()=>{}})
+  const update=()=>({software:'vanilla' as const,version:'1.21.4',confirmation:'Software Fixture',compatibilityAcknowledged:true as const})
+
+  it('publishes two consecutive verified node upgrades without polluting or blocking complete backups',async()=>{
+    jarBytes=await fixtureArchive({'META-INF/MANIFEST.MF':'Manifest-Version: 1.0\nMain-Class: net.minecraft.bundler.Main\n','version.json':'{"id":"1.21.4"}'})
+    const initial=await readFile(join(serverDirectory,'start.sh')),world=await readFile(join(serverDirectory,'world','level.dat'))
+    for(let i=0;i<2;i++){
+      const changed=await scoped(()=>software.replace(serverId,update(),actorId,watch()))
+      expect(await scoped(()=>backups.preview(serverId,changed.backupId,true))).toMatchObject({integrityValid:true,canRestore:true})
+      expect(await readFile(join(serverDirectory,'server.jar'))).toEqual(jarBytes)
+    }
+    const full=await scoped(()=>backups.create(serverId,actorId))
+    expect(await scoped(()=>backups.preview(serverId,full.id,true))).toMatchObject({integrityValid:true,canRestore:true})
+    expect(await readFile(join(serverDirectory,'world','level.dat'))).toEqual(world)
+    expect(await readFile(join(serverDirectory,'start.sh'))).toEqual(initial)
+    await expect(scoped(()=>software.rollback(serverId,'Software Fixture',actorId))).rejects.toMatchObject({code:'SOFTWARE_ROLLBACK_UNAVAILABLE'})
+  })
+  it('rejects a JAR with a corrupt inner entry even when HTTP size and upstream digest match',async()=>{
+    jarBytes=await fixtureArchive({'META-INF/MANIFEST.MF':'Manifest-Version: 1.0\n','fixture.txt':'fixture payload'})
+    jarBytes[jarBytes.indexOf('fixture payload')]=0
+    await expect(scoped(()=>software.replace(serverId,update(),actorId,watch()))).rejects.toMatchObject({code:'SOFTWARE_STAGE_INVALID'})
+    expect(await readFile(join(serverDirectory,'server.jar'),'utf8')).toBe('previous server core')
+  })
+  it('refuses overlap with a registered world, even before a level.dat is generated',async()=>{
+    await opened.db.update(localServers).set({worldFolders:'["libraries"]'}).where(eq(localServers.id,serverId)).run()
+    await expect(scoped(()=>software.replace(serverId,update(),actorId,watch()))).rejects.toMatchObject({code:'SOFTWARE_WORLD_OVERLAP'})
+    expect(await readFile(join(serverDirectory,'server.jar'),'utf8')).toBe('previous server core')
+  })
+  it('cancels an active staged request without publishing or altering existing game files',async()=>{
+    const ctl=new AbortController(),w={...watch(ctl),started:()=>ctl.abort()}
+    await expect(scoped(()=>software.replace(serverId,update(),actorId,w))).rejects.toMatchObject({code:'INSTALL_CANCELLED'})
+    expect(await readFile(join(serverDirectory,'server.jar'),'utf8')).toBe('previous server core')
+    expect(await readFile(join(serverDirectory,'mods','example.jar'),'utf8')).toBe('mod stays')
+  })
   it('creates a verified pre-change backup, replaces only the server core and restores the previous core on rollback', async () => {
     const originalWorld = await readFile(join(serverDirectory, 'world', 'level.dat'))
     const originalMod = await readFile(join(serverDirectory, 'mods', 'example.jar'))

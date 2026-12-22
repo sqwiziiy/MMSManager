@@ -1,3 +1,4 @@
+import { allowsLocalActor } from '../auth/delegation.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, opendir, readFile, realpath, rename, rmdir } from 'node:fs/promises'
@@ -21,6 +22,12 @@ type WorldHooks = { afterSnapshot?: () => void | Promise<void>; afterPrepared?: 
 const validSource = (name: string) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)
   && !['mods', 'plugins', 'config', 'libraries', 'versions', 'datapacks', 'kubejs', 'scripts', 'crafttweaker', 'serverconfig'].includes(name.toLowerCase())
 const validDestination = (name: string) => /^world(?:[-_][A-Za-z0-9][A-Za-z0-9_-]{0,47})?$/i.test(name)
+export function validateWorldRename(source: string, destination: string, confirmation: string): void {
+  if (!validSource(source) || !validDestination(destination) || source.toLowerCase() === destination.toLowerCase()) {
+    throw new WorldOperationError('WORLD_PATH_UNSAFE', 'Choose a top-level world and a new name starting with world- or world_.')
+  }
+  if (confirmation !== `RENAME ${source} TO ${destination}`) throw new WorldOperationError('WORLD_CONFIRMATION_REQUIRED', 'The exact world rename confirmation is required.')
+}
 const same = (stat: Awaited<ReturnType<typeof lstat>> | null, row: Pick<OperationRow, 'sourceDevice' | 'sourceInode'>) =>
   Boolean(stat?.isDirectory() && !stat.isSymbolicLink() && String(stat.dev) === row.sourceDevice && String(stat.ino) === row.sourceInode)
 const absent = async (path: string) => {
@@ -44,7 +51,7 @@ export class ServerWorldOperations {
     const user = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, actorId)).get()
     const server = this.db.select().from(localServers).where(eq(localServers.id, serverId)).get()
     const runtime = this.db.select({ status: localServerRuntime.status }).from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
-    if (user?.role !== 'administrator' || !user.enabled) throw new WorldOperationError('WORLD_FORBIDDEN', 'World changes require an Administrator.')
+    if (!user?.enabled || !allowsLocalActor(this.db,serverId,actorId,'worlds.manage')) throw new WorldOperationError('WORLD_FORBIDDEN', 'World changes require an Administrator.')
     if (!server || server.removedAt || server.source !== 'created' || !server.managed || runtime?.status !== 'stopped') {
       throw new WorldOperationError('WORLD_NOT_STOPPED', 'A confirmed stopped managed server is required.')
     }
@@ -76,10 +83,7 @@ export class ServerWorldOperations {
   }
 
   async renameWorld(serverId: string, actorId: string, source: string, destination: string, confirmation: string, signal?: AbortSignal) {
-    if (!validSource(source) || !validDestination(destination) || source.toLowerCase() === destination.toLowerCase()) {
-      throw new WorldOperationError('WORLD_PATH_UNSAFE', 'Choose a top-level world and a new name starting with world- or world_.')
-    }
-    if (confirmation !== `RENAME ${source} TO ${destination}`) throw new WorldOperationError('WORLD_CONFIRMATION_REQUIRED', 'The exact world rename confirmation is required.')
+    validateWorldRename(source, destination, confirmation)
     this.authorize(serverId, actorId)
     const release = await this.processes.acquireStoppedServerOperation(serverId)
     let prepared: OperationRow | undefined

@@ -5,7 +5,7 @@ import { createServer } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { eq, desc } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
-import { localServerEvents, localServers, serverInstallOperations } from '../db/schema.js'
+import { localServerEvents, localServerRuntime, localServers, serverInstallOperations } from '../db/schema.js'
 import type { JavaRuntimeRegistry } from './java.js'
 import type { ServerRegistry } from './registry.js'
 import type { InstallCatalog, InstallOperation, InstallSoftware, ServerInstallRequest, ServerSoftwareChangeRequest } from '@mmsmanager/shared'
@@ -325,7 +325,7 @@ export class ServerInstallService {
   }
 
   /** Installs and validates a new core in an empty private stage without registering a second server. */
-  async stageSoftwareChange(input: ServerSoftwareChangeRequest, server: { id: string; name: string; directory: string; javaPath: string | null; javaMajor: number | null; minMemoryMb: number; maxMemoryMb: number; port: number | null }, stageDirectory: string, actorUserId: string): Promise<{ operationId: string; software: InstallSoftware; version: string; requiredJavaMajor: number; launch: ServerLaunchConfiguration; jarName: string | null }> {
+  async stageSoftwareChange(input: ServerSoftwareChangeRequest, server: { id: string; name: string; directory: string; javaPath: string | null; javaMajor: number | null; minMemoryMb: number; maxMemoryMb: number; port: number | null }, stageDirectory: string, actorUserId: string, watch?:{signal:AbortSignal; started:(id:string)=>void}): Promise<{ operationId: string; software: InstallSoftware; version: string; requiredJavaMajor: number; launch: ServerLaunchConfiguration; jarName: string | null }> {
     if (this.active.size >= 2) throw new ServerInstallError('INSTALL_LIMIT', 'Two installations are already running. Wait for one to finish before retrying.')
     if (!server.javaPath) throw new ServerInstallError('JAVA_NOT_VERIFIED', 'Choose and verify a Java runtime for this server before changing its software.')
     const id = randomUUID()
@@ -350,9 +350,10 @@ export class ServerInstallService {
     }).run()
     this.active.add(id)
     try {
+      watch?.started(id); watch?.signal.throwIfAborted()
       const runtime = this.javaRuntimes.list().find((candidate) => candidate.path === server.javaPath)
       if (!runtime) throw new ServerInstallError('JAVA_NOT_VERIFIED', 'Scan or probe this Java runtime before changing server software.')
-      const artifact = await this.resolveArtifact(request)
+      const artifact = await this.resolveArtifact(request,watch?.signal)
       if (runtime.major < artifact.javaMajor) throw new ServerInstallError('JAVA_VERSION_UNSUPPORTED', `Minecraft ${input.version} requires Java ${artifact.javaMajor} or newer; this server is configured for Java ${runtime.major}.`)
       const javaStat = await lstat(runtime.path)
       if (!javaStat.isFile() && !javaStat.isSymbolicLink()) throw new ServerInstallError('JAVA_NOT_EXECUTABLE', 'The configured Java runtime is no longer a regular executable.')
@@ -366,12 +367,12 @@ export class ServerInstallService {
         await mkdir(loaderWorkDirectory, { mode: 0o700 })
         await this.update(id, { status: 'downloading', progress: 10, phase: 'downloading', artifactUrl: artifact.url, artifactSize: artifact.expectedSize })
         const artifactPath = join(loaderWorkDirectory, 'loader-installer.jar.part')
-        const download = await this.downloadArtifact(id, artifact, artifactPath)
+        const download = await this.downloadArtifact(id, artifact, artifactPath, watch?.signal)
         const installerPath = join(loaderWorkDirectory, 'loader-installer.jar')
         await (await import('node:fs/promises')).rename(artifactPath, installerPath)
         await this.update(id, { status: 'validating', progress: 88, phase: 'running-official-installer', artifactSha1: download.sha1, artifactSha256: download.sha256, artifactChecksumType: artifact.checksumType })
         try {
-          await this.runLoaderInstaller({ javaPath: runtime.path, installerPath, workDirectory: loaderWorkDirectory, signal: new AbortController().signal, onOutput: (text) => this.appendInstallerLog(id, text) })
+          await this.runLoaderInstaller({ javaPath: runtime.path, installerPath, workDirectory: loaderWorkDirectory, signal: watch?.signal ?? new AbortController().signal, onOutput: (text) => this.appendInstallerLog(id, text) })
         } catch (error) {
           if (error instanceof Error && 'code' in error && typeof error.code === 'string') throw new ServerInstallError(error.code, error.message)
           throw error
@@ -387,7 +388,7 @@ export class ServerInstallService {
       } else {
         await this.update(id, { status: 'downloading', progress: 10, phase: 'downloading', artifactUrl: artifact.url, artifactSize: artifact.expectedSize })
         const artifactPath = join(stageDirectory, 'server.jar.part')
-        const download = await this.downloadArtifact(id, artifact, artifactPath)
+        const download = await this.downloadArtifact(id, artifact, artifactPath, watch?.signal)
         const { rename } = await import('node:fs/promises')
         await rename(artifactPath, join(stageDirectory, 'server.jar'))
         await this.update(id, { status: 'validating', progress: 94, phase: 'checking-server-jar', artifactSha1: download.sha1, artifactSha256: download.sha256, artifactChecksumType: artifact.checksumType })
@@ -548,6 +549,7 @@ export class ServerInstallService {
           port: input.port, eula: input.eulaAccepted ? 'accepted' : 'not-accepted', managed: true,
           worldFolders: '[]', createdBy: actorUserId, createdAt: at, updatedAt: at,
         }).run()
+        tx.insert(localServerRuntime).values({serverId,status:'stopped',updatedAt:at}).run()
         tx.insert(localServerEvents).values({
           serverId, actorUserId, action: 'server-installed', outcome: 'success', occurredAt: at,
           detail: JSON.stringify({ operationId: id, provider: artifact.provider, version: input.version, loaderVersion: input.loaderVersion ?? null, artifactUrl: artifact.url, size: download.size, checksumType: artifact.checksumType, providerChecksum: artifact.checksum, sha1: download.sha1, sha256: download.sha256, eulaAccepted: input.eulaAccepted }),

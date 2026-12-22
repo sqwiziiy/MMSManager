@@ -7,10 +7,18 @@ import { Badge, Button, Card, PageHeading, SectionHeading } from '../components/
 import { LiveResourceChart, CalendarMonthHeading } from '../components/live-chart'
 import { currentLocale, pluralCount, translateText } from '../i18n/catalog'
 import { getMachineCalendar, getMachineDay, isRequestCancelled } from '../api/machine'
+import { getTelemetryCalendar, getTelemetryHistory, type TelemetryCalendar, type TelemetryHistory } from '../api/remote-telemetry'
+import { isRemoteIdentifier, type RuntimeNode } from '../api/remote-servers'
+import { useRemoteText, useRuntimeNodes } from '../lib/use-remote-servers'
+import { telemetryBytes, telemetryDuration, telemetryPercent } from '../lib/remote-telemetry-format'
 import { getLocalServers, getServerHistoryCalendar, getServerHistoryDay } from '../api/servers'
-import { useMachineHistory, useMachineStatus } from '../state/use-machine-monitor'
+import { useMachineHistory, useMachineMonitor, useMachineStatus } from '../state/use-machine-monitor'
+import { lazyChunk } from '../lib/load-chunk'
+import { ChunkBoundary } from '../components/chunk-boundary'
 import { useAuth } from '../state/use-auth'
 import { formatBytes, formatConfiguredDate, formatPercent, formatTimestamp } from '../lib/format'
+
+const HistoryRangeV2 = lazyChunk(() => import('../components/history-range-v2').then(m => ({ default: m.HistoryRangeV2 })))
 
 function weekdayLabels() {
   return Array.from({ length: 7 }, (_, index) => {
@@ -63,6 +71,9 @@ export function MachineHistoryPage() {
   const { snapshot } = useAuth()
   const isAdmin = snapshot?.user.role === 'administrator'
   const [servers, setServers] = useState<LocalServerSummary[]>([])
+  const remote = useRuntimeNodes(Boolean(snapshot))
+  const { current, history } = useMachineMonitor()
+  const t = useRemoteText()
   useEffect(() => {
     if (!isAdmin) { setServers([]); return }
     const controller = new AbortController()
@@ -71,6 +82,16 @@ export function MachineHistoryPage() {
   }, [isAdmin])
   const managedServers = servers.filter((server) => server.source === 'created' && server.managed)
   const requestedSource = searchParams.get('source') ?? 'local'
+  const [prefix, remoteNodeId, remoteServerId, extra] = requestedSource.split(':')
+  const eligibleNodes = isAdmin ? remote.nodes : remote.nodes.flatMap(n=>{
+    const servers=n.servers.filter(s=>s.permissions?.viewStatistics)
+    return servers.length ? [{...n,servers}] : []
+  })
+  const remoteSelected = prefix === 'node' && extra === undefined && isRemoteIdentifier(remoteNodeId)
+    && (remoteServerId === undefined ? isAdmin : isRemoteIdentifier(remoteServerId) &&
+      (isAdmin || eligibleNodes.some(n=>n.id===remoteNodeId&&n.servers.some(s=>s.id===remoteServerId))))
+  const remoteNode = remoteSelected ? remote.nodes.find((node) => node.id === remoteNodeId) : undefined
+  const remoteServer = remoteNode?.servers.find((server) => server.id === remoteServerId)
   const matchingServer = managedServers.find((server) => server.id === requestedSource)
   const source: 'local' | ServerHistoryScope = requestedSource === 'all' && isAdmin
     ? 'all'
@@ -82,7 +103,26 @@ export function MachineHistoryPage() {
     else next.set('source', value)
     setSearchParams(next, { preventScrollReset: true })
   }
-  const sourceFilter = <HistorySourceFilter value={source} servers={managedServers} isAdmin={isAdmin} onChange={changeSource} />
+  const filter = <HistorySourceFilter value={remoteSelected ? requestedSource : source} servers={managedServers} nodes={eligibleNodes} isAdmin={isAdmin} onChange={changeSource} />
+  const rangeAllowed = remoteSelected || (isAdmin && source !== 'all')
+  function view(showRange: boolean) {
+    const next = new URLSearchParams(searchParams)
+    if (showRange) next.set('view', 'range')
+    else next.delete('view')
+    setSearchParams(next, { preventScrollReset: true })
+  }
+  const timeZone = current?.timeZone ?? history?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
+  const date = searchParams.get('date')
+  if (rangeAllowed && searchParams.get('view') === 'range') {
+    return <ChunkBoundary resetKey={requestedSource}><HistoryRangeV2 key={requestedSource}
+      node={remoteSelected ? remoteNodeId : 'local'}
+      scope={remoteSelected ? remoteServerId ?? 'host' : source === 'local' ? 'host' : source}
+      timeZone={timeZone} {...(validDate(date) ? { initialDate: date } : {})} source={filter} onCalendar={() => view(false)} /></ChunkBoundary>
+  }
+  const sourceFilter = <>{filter}{rangeAllowed && <div data-no-translate><Button icon={CalendarDays} onClick={() => view(true)}>
+    {t('Explore historical statistics', 'Открыть статистику за период')}
+  </Button></div>}</>
+  if (remoteSelected) return <RemoteHistoryPage key={requestedSource} sourceFilter={sourceFilter} nodeId={remoteNodeId} serverId={remoteServerId ?? null} name={remoteServer?.name ?? remoteNode?.name ?? t('Remote telemetry', 'Удалённая телеметрия')} timeZone={current?.timeZone ?? history?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} />
   if (source === 'local') return <LocalMachineHistoryPage sourceFilter={sourceFilter} />
   return <ServerHistoryPage sourceFilter={sourceFilter} scope={source} serverName={source === 'all' ? 'All managed servers' : selectedServer?.name ?? 'Managed server'} />
 }
@@ -252,23 +292,33 @@ function LocalMachineHistoryPage({ sourceFilter }: { sourceFilter: ReactNode }) 
   </div>
 }
 
-function HistorySourceFilter({ value, servers, isAdmin, onChange }: {
-  value: 'local' | ServerHistoryScope
+function HistorySourceFilter({ value, servers, nodes, isAdmin, onChange }: {
+  value: string
   servers: LocalServerSummary[]
+  nodes: RuntimeNode[]
   isAdmin: boolean
   onChange: (value: string) => void
 }) {
+  const t = useRemoteText()
+  const remoteSelected = value.startsWith('node:')
+  const remoteOptions = nodes.flatMap((node) => [`node:${node.id}`, ...node.servers.map((server) => `node:${node.id}:${server.id}`)])
   const description = value === 'local'
     ? 'Host measurements stay separate from Minecraft process samples.'
-    : 'Managed-server samples and parsed owned-process events only.'
+    : remoteSelected ? t('Only observed samples are shown. A gap does not mean the server stopped.', 'Показаны только фактические замеры. Пробел не означает, что сервер остановился.')
+      : 'Managed-server samples and parsed owned-process events only.'
   return <div className="history-filter-row">
     <label htmlFor="history-source">History source</label>
     <select id="history-source" aria-label="History source" value={value} onChange={(event) => onChange(event.target.value)}>
       <option value="local">Local machine · HOST</option>
       {isAdmin && <option value="all">All managed servers · SERVER</option>}
       {isAdmin && servers.map((server) => <option key={server.id} value={server.id} data-no-translate>{server.name}</option>)}
+      {nodes.map((node) => <optgroup key={node.id} label={node.name} data-no-translate>
+        {isAdmin && <option value={`node:${node.id}`}>{t('Machine readings', 'Метрики машины')}</option>}
+        {node.servers.map((server) => <option key={server.id} value={`node:${node.id}:${server.id}`}>{server.name}</option>)}
+      </optgroup>)}
+      {remoteSelected && !remoteOptions.includes(value) && <option value={value} data-no-translate>{t('Selected remote source', 'Выбранный удалённый источник')}</option>}
     </select>
-    <span>{description}</span>
+    <span data-no-translate={remoteSelected ? '' : undefined}>{description}</span>
   </div>
 }
 
@@ -404,17 +454,18 @@ function HistoryEmpty({ icon, title, text }: { icon: ReactNode; title: string; t
   return <div className="history-day-empty"><span className="history-day-icon">{icon}</span><h2>{title}</h2><p>{text}</p></div>
 }
 
-function ServerCpuChart({ points, window }: { points: ServerHistoryDay['points']; window: ServerHistoryDay['window'] }) {
+function ServerCpuChart({ points, window, label }: { label?: string; points: Pick<ServerHistoryDay['points'][number], 'observedAt' | 'cpuAveragePercent'>[]; window: Pick<ServerHistoryDay['window'], 'from' | 'to'> }) {
+  const t = useRemoteText()
   const measured = points.filter((point) => point.cpuAveragePercent !== null)
-  if (!measured.length) return <div className="server-history-chart-empty">CPU samples are unavailable for this interval.</div>
+  if (!measured.length) return <div className="server-history-chart-empty">{t('CPU samples are unavailable for this interval.', 'Нет замеров CPU за этот интервал.')}</div>
   const duration = Date.parse(window.to) - Date.parse(window.from)
   const minimum = Math.min(...measured.map((point) => point.cpuAveragePercent!))
   const maximum = Math.max(...measured.map((point) => point.cpuAveragePercent!))
-  return <div className="server-history-chart"><div className="server-history-chart-label"><span>100%</span><span>50%</span><span>0%</span></div><svg viewBox="0 0 640 160" role="img" aria-label="Server child process CPU history"><title>Owned server process CPU by observed minute, with gaps left blank</title><path d="M20 20H620M20 80H620M20 140H620" />{measured.map((point) => {
+  return <div className="server-history-chart"><div className="server-history-chart-label"><span>100%</span><span>50%</span><span>0%</span></div><svg viewBox="0 0 640 160" role="img" aria-label={label ?? 'Server child process CPU history'}><title>{label ?? 'Owned server process CPU by observed minute, with gaps left blank'}</title><path d="M20 20H620M20 80H620M20 140H620" />{measured.map((point) => {
     const x = 20 + ((Date.parse(point.observedAt) - Date.parse(window.from)) / duration) * 600
     const y = 140 - (Math.min(100, point.cpuAveragePercent!) / 100) * 120
     return <circle key={point.observedAt} cx={x} cy={y} r="4" />
-  })}</svg><div className="server-history-chart-range"><span>{formatPercent(minimum)} min observed</span><strong>{formatPercent(maximum)} max observed</strong></div></div>
+  })}</svg><div className="server-history-chart-range"><span>{formatPercent(minimum)} {t('min observed', 'минимум')}</span><strong>{formatPercent(maximum)} {t('max observed', 'максимум')}</strong></div></div>
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -432,4 +483,147 @@ function coverageLabel(percentage: number): string {
 
 function DayStat({ icon: Icon, label, value, detail }: { icon: typeof Cpu; label: string; value: ReactNode; detail: ReactNode }) {
   return <div className="day-stat"><span className="day-stat-icon"><Icon size={15} /></span><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></div>
+}
+
+function RemoteHistoryPage({ sourceFilter, nodeId, serverId, name, timeZone }: {
+  sourceFilter: ReactNode; nodeId: string; serverId: string | null; name: string; timeZone: string
+}) {
+  const t = useRemoteText()
+  const [search, setSearch] = useSearchParams()
+  const today = todayInZone(timeZone)
+  const dateParam = search.get('date')
+  const monthParam = monthKey(search.get('month'))
+  const invalidDate = dateParam !== null && !validDate(dateParam)
+  const date = invalidDate ? null : validDate(dateParam) ? dateParam : monthParam ? null : today
+  const month = monthParam ?? date?.slice(0, 7) ?? today.slice(0, 7)
+  const year = Number(month.slice(0, 4))
+  const monthNumber = Number(month.slice(5, 7))
+  const [calendar, setCalendar] = useState<TelemetryCalendar | null>(null)
+  const [history, setHistory] = useState<TelemetryHistory | null>(null)
+  const [calendarError, setCalendarError] = useState(false)
+  const [dayError, setDayError] = useState(false)
+  const [retry, setRetry] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    setCalendar(null)
+    setCalendarError(false)
+    void getTelemetryCalendar(nodeId, month, timeZone, serverId, controller.signal).then((value) => {
+      if (!controller.signal.aborted) setCalendar(value)
+    }).catch(() => { if (!controller.signal.aborted) setCalendarError(true) })
+    return () => controller.abort()
+  }, [nodeId, serverId, month, timeZone, retry])
+  useEffect(() => {
+    const controller = new AbortController()
+    setHistory(null)
+    setDayError(false)
+    if (date && date <= today) {
+      void getTelemetryHistory(nodeId, date, timeZone, serverId, controller.signal).then((value) => {
+        if (!controller.signal.aborted) setHistory(value)
+      }).catch(() => { if (!controller.signal.aborted) setDayError(true) })
+    }
+    return () => controller.abort()
+  }, [nodeId, serverId, date, timeZone, retry, today])
+  const cells = useMemo(() => {
+    const days = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate()
+    const offset = (new Date(Date.UTC(year, monthNumber - 1, 1)).getUTCDay() + 6) % 7
+    return [...Array.from({ length: offset }, () => null), ...Array.from({ length: days }, (_, index) => index + 1)]
+  }, [year, monthNumber])
+  const days = new Map(calendar?.days.map((day) => [day.date, day.samples]))
+  function setDate(nextDate: string | null, nextMonth: string) {
+    const next = new URLSearchParams(search)
+    next.set('month', nextMonth)
+    if (nextDate) next.set('date', nextDate)
+    else next.delete('date')
+    setSearch(next, { preventScrollReset: true })
+  }
+  const visible = history?.date === date && history?.timeZone === timeZone ? history : null
+  return <div className="page-stack machine-history-page">
+    <PageHeading eyebrow={<span data-no-translate>{name}</span>} title={t('Remote history', 'Удалённая история')} description={t('Saved observations from this node. Calendar dates follow the displayed timezone.', 'Сохранённые замеры этого узла. Даты показаны в указанном часовом поясе.')} actions={<Badge tone="neutral"><span data-no-translate>{timeZone}</span></Badge>} />
+    {sourceFilter}
+    {(calendarError || dayError) && <div className="monitor-offline-banner" role="status" data-no-translate><span><Wifi size={16} /><strong>{t('Remote history could not be loaded.', 'Не удалось загрузить удалённую историю.')}</strong></span><Button icon={RefreshCw} onClick={() => setRetry((value) => value + 1)}>{t('Retry', 'Повторить')}</Button></div>}
+    {invalidDate && <div className="history-inline-error" role="alert" data-no-translate>{t('This link contains an invalid date.', 'В ссылке указана неверная дата.')}</div>}
+    <div className="history-layout">
+      <Card className="history-calendar-card" data-no-translate>
+        <div className="history-calendar-toolbar">
+          <button className="icon-button" aria-label={t('Previous month', 'Предыдущий месяц')} onClick={() => setDate(null, shiftMonth(year, monthNumber, -1).key)}><ChevronLeft size={18} /></button>
+          <h2>{CalendarMonthHeading({ year, month: monthNumber, timeZone: 'UTC' })}</h2>
+          <button className="icon-button" aria-label={t('Next month', 'Следующий месяц')} onClick={() => setDate(null, shiftMonth(year, monthNumber, 1).key)}><ChevronRight size={18} /></button>
+          <Button kind="quiet" icon={CalendarDays} onClick={() => setDate(today, today.slice(0, 7))}>{t('Today', 'Сегодня')}</Button>
+        </div>
+        {!calendar && !calendarError && <p className="calendar-loading" role="status">{t('Loading month…', 'Загрузка месяца…')}</p>}
+        <div className="machine-calendar-grid" role="grid" aria-label={t('Remote telemetry calendar', 'Календарь удалённой телеметрии')}>
+          {weekdayLabels().map((weekday) => <div className="calendar-weekday" role="columnheader" key={weekday}>{weekday}</div>)}
+          {cells.map((number, index) => {
+            if (number === null) return <div className="calendar-day-empty" role="gridcell" aria-hidden="true" key={index} />
+            const isoDay = `${month}-${String(number).padStart(2, '0')}`
+            const count = days.get(isoDay)
+            const observed = days.has(isoDay)
+            const selected = date === isoDay
+            return <div className="calendar-day-cell" role="gridcell" key={isoDay}>
+              <button className={`calendar-day ${observed ? 'observed' : isoDay > today ? 'future' : 'no-data'} ${selected ? 'selected' : ''}`} aria-pressed={selected} aria-label={`${dateLabel(isoDay, 'UTC')}. ${observed ? t('Saved readings', 'Есть сохранённые замеры') : t('No saved readings', 'Нет сохранённых замеров')}`} onClick={() => setDate(isoDay, month)}>
+                <span className="calendar-day-number">{number}</span>
+                <span className="calendar-day-meta">{count ? count.toLocaleString(currentLocale()) : '—'}</span>
+                <span className="calendar-day-marker" aria-hidden="true" />
+              </button>
+            </div>
+          })}
+        </div>
+        <p className="calendar-month-note">{t('Missing readings are not filled with zeros.', 'Пропущенные замеры не заполняются нулями.')}</p>
+      </Card>
+      <Card className="history-day-card">
+        {!date && <HistoryEmpty icon={<CalendarDays size={20} />} title={t('Select a day', 'Выберите день')} text={t('Choose a day to see saved readings and connectivity gaps.', 'Выберите день, чтобы увидеть замеры и разрывы связи.')} />}
+        {date && date > today && <HistoryEmpty icon={<CalendarDays size={20} />} title={t('Future date', 'Будущая дата')} text={t('No observations exist for this date yet.', 'Для этой даты замеров ещё нет.')} />}
+        {date && date <= today && !visible && !dayError && <HistoryEmpty icon={<RefreshCw size={18} />} title={t('Loading day', 'Загрузка дня')} text={t('Reading saved observations.', 'Загрузка сохранённых замеров.')} />}
+        {date && dayError && <HistoryEmpty icon={<Wifi size={18} />} title={t('Day is unavailable', 'Данные за день недоступны')} text={t('Retry loading the observations.', 'Попробуйте загрузить замеры ещё раз.')} />}
+        {visible && <RemoteDay key={visible.date + visible.timeZone} history={visible} isServer={serverId !== null} />}
+      </Card>
+    </div>
+  </div>
+}
+
+function RemoteDay({ history, isServer }: { history: TelemetryHistory; isServer: boolean }) {
+  const t = useRemoteText()
+  const { summary, date, timeZone } = history
+  const observed = summary.samples > 0 || summary.playersAvg !== null || summary.observedRunningMs > 0
+  const [eventLimit, setEventLimit] = useState(30)
+  const [outageLimit, setOutageLimit] = useState(30)
+  const gapLabel = (reason: TelemetryHistory['outages'][number]['reason']) => reason === 'sampling'
+    ? t('Readings missing while the node was connected', 'Связь была, но замеров не поступало')
+    : reason === 'panel_restart' ? t('Observation interrupted by panel restart', 'Наблюдение прервано перезапуском панели')
+      : t('Connection unavailable', 'Связь недоступна')
+  const stamp = (at: number) => formatTimestamp(new Date(at).toISOString(), timeZone)
+  const optionalCount = (value: number | null) => value === null ? '—' : value.toLocaleString(currentLocale(), { maximumFractionDigits: 1 })
+  const interval = { from: new Date(history.from).toISOString(), to: new Date(history.to).toISOString() }
+  const points = history.points.map((point) => ({ observedAt: new Date(point.at).toISOString(), cpuAveragePercent: point.cpuAvg }))
+  const eventLabel = (kind: string) => {
+    if (kind === 'server_started') return t('Server started', 'Сервер запущен')
+    if (kind === 'server_stopped') return t('Server stopped', 'Сервер остановлен')
+    if (kind === 'server_crashed') return t('Server crashed', 'Аварийное завершение сервера')
+    return t('Process observation interrupted', 'Наблюдение за процессом прервано')
+  }
+  return <div data-no-translate>
+    <div className="history-day-heading"><div><div className="card-kicker"><Clock3 size={14} />{timeZone}</div><h2>{dateLabel(date, 'UTC')}</h2></div></div>
+    {!observed ? <p className="history-events-empty">{t('No verified readings for this day.', 'За этот день нет подтверждённых замеров.')}</p> : <>
+      <div className="day-summary-grid server-day-summary">
+        <DayStat icon={Cpu} label={t('CPU average / peak', 'CPU среднее / пик')} value={`${telemetryPercent(summary.cpuAvg)} / ${telemetryPercent(summary.cpuPeak)}`} detail={t('Observed readings only', 'Только фактические замеры')} />
+        <DayStat icon={MemoryStick} label={t('RAM average / peak', 'Память средняя / пик')} value={`${telemetryBytes(summary.ramAvg)} / ${telemetryBytes(summary.ramPeak)}`} detail={isServer ? t('Owned Minecraft process RSS', 'RSS управляемого процесса Minecraft') : t('Host memory used', 'Занятая память узла')} />
+        {isServer && <>
+          <DayStat icon={Wifi} label={t('Players average / daily peak', 'Игроки: среднее / пик за день')} value={`${optionalCount(summary.playersAvg)} / ${optionalCount(summary.playersPeak)}`} detail={t('Observed player counts', 'По фактическим замерам')} />
+          <DayStat icon={Clock3} label={t('Observed uptime (h:mm:ss)', 'Подтверждённое время работы (ч:мм:сс)')} value={telemetryDuration(summary.observedRunningMs / 1000)} detail={t('Excludes unobserved periods', 'Без периодов, по которым нет данных')} />
+        </>}
+        <DayStat icon={CalendarDays} label={t('Resource samples', 'Замеры ресурсов')} value={optionalCount(summary.samples)} detail={t('Saved readings', 'Сохранённые замеры')} />
+      </div>
+      <Card className="history-day-chart"><SectionHeading title={t('CPU by observed interval', 'CPU по интервалам наблюдения')} /><ServerCpuChart points={points} window={interval} label={t('CPU history with gaps left blank', 'История CPU: пробелы не заполнены')} /></Card>
+    </>}
+    {isServer && <div className="history-events">
+      <SectionHeading title={t('Server events', 'События сервера')} />
+      {history.events.length ? history.events.slice(0, eventLimit).map((event) => <div className="server-history-event" key={`${event.at}:${event.serverId}:${event.type}`}><i className="activity-marker" /><div><time>{stamp(event.at)}</time><strong>{eventLabel(event.type)}</strong></div></div>) : <p className="history-events-empty">{t('No recorded lifecycle events.', 'События процесса не зарегистрированы.')}</p>}
+      {history.events.length > eventLimit && <Button kind="quiet" onClick={() => setEventLimit((limit) => limit + 30)}>{t('Show more events', 'Показать ещё события')}</Button>}
+    </div>}
+    <div className="history-events">
+      <SectionHeading title={t('Node connectivity gaps', 'Разрывы связи с узлом')} description={t('Losing the connection does not mean Minecraft stopped.', 'Потеря связи не означает остановку Minecraft.')} />
+      {history.outages.length ? history.outages.slice(0, outageLimit).map((period) => <div className="server-history-session" key={`${period.from}:${period.to}`}><i className="activity-marker marker-warn" /><div><strong>{gapLabel(period.reason)}</strong><small>{stamp(period.from)} → {period.to === null ? t('No recorded end', 'Окончание не зафиксировано') : stamp(period.to)}</small></div></div>) : <p className="history-events-empty">{t('No recorded connection gaps for this day.', 'Разрывы связи за этот день не зарегистрированы.')}</p>}
+      {history.outages.length > outageLimit && <Button kind="quiet" onClick={() => setOutageLimit((limit) => limit + 30)}>{t('Show more gaps', 'Показать ещё разрывы')}</Button>}
+    </div>
+  </div>
 }

@@ -1,8 +1,9 @@
+import { GuideUnavailableNotice, TourInvitation } from '../onboarding/invitation'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity, Archive, Blocks, CalendarDays, ChevronDown, ChevronRight, Computer, FilePlus2,
-  LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Search, Server, Settings2, ShieldCheck, Users, X,
+  LayoutDashboard, Menu, Network, PanelLeftClose, PanelLeftOpen, Search, Server, Settings2, ShieldCheck, Users, X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { getLocalServers } from '../api/servers'
@@ -26,6 +27,7 @@ const operations: NavItem[] = [
 ]
 const library: NavItem[] = [{ label: 'Templates', to: '/templates', icon: Blocks }]
 const administration: NavItem[] = [
+  { label: 'Nodes', to: '/nodes', icon: Network },
   { label: 'Users', to: '/users', icon: Users },
   { label: 'Settings', to: '/settings', icon: Settings2 },
 ]
@@ -43,7 +45,10 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
   const desiredCollapsed = useRef(user.preferences.compactNavigation)
   const [registeredServers, setRegisteredServers] = useState<LocalServerSummary[]>([])
   const location = useLocation()
-  const accountNavigation = user.role === 'administrator' ? administration : administration.filter((item) => item.to !== '/users')
+  // Keep the detail header, permission checks and process controls mounted for the
+  // same server. Navigating to a different server must still reset all of them.
+  const pageKey = /^\/servers\/[^/]+/.exec(location.pathname)?.[0] ?? location.pathname
+  const accountNavigation = user.role === 'administrator' ? administration : administration.filter((item) => (item.to !== '/users' && item.to !== '/nodes'))
 
   useEffect(() => {
     if (sidebarSaveInFlight.current) return
@@ -111,10 +116,16 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
   }, [])
 
   const pageTitle = useMemo(() => {
-    if (location.pathname.startsWith('/servers/')) return registeredServers.find((server) => location.pathname.includes(server.id))?.name ?? 'Server'
-    if (location.pathname === '/machine/history') return 'Machine history'
+    if (location.pathname.startsWith('/servers/nodes/')) return uiPreferences.language === 'ru' ? 'Удалённый сервер' : 'Remote server'
+    if (location.pathname.startsWith('/servers/')) return registeredServers.find((server) => location.pathname.includes(server.id))?.name ?? (uiPreferences.language === 'ru' ? 'Сервер' : 'Server')
+    if (location.pathname === '/machine/history') {
+      const remote = user.role === 'administrator' && new URLSearchParams(location.search).get('source')?.startsWith('node:')
+      return remote
+        ? (uiPreferences.language === 'ru' ? 'Удалённая история' : 'Remote history')
+        : (uiPreferences.language === 'ru' ? 'История компьютера' : 'Machine history')
+    }
     return [...operations, ...library, ...accountNavigation].find((item) => item.to === location.pathname)?.label ?? workspaceName
-  }, [location.pathname, accountNavigation, workspaceName, registeredServers])
+  }, [location.pathname, location.search, uiPreferences.language, user.role, accountNavigation, workspaceName, registeredServers])
 
   return (
     <div className={`app-frame theme-${uiPreferences.theme} accent-${uiPreferences.accent} density-${uiPreferences.density} ${uiPreferences.reducedMotion ? 'motion-reduced' : ''} ${collapsed ? 'sidebar-collapsed' : ''}`}>
@@ -122,7 +133,7 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
       <aside className={`sidebar ${mobileOpen ? 'mobile-open' : ''}`}>
         <div className="brand-row">
           <NavLink to="/" className="brand-mark" aria-label={translateText('MMSManager dashboard', currentLocale())}><BrandGlyph /><span className="brand-name" data-no-translate>MMSManager</span></NavLink>
-          <IconButton icon={collapsed ? PanelLeftOpen : PanelLeftClose} label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} className="collapse-sidebar" aria-expanded={!collapsed} aria-busy={sidebarSaving} onClick={toggleSidebar} />
+          <IconButton icon={collapsed ? PanelLeftOpen : PanelLeftClose} label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} data-guide-target="sidebar-toggle" className="collapse-sidebar" aria-expanded={!collapsed} aria-busy={sidebarSaving} onClick={toggleSidebar} />
           <IconButton icon={X} label="Close navigation" className="close-mobile" onClick={() => setMobileOpen(false)} />
         </div>
 
@@ -152,14 +163,15 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="topbar-left"><IconButton icon={Menu} label="Open navigation" className="menu-mobile" onClick={() => setMobileOpen(true)} /><span className="topbar-page" data-no-translate={location.pathname.startsWith('/servers/') || ![...operations, ...library, ...accountNavigation].some((item) => item.to === location.pathname) ? '' : undefined}>{pageTitle}</span><span className="breadcrumb-divider">/</span><span className="breadcrumb-current">Workspace</span></div>
+          <div className="topbar-left"><IconButton icon={Menu} label="Open navigation" data-guide-target="mobile-menu" className="menu-mobile" onClick={() => setMobileOpen(true)} /><span className="topbar-page" data-no-translate={location.pathname.startsWith('/servers/') || ![...operations, ...library, ...accountNavigation].some((item) => item.to === location.pathname) ? '' : undefined}>{pageTitle}</span><span className="breadcrumb-divider">/</span><span className="breadcrumb-current">Workspace</span></div>
           <div className="topbar-actions"><button className="top-search" onClick={() => setSearchOpen(true)}><Search size={15} /><span>Search pages</span><kbd data-no-translate>Ctrl K</kbd></button><span className="topbar-separator" /><TopbarMachineStatus />{user.role === 'administrator' && <Button kind="primary" icon={FilePlus2} onClick={onCreate} className="top-create">Create server</Button>}</div>
         </header>
         {sidebarPreferenceError && <div className="sidebar-preference-error" role="status">Sidebar preference could not be saved.</div>}
-        <div className="page-content" key={location.pathname}>{children}</div>
+        <div className="page-content" key={pageKey}><GuideUnavailableNotice/><TourInvitation id="welcome" />{children}</div>
       </main>
       {searchOpen && <QuickSearch onClose={() => setSearchOpen(false)} includeUsers={user.role === 'administrator'} registeredServers={registeredServers} />}
       {overlay}
+      <div data-guide-layer />
     </div>
   )
 }
@@ -196,7 +208,7 @@ function QuickSearch({ onClose, includeUsers, registeredServers }: { onClose: ()
     ...operations.map(({ label, to, icon }) => ({ label, to, icon, group: 'Workspace' })),
     { label: 'Machine history', to: '/machine/history', icon: CalendarDays, group: 'Machine' },
     ...library.map(({ label, to, icon }) => ({ label, to, icon, group: 'Library' })),
-    ...administration.filter((item) => includeUsers || item.to !== '/users').map(({ label, to, icon }) => ({ label, to, icon, group: 'Account' })),
+    ...administration.filter((item) => includeUsers || (item.to !== '/users' && item.to !== '/nodes')).map(({ label, to, icon }) => ({ label, to, icon, group: 'Account' })),
     ...registeredServers.map((server) => ({ label: server.name, to: `/servers/${server.id}/overview`, icon: Server, group: 'Servers', dynamicLabel: true })),
   ]
   const shown = entries.filter((entry) => entry.label.toLowerCase().includes(query.toLowerCase()))

@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && cp src/servers/world-trash-fs.py dist/servers/",
     "start": "node dist/server.js",
     "auth:recover": "tsx src/recover-admin.ts",
     "lint": "eslint src",
@@ -20,19 +20,21 @@
     "@fastify/rate-limit": "^11.3.0",
     "@mmsmanager/shared": "workspace:*",
     "@node-rs/argon2": "^2.2.2",
-    "archiver": "^7.0.1",
+    "archiver": "8.0.0",
     "better-sqlite3": "13.2.0",
     "drizzle-orm": "0.45.4",
     "fastify": "5.12.8",
     "sharp": "^0.35.5",
     "systeminformation": "5.33.21",
-    "yauzl": "3.2.0"
+    "ws": "8.23.0",
+    "yauzl": "3.2.1"
   },
   "devDependencies": {
     "@eslint/js": "9.17.0",
     "@types/archiver": "^8.0.0",
     "@types/better-sqlite3": "9.6.0",
     "@types/node": "26.6.6",
+    "@types/ws": "8.18.1",
     "@types/yauzl": "2.10.3",
     "drizzle-kit": "0.31.11",
     "eslint": "9.17.0",

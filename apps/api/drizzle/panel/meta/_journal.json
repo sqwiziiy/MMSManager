@@ -1,0 +1,1 @@
+{"version":"7","dialect":"sqlite","entries":[{"idx":0,"version":"6","when":1797578729532,"tag":"0000_history_storage","breakpoints":true},{"idx":1,"version":"6","when":1797690000000,"tag":"0001_remote_access","breakpoints":true},{"idx":2,"version":"6","when":1797699900000,"tag":"0002_delegation","breakpoints":true}]}

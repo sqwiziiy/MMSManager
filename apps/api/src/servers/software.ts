@@ -1,8 +1,11 @@
+import {planCore,publishCore,undoCore} from './software-publication.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, rename, rm } from 'node:fs/promises'
+import { closeSync, constants, fstatSync } from 'node:fs'
+import {realpath} from 'node:fs/promises'
+import {lstat,mkdir,open,readdir,rename,rm,openSync} from './scoped-filesystem.js'
 import { join, relative, resolve, sep } from 'node:path'
 import yauzl from 'yauzl'
+import {crc32} from 'node:zlib'
 import type { Entry, ZipFile } from 'yauzl'
 import { and, desc, eq, isNull, or } from 'drizzle-orm'
 import { minecraftVersionIdSchema, type ServerSoftwareChangeRequest, type ServerSoftwareCorrectionRequest, type ServerSoftwareDetection } from '@mmsmanager/shared'
@@ -105,6 +108,29 @@ async function jarEvidence(path: string): Promise<JarEvidence | null> {
   finally { if (zip) zip.close(); else closeSync(fd) }
 }
 
+// Read every member sequentially with yauzl's declared-size validation and CRC.
+async function verifyCompleteJar(file:string,signal:AbortSignal){
+  const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW)
+  const zip=await new Promise<ZipFile>((ok,bad)=>yauzl.fromFd(fd,{lazyEntries:true,autoClose:false,strictFileNames:true,validateEntrySizes:true},(e,z)=>e||!z?bad(e):ok(z))).catch(e=>{closeSync(fd);throw e})
+  try{
+    await new Promise<void>((ok,bad)=>{
+      let total=0,count=0,manifest=false
+      zip.on('error',bad).once('end',()=>manifest?ok():bad(new ServerSoftwareError('SOFTWARE_STAGE_INVALID','JAR manifest missing.')))
+      zip.on('entry',(entry:Entry)=>{
+        if(signal.aborted||++count>100000||(total+=entry.uncompressedSize)>1024*1024*1024)return bad(new ServerSoftwareError('SOFTWARE_STAGE_INVALID','JAR verification stopped.'))
+        if(entry.fileName.toUpperCase()==='META-INF/MANIFEST.MF')manifest=true
+        zip.openReadStream(entry,(err,stream)=>{
+          if(err||!stream)return bad(err)
+          let crc=0
+          stream.on('data',(b:Buffer)=>{crc=crc32(b,crc);if(signal.aborted)stream.destroy(new Error('Cancelled'))})
+          stream.once('error',bad).once('end',()=>{if(crc!==(entry.crc32>>>0))bad(new ServerSoftwareError('SOFTWARE_STAGE_INVALID','JAR checksum mismatch.'));else zip.readEntry()})
+        })
+      })
+      zip.readEntry()
+    })
+  }finally{zip.close()}
+}
+export type SoftwareWatch={signal:AbortSignal; started:(id:string)=>void; publishing:()=>void}
 export class ServerSoftwareService {
   constructor(
     private readonly db: AppDatabase,
@@ -157,36 +183,38 @@ export class ServerSoftwareService {
     })
   }
 
-  async replace(serverId: string, input: ServerSoftwareChangeRequest, actorUserId: string) {
+  async replace(serverId: string, input: ServerSoftwareChangeRequest, actorUserId: string, watch?:SoftwareWatch) {
     let row = this.serverRow(serverId)
     this.requireAdminManaged(row)
     if (row.name !== input.confirmation) throw new ServerSoftwareError('SERVER_NAME_CONFIRMATION_MISMATCH', 'Type the exact server name to confirm this action.')
     if (!input.compatibilityAcknowledged) throw new ServerSoftwareError('SOFTWARE_WARNING_REQUIRED', 'Confirm that mods, plugins and worlds may not be compatible with the selected server software.')
     if (!row.javaPath || !row.javaMajor) throw new ServerSoftwareError('JAVA_NOT_VERIFIED', 'Choose and verify a Java runtime before changing server software.')
 
-    // The full archive is created and verified before the live core is changed.
-    const backup = await this.backups.createSafety(serverId, actorUserId)
-    const verifiedBackup = await this.backups.preview(serverId, backup.id)
-    if (!verifiedBackup.integrityValid) throw new ServerSoftwareError('SOFTWARE_BACKUP_VERIFY_FAILED', 'The pre-change backup did not pass integrity verification. No server files were changed.')
+    // Keep the stopped-server gate from the snapshot through registry commit. Never
+    // release it between verification and publication of a new core.
     const stageId = randomUUID()
     return this.processes.withStoppedServerOperation(serverId, async () => {
       row = this.serverRow(serverId)
       this.requireAdminManaged(row)
-      // Deletion uses the same stopped-server lock. Verify again after acquiring it.
-      if (!(await this.backups.preview(serverId, backup.id)).integrityValid) throw new ServerSoftwareError('SOFTWARE_BACKUP_VERIFY_FAILED', 'The pre-change safety snapshot is unavailable.')
+      const backup = {id:await this.backups.createWorldSafetyLocked(serverId,actorUserId,watch?.signal)}
+      const verified=await this.backups.preview(serverId,backup.id,!!watch,!!watch)
+      if(!verified.integrityValid || (watch && !verified.canRestore))throw new ServerSoftwareError('SOFTWARE_BACKUP_VERIFY_FAILED','The complete verified pre-change backup is unavailable.')
+      if(watch)await this.backups.requireCoreDisjoint(serverId,backup.id,row.jarName)
+      watch?.signal.throwIfAborted()
       if (row.name !== input.confirmation) throw new ServerSoftwareError('SERVER_NAME_CONFIRMATION_MISMATCH', 'The server name changed before replacement. Review the confirmation and retry.')
       const directory = await this.safeManagedDirectory(row)
-      const stage = join(directory, `.mmsmanager-software-stage-${stageId}`)
-      const rollback = await this.createRollbackDirectory(directory, stageId)
+      const rollback = watch ? await this.createNodeRollback(serverId,stageId) : await this.createRollbackDirectory(directory, stageId)
+      const stage = watch?join(rollback,'.stage'):join(directory, `.mmsmanager-software-stage-${stageId}`)
       await mkdir(stage, { mode: 0o700 })
       const movedOld: string[] = []
       const movedNew: string[] = []
+      let durable:unknown
       let startScriptInstalled = false
       let stagedJarName: string | null = null
       let stagedOperationId: string | null = null
       const oldCoreManifest: CoreIdentity[] = []
       try {
-        const result = await this.installs.stageSoftwareChange(input, row, stage, actorUserId)
+        const result = await this.installs.stageSoftwareChange(input, row, stage, actorUserId, watch)
         stagedJarName = result.jarName
         stagedOperationId = result.operationId
         for (const installerHelper of ['run.sh', 'run.bat', 'user_jvm_args.txt']) {
@@ -196,6 +224,15 @@ export class ServerSoftwareService {
           await rm(join(stage, installerHelper), { force: false })
         }
         await this.verifyStage(stage, input.software, result.jarName)
+        if(watch){
+          if(row.jarName && !/^[^/\\]+\.jar$/i.test(row.jarName))throw new ServerSoftwareError('SOFTWARE_CORE_UNSAFE','Invalid registered core name.')
+          if(result.jarName)await verifyCompleteJar(join(stage,result.jarName),watch.signal)
+          if(input.software==='fabric'){
+            const evidence=await jarEvidence(join(stage,'server.jar'))
+            if(evidence?.mainClass!=='net.fabricmc.installer.ServerLauncher'||evidence.fabricVersion!==input.version||evidence.fabricLoader!==input.loaderVersion)
+              throw new ServerSoftwareError('SOFTWARE_STAGE_INVALID','The Fabric launcher does not match the selected release.')
+          }
+        }
         const currentCorePaths = [...new Set([...CORE_PATHS, ...(row.jarName && !row.jarName.includes('/') && !row.jarName.includes('\\') ? [row.jarName] : []), ...(result.jarName && !result.jarName.includes('/') && !result.jarName.includes('\\') ? [result.jarName] : [])])]
         for (const name of currentCorePaths) {
           const source = join(directory, name)
@@ -203,6 +240,41 @@ export class ServerSoftwareService {
           if (!stat) continue
           if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) throw new ServerSoftwareError('SOFTWARE_CORE_UNSAFE', `The existing ${name} server file cannot be safely replaced.`)
           oldCoreManifest.push({ name, dev: stat.dev, ino: stat.ino, directory: stat.isDirectory() })
+        }
+        if(watch){
+          const opts=jvmOptionsSchema.parse(JSON.parse(row.jvmOptionsJson))
+          const script=generatedStartScript(row.javaPath!,{minMemoryMb:row.minMemoryMb,maxMemoryMb:row.maxMemoryMb,jvmOptions:opts},result.jarName??'server.jar',result.launch)
+          const oldScript=await optionalLstat(join(directory,'start.sh'))
+          // An untracked/custom launcher is operator data. It is not executed by MMSManager.
+          let tracked=!oldScript
+          if(oldScript&&row.startScriptSha256&&oldScript.isFile()&&oldScript.nlink===1&&oldScript.size<=32768){
+            const f=await open(join(directory,'start.sh'),constants.O_RDONLY|constants.O_NOFOLLOW)
+            try{tracked=createHash('sha256').update(await f.readFile()).digest('hex')===row.startScriptSha256}finally{await f.close()}
+          }
+          if(tracked){const f=await open(join(stage,'start.sh'),'wx',0o700);try{await f.writeFile(script)}finally{await f.close()}}
+          const plan=await planCore(directory,rollback,stage,currentCorePaths.filter(n=>tracked||n!=='start.sh'),watch.signal)
+          watch.signal.throwIfAborted()
+          const old={software:row.software,loader:row.loader,version:row.version,jarName:row.jarName,requiredJavaMajor:row.requiredJavaMajor,startScriptSha256:row.startScriptSha256}
+          const detail=JSON.stringify({rollbackId:stageId,backupId:backup.id,operationId:result.operationId,old,next:{software:input.software,version:input.version,jarName:result.jarName},oldCoreManifest,remotePublication:plan})
+          watch.publishing()
+          this.db.insert(localServerEvents).values({serverId,actorUserId,action:'server-software-recovery-required',outcome:'failure',occurredAt:new Date(this.now()).toISOString(),detail}).run()
+          durable=plan
+          await publishCore(directory,rollback,stage,plan)
+          const at=new Date(this.now()).toISOString()
+          this.db.transaction(tx=>{
+            const n=tx.update(localServers).set({software:input.software==='forge'||input.software==='neoforge'?'unknown':input.software,
+              loader:input.software==='forge'||input.software==='neoforge'?input.software:null,version:input.version,jarName:result.jarName,requiredJavaMajor:result.requiredJavaMajor,
+              startScriptSha256:tracked?createHash('sha256').update(script).digest('hex'):null,updatedAt:at}).where(and(eq(localServers.id,serverId),isNull(localServers.removedAt))).run()
+            if(n.changes!==1)throw new ServerSoftwareError('SERVER_NOT_FOUND','The registration changed.')
+            tx.insert(localServerEvents).values({serverId,actorUserId,action:'server-software-replaced',outcome:'success',occurredAt:at,detail}).run()
+          })
+          // Only the empty staging directory is disposable after durable commit.
+          return {serverId,software:input.software,version:input.version,backupId:backup.id,operationId:result.operationId}
+        }
+        for(const entry of oldCoreManifest){
+          const name=entry.name,source=join(directory,name)
+          const same=await lstat(source)
+          if(same.dev!==entry.dev||same.ino!==entry.ino)throw new ServerSoftwareError('SOFTWARE_RECOVERY_REQUIRED','Core identity changed before publication.')
           await rename(source, join(rollback, name))
           movedOld.push(name)
         }
@@ -246,6 +318,21 @@ export class ServerSoftwareService {
         })
         return { serverId, software: input.software, version: input.version, backupId: serverBackupId, operationId: result.operationId }
       } catch (error) {
+        if(watch&&durable){
+          try{
+            await undoCore(directory,rollback,durable)
+            this.db.insert(localServerEvents).values({serverId,actorUserId,action:'server-software-rolled-back',outcome:'success',occurredAt:new Date(this.now()).toISOString(),detail:JSON.stringify({rollbackId:stageId})}).run()
+          }catch{throw new ServerSoftwareError('SOFTWARE_RECOVERY_REQUIRED','Review the retained journal, previous core and verified safety snapshot on this node.')}
+          throw new ServerSoftwareError('INTERRUPTED_ROLLED_BACK','The uncommitted software change was rolled back.')
+        }
+        if(watch){
+          // Nothing in the active directory has been mutated before the durable intent.
+          // Keep the private stage, including partially written files, out of game data.
+          this.db.update(serverInstallOperations).set({partialDirectory:null}).where(eq(serverInstallOperations.partialDirectory, stage)).run()
+          if(watch.signal.aborted)throw new ServerSoftwareError('INSTALL_CANCELLED','Software change cancelled before publication.')
+          if(error instanceof ServerSoftwareError||error instanceof ServerInstallError)throw error
+          throw new ServerSoftwareError('SOFTWARE_CHANGE_FAILED','Staging failed. The original software and recovery snapshot were retained.')
+        }
         let recoveryFailed = false
         try {
           if (startScriptInstalled) await rm(join(directory, 'start.sh'), { force: true })
@@ -278,10 +365,20 @@ export class ServerSoftwareService {
       if (!latest || !['server-software-replaced', 'server-software-recovery-required'].includes(latest.action)) throw new ServerSoftwareError('SOFTWARE_ROLLBACK_UNAVAILABLE', 'There is no unapplied previous server core available for rollback.')
       const data = this.parseReplacementDetail(latest.detail)
       const directory = await this.safeManagedDirectory(row)
-      const privateRoot = await this.requirePrivateDirectory(directory)
-      const rollback = join(privateRoot, SOFTWARE_ROLLBACK_DIRECTORY, data.rollbackId)
+      const journal=JSON.parse(latest.detail) as {remotePublication?:unknown}
+      const rollback = journal.remotePublication
+        ? join(this.servers.dataDirectory,'node-software-recovery',serverId,data.rollbackId)
+        : join(await this.requirePrivateDirectory(directory), SOFTWARE_ROLLBACK_DIRECTORY, data.rollbackId)
       const rollbackStat = await lstat(rollback).catch(() => null)
       if (!rollbackStat?.isDirectory() || rollbackStat.isSymbolicLink() || await realpath(rollback).catch(() => '') !== rollback) throw new ServerSoftwareError('SOFTWARE_ROLLBACK_UNAVAILABLE', 'The saved previous core is missing or unsafe; no files were changed.')
+      if(journal.remotePublication){
+        if(latest.action!=='server-software-recovery-required')throw new ServerSoftwareError('SOFTWARE_ROLLBACK_UNAVAILABLE','A completed node upgrade is not automatically reverted after a possible world-format change.')
+        await undoCore(directory,rollback,journal.remotePublication)
+        // The replacement registry and success event commit together. With an intent
+        // still outstanding, registry metadata is the prior profile.
+        this.db.insert(localServerEvents).values({serverId,actorUserId,action:'server-software-rolled-back',outcome:'success',occurredAt:new Date(this.now()).toISOString(),detail:JSON.stringify({rollbackId:data.rollbackId})}).run()
+        return {serverId,rolledBackTo:data.old.loader??data.old.software,version:data.old.version}
+      }
       const forward = join(rollback, 'forward-core')
       await mkdir(forward, { recursive: true, mode: 0o700 })
       const forwardStat = await lstat(forward)
@@ -315,6 +412,7 @@ export class ServerSoftwareService {
             if (oldIdentity) throw new ServerSoftwareError('SOFTWARE_ROLLBACK_UNAVAILABLE', `The original ${name} core file is missing from the rollback area.`)
             continue
           }
+          if(oldIdentity && (oldIdentity.dev!==stat.dev||oldIdentity.ino!==stat.ino||oldIdentity.directory!==stat.isDirectory()))throw new ServerSoftwareError('SOFTWARE_RECOVERY_REQUIRED','The original core identity could not be verified.')
           if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) throw new ServerSoftwareError('SOFTWARE_CORE_UNSAFE', `The saved ${name} core file cannot be safely restored.`)
           await rename(previous, join(directory, name)); restoredOld.push(name)
         }
@@ -400,6 +498,16 @@ export class ServerSoftwareService {
     const stat = await lstat(path)
     if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(path).catch(() => '') !== path) throw new ServerSoftwareError('SOFTWARE_PATH_UNSAFE', 'The private MMSManager folder is not safe for software rollback data.')
     return path
+  }
+
+  private async createNodeRollback(serverId:string,id:string){
+    const root=join(this.servers.dataDirectory,'node-software-recovery',serverId)
+    await mkdir(root,{mode:0o700,recursive:true})
+    if(await realpath(root)!==root)throw new ServerSoftwareError('SOFTWARE_PATH_UNSAFE','Invalid private recovery directory.')
+    if((await readdir(root)).length>=16)throw new ServerSoftwareError('SOFTWARE_RECOVERY_LIMIT','Review and archive prior recovery copies on this node before another upgrade.')
+    const rollback=join(root,id)
+    await mkdir(rollback,{mode:0o700})
+    return rollback
   }
 
   private async createRollbackDirectory(directory: string, id: string): Promise<string> {

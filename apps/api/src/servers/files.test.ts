@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile, link } from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -12,7 +13,8 @@ import { localServerEvents, localServerFileRecoveries, localServerFileTrash, loc
 import { openDatabase } from '../db/client.js'
 import { ServerRegistry } from './registry.js'
 import { ServerProcessManager } from './processes.js'
-import { ServerFileService } from './files.js'
+import { inFileScope } from './scoped-filesystem.js'
+import { boundedFileEntries, ServerFileService } from './files.js'
 import { ServerFileAccessService } from '../auth/file-access.js'
 import { FileLimitsService } from './file-limits.js'
 import { DEFAULT_FILE_LIMITS, fileLimitsSchema } from '@mmsmanager/shared'
@@ -72,6 +74,37 @@ describe('managed server file manager', () => {
     }
   })
 
+  it('gives the disabled node service ordinary-only access exclusively during an authenticated file scope', async () => {
+    const actor='runtime-service', at=new Date().toISOString()
+    await opened.db.insert(users).values({id:actor,username:actor,usernameKey:actor,displayName:actor,passwordHash:'!',role:'member',enabled:false,createdAt:at,updatedAt:at,passwordChangedAt:at}).run()
+    const call=<T>(fn:()=>Promise<T>)=>inFileScope([serverDirectory,join(temp,'server-file-recoveries')],fn)
+    await mkdir(join(serverDirectory,'custom-island'))
+    await writeFile(join(serverDirectory,'custom-island','level.dat'),'fixture')
+    await writeFile(join(serverDirectory,'ordinary.txt'),'before')
+    await expect(service.list(managedId,'',actor)).rejects.toMatchObject({code:'FILE_PROTECTED'})
+    await writeFile(join(serverDirectory,'bukkit.yml'),'settings: {}')
+    await writeFile(join(serverDirectory,'config','paper-global.yml'),'_version: 30')
+    await expect(call(()=>service.checkUpload(managedId,actor,'COMMANDS.YML',4))).rejects.toMatchObject({code:'FILE_PROTECTED'})
+    await expect(call(()=>service.rename(managedId,actor,'ordinary.txt','spigot.yml'))).rejects.toMatchObject({code:'FILE_PROTECTED'})
+    await expect(call(()=>service.read(managedId,'config/paper-global.yml',actor))).rejects.toMatchObject({code:'FILE_PROTECTED'})
+    const listing=await call(()=>service.list(managedId,'',actor))
+    expect(listing.entries.map(e=>e.name)).toContain('ordinary.txt')
+    for(const name of ['world','custom-island','mods','server.properties','server.jar','rcon.password','bukkit.yml'])expect(listing.entries.map(e=>e.name)).not.toContain(name)
+    await expect(call(()=>service.create(managedId,actor,'custom-island/ignored.txt','file','x'))).rejects.toMatchObject({code:'FILE_PROTECTED'})
+    await expect(call(()=>service.read(managedId,'server.properties',actor))).rejects.toMatchObject({code:'FILE_PROTECTED'})
+    await call(()=>service.create(managedId,actor,'empty','folder'))
+    await call(()=>service.upload(managedId,actor,'empty','notes.txt',Readable.from(['new']),()=>false))
+    const {sha256}=await call(()=>service.read(managedId,'ordinary.txt',actor));expect(sha256).toBeTruthy()
+    await call(()=>service.writeText(managedId,actor,'ordinary.txt','after',sha256!))
+    await expect(call(()=>service.writeText(managedId,actor,'ordinary.txt','late',sha256!))).rejects.toThrow()
+    await call(()=>service.rename(managedId,actor,'empty/notes.txt','doc.txt'))
+    await call(()=>service.move(managedId,actor,'empty/doc.txt','config'))
+    expect(await call(()=>downloadBytesResult(service.download(managedId,'config/doc.txt',actor)))).toEqual(Buffer.from('new'))
+    await call(()=>service.trash(managedId,actor,'config/doc.txt'))
+    expect(await readFile(join(serverDirectory,'ordinary.txt'),'utf8')).toBe('after')
+    expect(opened.db.select({enabled:users.enabled,role:users.role}).from(users).where(eq(users.id,actor)).get()).toEqual({enabled:false,role:'member'})
+    async function downloadBytesResult(d:ReturnType<ServerFileService['download']>){return downloadBytes(await d)}
+  })
   it('lists scoped files, creates folders and text files, uploads, downloads, and moves without overwriting', async () => {
     const root = await service.list(managedId, '', userId)
     expect(root.entries.map((item) => item.name)).toContain('readme.txt')
@@ -468,6 +501,28 @@ describe('managed server file manager', () => {
     await expect(processes.withStoppedServerOperation(managedId, async () => true)).resolves.toBe(true)
     expect((await opened.db.select().from(localServerEvents).where(eq(localServerEvents.serverId, managedId)).all()).map((event) => event.action)).toContain('server-export-created')
     expect(await readFile(outside, 'utf8')).toBe('outside stays private')
+  })
+
+  it('bounds actual directory scans before building a list or proving that a name is unique', async () => {
+    const folder = join(serverDirectory, 'bounded-files')
+    await mkdir(folder)
+    for (const name of ['a','b','c']) await writeFile(join(folder, name), '')
+    const scan = async (limit:number) => {
+      const names:string[] = []
+      for await (const entry of boundedFileEntries(folder, limit)) names.push(entry.name)
+      return names.sort()
+    }
+    await expect(scan(2)).rejects.toMatchObject({code:'FILE_TREE_LIMIT'})
+    await expect(scan(3)).resolves.toEqual(['a','b','c'])
+  })
+
+  it('rejects a changed export input without publishing a successful archive and releases the server lock', async () => {
+    await opened.db.insert(localServerRuntime).values({ serverId: managedId, status: 'stopped', updatedAt: new Date().toISOString() }).run()
+    const archive = await service.exportZip(managedId, userId)
+    appendFileSync(join(serverDirectory, 'readme.txt'), 'updated after directory scan')
+    const consume = async () => { let size = 0; for await (const chunk of archive.stream) size += Buffer.byteLength(chunk as Buffer); return size }
+    await expect(consume()).rejects.toMatchObject({code: 'SERVER_EXPORT_CHANGED'})
+    await expect(processes.withStoppedServerOperation(managedId, async () => true)).resolves.toBe(true)
   })
 
   it('refuses server exports unless the runtime is explicitly stopped', async () => {

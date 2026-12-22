@@ -1,0 +1,138 @@
+.nodes-page {
+  display: grid;
+  gap: 18px;
+}
+.nodes-page .page-heading,
+.nodes-page .section-heading {
+  margin-bottom: 0;
+}
+.node-add,
+.node-actions,
+.node-title,
+.node-ticket {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.node-add {
+  margin-top: 16px;
+  align-items: end;
+}
+.node-add label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.node-add input {
+  background: var(--surface-subtle);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  max-width: 100%;
+}
+.node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.node-card {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.node-icon {
+  color: var(--accent);
+  background: var(--accent-soft);
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+.node-title h3 {
+  margin: 0;
+  flex: 1;
+}
+.node-card dl,
+.node-card ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.node-card dl div,
+.node-card li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line-quiet);
+}
+.node-card dd {
+  margin: 0;
+  text-align: end;
+}
+.node-card dt,
+.node-card p,
+.node-card small,
+.node-ticket p {
+  color: var(--text-muted);
+}
+.node-ticket,
+.node-confirm {
+  padding: 12px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.node-ticket p,
+.node-confirm p {
+  margin: 6px 0 10px;
+}
+.node-setup-guide {
+  margin-top: 16px;
+  max-width: 100%;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.node-setup-steps {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding-inline-start: 22px;
+}
+.node-setup-steps li { min-width: 0; padding-inline-start: 4px; }
+.node-setup-steps p, .node-release-controls span { color: var(--text-secondary); }
+.node-setup-steps p { margin: 5px 0 8px; overflow-wrap: anywhere; }
+.node-release-controls, .node-ca-choice, .node-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.node-command {
+  background: var(--surface-subtle);
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  max-width: 100%;
+}
+.node-command code { flex: 1 1 24ch; min-width: 0; overflow-wrap: anywhere; user-select: all; }
+.node-update-note { margin: 0; }
+.node-install-command {
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  max-width: 100%;
+  margin: 8px 0;
+  padding: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}

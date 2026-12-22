@@ -1,3 +1,4 @@
+import { withProcessOperation } from './process-exit.js'
 import { randomUUID } from 'node:crypto'
 import { and, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import type { ServerAutomation, ServerAutomationJob, ServerAutomationUpdate, ServerRestartJob, ServerRestartScheduleUpdate } from '@mmsmanager/shared'
@@ -104,6 +105,7 @@ export class ServerAutomationService {
     private readonly timeZone: string,
     private readonly now: () => number = Date.now,
     private readonly processes?: RestartProcessControl,
+    private readonly scope:<T>(fn:()=>Promise<T>)=>Promise<T> = fn=>fn(),
   ) {
     new Intl.DateTimeFormat('en', { timeZone }).format(0)
   }
@@ -286,8 +288,10 @@ export class ServerAutomationService {
     if (!row) throw new ServerAutomationError('AUTOMATION_JOB_NOT_FOUND', 'The scheduled task was not found for this server.')
     if (row.status !== 'missed' || row.acknowledgedAt) throw new ServerAutomationError('AUTOMATION_JOB_NOT_ACKNOWLEDGEABLE', 'Only a missed schedule that has not been acknowledged can be acknowledged.')
     const at = new Date(this.now()).toISOString()
-    this.db.update(localServerAutomationJobs).set({ acknowledgedAt: at }).where(eq(localServerAutomationJobs.id, jobId)).run()
-    this.event(serverId, actorUserId, 'server-backup-schedule-missed-acknowledged', 'success', { jobId })
+    this.db.transaction(tx=>{
+      tx.update(localServerAutomationJobs).set({ acknowledgedAt: at }).where(eq(localServerAutomationJobs.id, jobId)).run()
+      tx.insert(localServerEvents).values({serverId,actorUserId,action:'server-backup-schedule-missed-acknowledged',outcome:'success',occurredAt:at,detail:JSON.stringify({jobId})}).run()
+    })
     return this.get(serverId)
   }
 
@@ -323,7 +327,7 @@ export class ServerAutomationService {
       const controller = new AbortController()
       this.abortControllers.set(jobId, controller)
       try {
-        const backup = await this.backups.create(row.serverId, null, { signal: controller.signal, origin: 'scheduled' })
+        const backup = await this.scope(()=>this.backups.create(row.serverId, null, { signal: controller.signal, origin: 'scheduled' }))
         const finishedAt = new Date(this.now()).toISOString()
         this.db.update(localServerAutomationJobs).set({ status: 'completed', finishedAt, backupId: backup.id }).where(eq(localServerAutomationJobs.id, jobId)).run()
         const nextAfterCompletion = new Date(nextAutomationInstant({ frequency: row.frequency, localTime: row.localTime, weekday: row.weekday, timeZone: row.timeZone }, Math.max(this.now(), dueAt))).toISOString()
@@ -424,7 +428,7 @@ export class ServerAutomationService {
     }
     try {
       if (!this.processes) throw new ServerAutomationError('RESTART_PROCESS_SERVICE_UNAVAILABLE', 'The local process manager is unavailable.')
-      await this.processes.restartScheduled(job.serverId, schedule.onlyWhenEmpty)
+      await withProcessOperation({kind:'schedule',action:'restart',id:job.id},()=>this.processes!.restartScheduled(job.serverId,schedule.onlyWhenEmpty))
       this.finishRestartJob(job.id, job.serverId, job.scheduledFor, 'executed', 'completed', null)
       this.event(job.serverId, null, 'server-restart-schedule-executed', 'success', { jobId: job.id, scheduledFor: job.scheduledFor })
     } catch (error) {

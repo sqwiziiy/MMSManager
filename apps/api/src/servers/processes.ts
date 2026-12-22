@@ -1,3 +1,6 @@
+import { beginCgroup, endCgroup, fatalReport, cause, currentProcessOperation, withProcessOperation } from './process-exit.js'
+import { readExitSummary, type ProcessExitSummary } from '@mmsmanager/shared'
+import { parseCpuCounters, ProcessCpuSampler } from './process-cpu.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, chmod, mkdir, open, lstat, readFile, realpath, readdir } from 'node:fs/promises'
@@ -8,7 +11,8 @@ import { dirname, join, resolve } from 'node:path'
 import { asc, count, desc, eq, gt, isNull, lt, max, min, and, sql } from 'drizzle-orm'
 import type { FileHandle } from 'node:fs/promises'
 import type { AppDatabase } from '../db/client.js'
-import { localServerBackupRestores, localServerConsoleEntries, localServerEvents, localServerRemovalOperations, localServerRuntime, localServerSessions, localServerWorldOperations, localServers } from '../db/schema.js'
+import { localServerBackupRestores, localServerConsoleEntries, localServerEvents, localServerRemovalOperations, localServerRuntime, localServerSessions, localServerWorldOperations, worldTrash, localServers } from '../db/schema.js'
+import { gameInput } from '@mmsmanager/shared/remote'
 import { jvmOptionsSchema } from '@mmsmanager/shared'
 import type { ServerRuntime, ServerConsoleEntry, ServerConsoleSession, ServerPlayerList, ServerPlayerAction, ServerPlayerActionResult } from '@mmsmanager/shared'
 import type { ServerRegistry } from './registry.js'
@@ -23,6 +27,8 @@ const MAX_LOG_SEGMENT_BYTES = 16 * 1024 * 1024
 const MAX_TOTAL_RAW_LOG_BYTES = 256 * 1024 * 1024
 const MAX_LINE_BYTES = 8192
 const MAX_CONSOLE_ENTRIES = 5000
+const CONSOLE_TRANSACTION_LINES = 256
+type ConsoleWrite = typeof localServerConsoleEntries.$inferInsert
 const PLAYER_ACTION_COMMANDS: Record<ServerPlayerAction, (username: string | null) => string> = {
   kick: (username) => `kick ${username}`,
   ban: (username) => `ban ${username}`,
@@ -38,14 +44,27 @@ type OutputStream = 'stdout' | 'stderr'
 type LogSegment = { handle: FileHandle; index: number; size: number }
 type ManagedProcess = {
   child: ChildProcessWithoutNullStreams
+  profile: {javaMajor:number|null;javaVersion:string|null;minMemoryMb:number;maxMemoryMb:number;jvmOptions:import("@mmsmanager/shared").JvmOptions}
   launchId: string
+  startedAt:string
+  directory:string
+  dirIdentity:{dev:number;ino:number}
+  launchOperation:ReturnType<typeof currentProcessOperation>
+  stopOperation?:ReturnType<typeof currentProcessOperation>
+  cgroup:ReturnType<typeof beginCgroup>
+  lastResources?:{at:string;rssBytes:number|null;cpuPercent:number|null}
   sessionId: string | null
   stopRequested: boolean
+  stopDelivered?:boolean
   spawnFailed: boolean
   abandoned: boolean
+  rawBacklogNotified?:boolean
+  stdoutDiscard?:boolean
+  stderrDiscard?:boolean
   rawLogCapNotified: boolean
   closePromise: Promise<void>
   spawnRecorded: Promise<void>
+  lastHistorySampleAt?: number
   sampleTimer: NodeJS.Timeout | null
   stdoutDecoder: StringDecoder
   stderrDecoder: StringDecoder
@@ -76,7 +95,9 @@ function severityFor(line: string, stream: OutputStream): 'info' | 'warn' | 'err
 }
 
 function parsePlayerList(line: string): string[] | null {
-  const match = /(?:^|:\s*)There are (\d+) of a max of (\d+) players online:\s*(.*)$/.exec(line)
+  const body = serverReplyBody(line)
+  if(body===null)return null
+  const match = /^There are (\d+) of a max of (\d+) players online:\s*(.*)$/.exec(body)
   if (!match) return null
   const count = Number(match[1])
   const maximum = Number(match[2])
@@ -86,20 +107,27 @@ function parsePlayerList(line: string): string[] | null {
   return names
 }
 
+function serverReplyBody(line:string) {
+  // Do not interpret chat, plugin markers or arbitrary substrings as vanilla feedback.
+  return /^(?:\[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\] )?\[Server thread\/INFO\]: (.*)$/.exec(line)?.[1]
+    ?? /^\[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d INFO\]: (.*)$/.exec(line)?.[1] ?? null
+}
+
 function confirmsPlayerAction(action: ServerPlayerAction, username: string | null, line: string): boolean {
-  if (action === 'whitelist-list') return /There are (?:\d+ whitelisted players:|no whitelisted players\.?)/i.test(line)
+  const body=serverReplyBody(line); if(body===null)return false
+  if (action === 'whitelist-list') return /^(?:There are \d+ whitelisted (?:players|player\(s\)): [A-Za-z0-9_, ]+|There are no whitelisted players\.?)$/.test(body)
   if (!username) return false
   const name = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const patterns: Record<Exclude<ServerPlayerAction, 'whitelist-list'>, RegExp> = {
-    kick: new RegExp(`Kicked ${name} from the game`, 'i'),
-    ban: new RegExp(`Banned ${name}(?:\\s|$)`, 'i'),
-    pardon: new RegExp(`Pardoned player ${name}(?:\\s|$)`, 'i'),
-    op: new RegExp(`Made ${name} a server operator`, 'i'),
-    deop: new RegExp(`Made ${name} no longer a server operator`, 'i'),
-    'whitelist-add': new RegExp(`Added ${name} to the whitelist`, 'i'),
-    'whitelist-remove': new RegExp(`Removed ${name} from the whitelist`, 'i'),
+    kick: new RegExp(`Kicked ${name}(?: from the game$|: .+)`, 'i'),
+    ban: new RegExp(`Banned ${name}(?:: .+|$)`, 'i'),
+    pardon: new RegExp(`(?:Unbanned|Pardoned player) ${name}$`, 'i'),
+    op: new RegExp(`Made ${name} a server operator$`, 'i'),
+    deop: new RegExp(`Made ${name} no longer a server operator$`, 'i'),
+    'whitelist-add': new RegExp(`Added ${name} to the whitelist$`, 'i'),
+    'whitelist-remove': new RegExp(`Removed ${name} from the whitelist$`, 'i'),
   }
-  return patterns[action].test(line)
+  return new RegExp('^(?:'+patterns[action].source+')','i').test(body)
 }
 
 async function readBootId(): Promise<string> {
@@ -121,10 +149,10 @@ async function readProcessStartMarker(pid: number): Promise<string | null> {
 
 async function readProcessRssBytes(pid: number): Promise<number | null> {
   try {
-    const statm = (await readFile(`/proc/${pid}/statm`, 'utf8')).trim().split(/\s+/)
-    const residentPages = Number(statm[1])
-    if (!Number.isSafeInteger(residentPages) || residentPages < 0) return null
-    return residentPages * 4096
+    const status = await readFile(`/proc/${pid}/status`, 'utf8')
+    const kib = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status)?.[1]
+    const bytes = kib === undefined ? NaN : Number(kib) * 1024
+    return Number.isSafeInteger(bytes) ? bytes : null
   } catch (error) {
     if (isFsError(error) && error.code === 'ENOENT') return null
     return null
@@ -134,25 +162,30 @@ async function readProcessRssBytes(pid: number): Promise<number | null> {
 async function readProcessCpuSnapshot(pid: number): Promise<{ marker: string; processTicks: number; systemTicks: number } | null> {
   try {
     const [stat, systemStat] = await Promise.all([readFile(`/proc/${pid}/stat`, 'utf8'), readFile('/proc/stat', 'utf8')])
-    const close = stat.lastIndexOf(')')
-    if (close < 0) return null
-    const fields = stat.slice(close + 1).trim().split(/\s+/)
-    const marker = fields[19]
-    const userTicks = Number(fields[11])
-    const kernelTicks = Number(fields[12])
-    const cpuLine = systemStat.split('\n', 1)[0]?.trim().split(/\s+/)
-    const systemTicks = cpuLine?.[0] === 'cpu' ? cpuLine.slice(1, 9).reduce((total, value) => total + Number(value), 0) : NaN
-    if (!marker || !/^\d+$/.test(marker) || ![userTicks, kernelTicks, systemTicks].every(Number.isSafeInteger)) return null
-    return { marker, processTicks: userTicks + kernelTicks, systemTicks }
+    return parseCpuCounters(stat, systemStat)
   } catch { return null }
 }
 
 export class ServerProcessManager {
+  private readonly lastExits=new Map<string,ProcessExitSummary|undefined>()
+  private rememberExit(id:string,value:ProcessExitSummary|undefined){
+    if(this.lastExits.size>=256&&!this.lastExits.has(id))this.lastExits.delete(this.lastExits.keys().next().value!)
+    this.lastExits.set(id,value)
+  }
+  private lastExit(id:string) {
+    if(!this.lastExits.has(id)){
+      const row=this.db.get<{detail:string}>(sql`SELECT detail FROM local_server_events WHERE server_id=${id}
+        AND action IN ('server-stopped','server-crashed','server-process-recovery','server-unmanaged-process-cleared')
+        ORDER BY occurred_at DESC,id DESC LIMIT 1`)
+      this.rememberExit(id,readExitSummary(row?.detail))
+    }
+    return this.lastExits.get(id)
+  }
   private readonly children = new Map<string, ManagedProcess>()
   private readonly starting = new Set<string>()
   private readonly lifecycleOperations = new Set<string>()
   private readonly fileMutations = new Set<string>()
-  private readonly cpuSnapshots = new Map<string, { pid: number; marker: string; processTicks: number; systemTicks: number }>()
+  private readonly cpuSampler = new ProcessCpuSampler(readProcessCpuSnapshot)
   private readonly playerQueries = new Map<string, { promise: Promise<ServerPlayerList>; resolve: (value: ServerPlayerList) => void; timer: NodeJS.Timeout }>()
   private readonly playerActions = new Map<string, PendingPlayerAction[]>()
   private readonly logsDirectory: string
@@ -160,11 +193,17 @@ export class ServerProcessManager {
   private bootId = ''
   private rawLogQueue: Promise<void> = Promise.resolve()
   private totalRawLogBytes = 0
+  private rawPendingBytes = 0
 
+  private requireStoppedEvidence = false
+  requirePositiveStoppedEvidence() { this.requireStoppedEvidence = true }
+  private nodeDataGuard?: (id:string)=>boolean
+  setDataRecoveryGuard(guard:(id:string)=>boolean){this.nodeDataGuard=guard}
   private requireNoPendingWorldOperation(serverId: string): void {
+    if(this.nodeDataGuard?.(serverId))throw new ServerProcessError('DATA_RECOVERY_REQUIRED','Inspect the node data operation before changing or starting this server.')
     const pending = this.db.select({ id: localServerWorldOperations.id }).from(localServerWorldOperations)
       .where(and(eq(localServerWorldOperations.serverId, serverId), sql`${localServerWorldOperations.status} IN ('prepared', 'recovery-required')`)).get()
-    if (pending) throw new ServerProcessError('SERVER_WORLD_RECOVERY_REQUIRED', 'A world operation needs recovery before this server can be changed or started.')
+    if (pending || this.db.select({ id: worldTrash.id }).from(worldTrash).where(and(eq(worldTrash.serverId, serverId), eq(worldTrash.pending, true))).get()) throw new ServerProcessError('SERVER_WORLD_RECOVERY_REQUIRED', 'A world operation needs recovery before this server can be changed or started.')
   }
 
   constructor(
@@ -213,11 +252,13 @@ export class ServerProcessManager {
         const at = new Date(this.now()).toISOString()
         await this.updateRuntime(row.serverId, {
           status: 'crashed', processPid: null, processStartMarker: null, processBootId: null, processPort: null,
-          lastExitCode: row.lastExitCode, errorMessage: 'The previously managed process is no longer present after the API restart.',
+          lastExitCode: null, exitCodeUnavailable: true, errorMessage: 'The previously managed process is no longer present after the API restart.',
         })
         finishServerSession(this.db, row.serverId, at, 'crashed')
         recordStructuredServerEvent(this.db, { serverId: row.serverId, occurredAt: at, category: 'server', eventType: 'server_crashed', description: 'The previously owned process was no longer present after the API restarted.', confidence: 'high', source: 'panel-process' }, this.now)
-        await this.event(row.serverId, null, 'server-process-recovery', 'failure', 'The previous panel process was not found after the API restart.')
+        const exit:ProcessExitSummary={reason:'disappeared',signal:null,endedAt:at}
+        this.rememberExit(row.serverId,exit)
+        await this.event(row.serverId,null,'server-process-recovery','failure',JSON.stringify({exit,exitCode:null,pid:row.processPid,startTicks:row.processStartMarker,startedAt:row.startedAt,lastState:row.status,stopRequested:row.status==='stopping'?true:null,observedAfterRestart:true}))
       }
     }
   }
@@ -231,39 +272,52 @@ export class ServerProcessManager {
     return result
   }
 
-  async get(serverId: string): Promise<ServerRuntime> {
+  async get(serverId: string, ownedTelemetry = false): Promise<ServerRuntime> {
     const server = this.serverRow(serverId)
     const row = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
     const status: ServerRuntime['status'] = server.source === 'imported' || !server.managed
       ? 'external/unmanaged'
       : row?.status ?? 'stopped'
     const startedAt = row?.startedAt ?? null
-    const uptimeSeconds = startedAt && ['starting', 'running', 'stopping', 'external/unmanaged'].includes(status)
+    let uptimeSeconds = startedAt && ['starting', 'running', 'stopping', 'external/unmanaged'].includes(status)
       ? Math.max(0, (this.now() - Date.parse(startedAt)) / 1000)
       : null
+    const owned = this.children.get(serverId)
     let memoryRssBytes: number | null = null
     let cpuPercent: number | null = null
+    let cpuSampleState: NonNullable<ServerRuntime['cpuSampleState']> = ['running', 'starting', 'stopping'].includes(status) ? 'unavailable' : 'inactive'
     let verifiedOwnedProcess = false
     if (row?.processPid && row.processStartMarker && row.processBootId === this.bootId) {
       const marker = await readProcessStartMarker(row.processPid).catch(() => null)
       if (marker === row.processStartMarker) {
         verifiedOwnedProcess = true
         memoryRssBytes = await readProcessRssBytes(row.processPid)
-        const sample = await readProcessCpuSnapshot(row.processPid)
-        if (sample?.marker === marker) {
-          const previous = this.cpuSnapshots.get(serverId)
-          if (previous?.pid === row.processPid && previous.marker === marker && sample.systemTicks > previous.systemTicks && sample.processTicks >= previous.processTicks) {
-            cpuPercent = Math.min(100, Math.max(0, (sample.processTicks - previous.processTicks) / (sample.systemTicks - previous.systemTicks) * 100))
-          }
-          this.cpuSnapshots.set(serverId, { pid: row.processPid, ...sample })
+        const reading = await this.cpuSampler.sample(serverId, row.processPid, marker)
+        cpuPercent = reading.cpuPercent
+        cpuSampleState = reading.cpuSampleState
+        // RSS comes from a second /proc file; bracket the read as well as the CPU sample.
+        if (await readProcessStartMarker(row.processPid).catch(() => null) !== marker) {
+          verifiedOwnedProcess = false; memoryRssBytes = null; cpuPercent = null; cpuSampleState = 'unavailable'
         }
       }
     }
-    if (!row?.processPid || memoryRssBytes === null) this.cpuSnapshots.delete(serverId)
-    if (status === 'running' && verifiedOwnedProcess && this.children.has(serverId) && memoryRssBytes !== null) {
+    if (!verifiedOwnedProcess) this.cpuSampler.clear(serverId)
+    if(verifiedOwnedProcess && owned && this.children.get(serverId)===owned && (memoryRssBytes!==null||cpuPercent!==null)){
+      owned.lastResources={at:new Date(this.now()).toISOString(),rssBytes:memoryRssBytes,cpuPercent}
+    }
+    const sampledAt = performance.now()
+    if (status === 'running' && verifiedOwnedProcess && owned && this.children.get(serverId) === owned && memoryRssBytes !== null
+      && sampledAt - (owned.lastHistorySampleAt ?? -Infinity) >= 1_000) {
+      owned.lastHistorySampleAt = sampledAt
       recordServerResourceSample(this.db, serverId, new Date(this.now()).toISOString(), { cpuPercent, memoryRssBytes, uptimeSeconds })
     }
     const portConfiguration = await this.servers.getPortConfiguration(serverId)
+    if (ownedTelemetry && (!verifiedOwnedProcess || !owned || owned.child.exitCode !== null || owned.child.signalCode !== null
+      || owned.child.pid !== row?.processPid || this.children.get(serverId) !== owned)) {
+      // Only a live, owned game may contribute process observations. Persistent status alone
+      // is never authority to infer uptime across a lost process handle or reused PID.
+      cpuPercent = null; memoryRssBytes = null; uptimeSeconds = null
+    }
     const processPort = row && ['starting', 'running', 'stopping', 'external/unmanaged'].includes(row.status) ? row.processPort ?? null : null
     const processPortUnknown = Boolean(server.source === 'created' && server.managed && row && ['running', 'external/unmanaged'].includes(row.status) && processPort === null)
     return {
@@ -272,7 +326,7 @@ export class ServerProcessManager {
       startedAt,
       uptimeSeconds,
       memoryRssBytes,
-      cpuPercent,
+      cpuPercent, cpuSampleState,
       ready: status === 'running',
       playersOnline: null,
       eula: server.eula,
@@ -282,8 +336,18 @@ export class ServerProcessManager {
       portErrorCode: portConfiguration.errorCode,
       restartRequired: Boolean(row?.restartRequired || processPortUnknown || (processPort !== null && processPort !== portConfiguration.port)),
       lastExitCode: row?.lastExitCode ?? null,
+      lastExit:this.lastExit(serverId),
+      lastExitStatus: row?.lastExitCode != null ? 'code' : row?.exitCodeUnavailable ? 'unavailable' : 'none',
       errorMessage: row?.errorMessage ?? null,
+      ...(this.fileMutations.has(serverId) ? { maintenancePending: true as const } : {}),
     }
+  }
+
+  launchProfile(serverId:string){const child=this.children.get(serverId);return child && !child.abandoned && child.child.exitCode===null && child.child.signalCode===null ? child.profile : null}
+  ownedSession(serverId:string):string|null {
+    const p=this.children.get(serverId)
+    return p && !p.abandoned && !p.stopRequested && p.child.exitCode===null && p.child.signalCode===null &&
+      p.child.stdin.writable && !p.child.stdin.destroyed ? p.sessionId : null
   }
 
   async consoleSessions(serverId: string): Promise<ServerConsoleSession[]> {
@@ -309,7 +373,7 @@ export class ServerProcessManager {
         entryCount: Number(row.entryCount),
         oldestEntryId: row.oldestEntryId === null ? null : Number(row.oldestEntryId),
         latestEntryId: row.latestEntryId === null ? null : Number(row.latestEntryId),
-        live: row.endedAt === null && Boolean(this.children.get(serverId) && !this.children.get(serverId)?.abandoned),
+        live: row.endedAt === null && this.ownedSession(serverId) === row.id,
       }))
     const legacy = this.db.select({
       entryCount: count(localServerConsoleEntries.id),
@@ -330,7 +394,7 @@ export class ServerProcessManager {
     return sessions.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)).slice(0, 101)
   }
 
-  async console(serverId: string, after: number, limit: number, sessionId: string | null = null, before?: number): Promise<{ sessionId: string | null; entries: ServerConsoleEntry[]; nextAfter: number | null; olderThan: number | null }> {
+  async console(serverId: string, after: number, limit: number, sessionId: string | null = null, before?: number, forward=false): Promise<{ sessionId: string | null; entries: ServerConsoleEntry[]; nextAfter: number | null; olderThan: number | null }> {
     this.serverRow(serverId)
     if (sessionId && sessionId !== 'legacy') {
       const session = this.db.select({ id: localServerSessions.id }).from(localServerSessions)
@@ -342,7 +406,7 @@ export class ServerProcessManager {
     else if (sessionId) filters.push(eq(localServerConsoleEntries.sessionId, sessionId))
     if (before !== undefined) filters.push(lt(localServerConsoleEntries.id, before))
     else if (after > 0) filters.push(gt(localServerConsoleEntries.id, after))
-    const descending = before !== undefined || after === 0
+    const descending = before !== undefined || (!forward && after === 0)
     const rows = this.db.select().from(localServerConsoleEntries).where(and(...filters))
       .orderBy(descending ? desc(localServerConsoleEntries.id) : asc(localServerConsoleEntries.id)).limit(limit + 1).all()
     const more = rows.length > limit
@@ -352,7 +416,7 @@ export class ServerProcessManager {
     return {
       sessionId,
       entries,
-      nextAfter: before === undefined && after > 0 && more ? entries.at(-1)?.id ?? null : null,
+      nextAfter: !descending && more ? entries.at(-1)?.id ?? null : null,
       olderThan: descending && more ? entries[0]?.id ?? null : null,
     }
   }
@@ -385,8 +449,9 @@ export class ServerProcessManager {
     return promise
   }
 
-  async playerAction(serverId: string, actorUserId: string, action: ServerPlayerAction, username: string | null): Promise<ServerPlayerActionResult> {
+  async playerAction(serverId: string, actorUserId: string, action: ServerPlayerAction, username: string | null, expectedSession?: string): Promise<ServerPlayerActionResult> {
     if (action === 'whitelist-list' ? username !== null : !username || !/^[A-Za-z0-9_]{3,16}$/.test(username)) throw new ServerProcessError('INVALID_PLAYER_NAME', 'Use a valid Minecraft username of 3 to 16 letters, numbers, or underscores.')
+    if ((this.playerActions.get(serverId)?.length ?? 0)>0) throw new ServerProcessError('PLAYER_ACTION_BUSY','Another player action is awaiting confirmation.')
     const command = PLAYER_ACTION_COMMANDS[action]
     if (!command) throw new ServerProcessError('PLAYER_ACTION_UNSUPPORTED', 'This player action is not supported.')
     const submittedAt = new Date(this.now()).toISOString()
@@ -402,7 +467,7 @@ export class ServerProcessManager {
     actions.push(pending)
     this.playerActions.set(serverId, actions)
     try {
-      await this.sendCommand(serverId, actorUserId, command(username))
+      await this.sendCommand(serverId, actorUserId, command(username), expectedSession)
     } catch (error) {
       this.finishPlayerAction(serverId, pending, false)
       throw error
@@ -453,8 +518,8 @@ export class ServerProcessManager {
     this.fileMutations.add(serverId)
     try {
       const runtime = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
-      if (runtime?.status !== undefined && runtime.status !== 'stopped') {
-        throw new ServerProcessError('SERVER_NOT_STOPPED', `Backup and restore require a stopped server; its current state is ${runtime.status}.`)
+      if ((this.requireStoppedEvidence && !runtime) || (runtime && runtime.status !== 'stopped')) {
+        throw new ServerProcessError('SERVER_NOT_STOPPED', `Backup and restore require a stopped server; its current state is ${runtime?.status ?? 'unknown'}.`)
       }
       if (this.children.has(serverId) || this.starting.has(serverId)) {
         throw new ServerProcessError('SERVER_NOT_STOPPED', 'Backup and restore require a stopped server with no owned process.')
@@ -482,6 +547,9 @@ export class ServerProcessManager {
       throw new ServerProcessError('SERVER_OPERATION_BUSY', 'A server start, process, file, backup, or restore operation is still active.')
     }
     this.requireNoPendingWorldOperation(serverId)
+    if (this.db.select({id:worldTrash.id}).from(worldTrash).where(and(eq(worldTrash.serverId,serverId),eq(worldTrash.phase,'available'))).get()) {
+      throw new ServerProcessError('SERVER_WORLD_TRASH_NOT_EMPTY', 'Restore or permanently delete the worlds in trash before removing this server.')
+    }
     const server = this.serverRow(serverId)
     if (server.removedAt) throw new ServerProcessError('SERVER_NOT_FOUND', 'This server has already been removed from the active inventory.')
     if (mode === 'permanent' && (server.source !== 'created' || !server.managed)) {
@@ -603,13 +671,14 @@ export class ServerProcessManager {
     if (portConflict) throw new ServerProcessError('PORT_CONFLICT', `Game port ${configuredPort} is also configured for “${portConflict.name}”.`)
     if (!await isLoopbackPortAvailable(configuredPort)) throw new ServerProcessError('PORT_IN_USE', `Local port ${configuredPort} is already in use.`)
 
+    const dirIdentity=await lstat(directory)
     const launchId = randomUUID()
-    this.cpuSnapshots.delete(serverId)
+    this.cpuSampler.clear(serverId)
     const at = new Date(this.now()).toISOString()
     finishServerSession(this.db, serverId, at, 'interrupted')
     await this.writeRuntime(serverId, {
       status: 'starting', processPid: null, processStartMarker: null, processBootId: null, processPort: configuredPort,
-      startedAt: at, updatedAt: at, lastExitCode: null, errorMessage: null,
+      startedAt: at, updatedAt: at, errorMessage: null,
     })
     await this.event(serverId, actorUserId, 'server-start-requested', 'success', 'A panel-owned server process start was requested.')
 
@@ -628,7 +697,8 @@ export class ServerProcessManager {
       throw new ServerProcessError('JAVA_SPAWN_FAILED', 'Java could not be started with the selected executable.')
     }
     const managed: ManagedProcess = {
-      child, launchId, sessionId: null, stopRequested: false, spawnFailed: false, abandoned: false, rawLogCapNotified: false,
+      startedAt:at,directory,dirIdentity,launchOperation:currentProcessOperation({kind:'panel',action:'start',id:null}),cgroup:Promise.resolve(null),
+      profile:{javaMajor:server.javaMajor,javaVersion:this.javaRuntimes?.list().find(j=>j.path===server.javaPath)?.version??null,minMemoryMb:server.minMemoryMb,maxMemoryMb:server.maxMemoryMb,jvmOptions:parsedJvmOptions.data}, child, launchId, sessionId: null, stopRequested: false, spawnFailed: false, abandoned: false, rawLogCapNotified: false,
       closePromise: Promise.resolve(), spawnRecorded: Promise.resolve(), sampleTimer: null, stdoutDecoder: new StringDecoder('utf8'), stderrDecoder: new StringDecoder('utf8'),
       stdoutPending: '', stderrPending: '', segments: { stdout: null, stderr: null },
       writeQueues: { stdout: Promise.resolve(), stderr: Promise.resolve() },
@@ -641,7 +711,7 @@ export class ServerProcessManager {
     managed.closePromise = new Promise<void>((resolveClose) => {
       child.once('spawn', () => {
         this.beginConsoleSession(serverId, managed)
-        managed.spawnRecorded = this.recordSpawn(serverId, child.pid ?? null)
+        managed.spawnRecorded = this.recordSpawn(serverId, child.pid ?? null,managed)
       })
       child.stdout.on('data', (chunk: Buffer) => this.onOutput(serverId, managed, 'stdout', chunk))
       child.stderr.on('data', (chunk: Buffer) => this.onOutput(serverId, managed, 'stderr', chunk))
@@ -651,18 +721,23 @@ export class ServerProcessManager {
         if (managed.sampleTimer) clearInterval(managed.sampleTimer)
         void this.failStart(serverId, actorUserId, 'JAVA_SPAWN_FAILED', 'The selected Java process failed to start.')
       })
-      child.once('close', (code) => {
+      child.once('close', (code, signal) => {
         if (managed.abandoned) {
           if (this.children.get(serverId) === managed) this.children.delete(serverId)
           resolveClose()
           return
         }
-        void this.finish(serverId, actorUserId, managed, code).finally(resolveClose)
+        void this.finish(serverId,actorUserId,managed,code,signal).then(resolveClose,()=>{
+          // Do not turn a failed audit/log write into an unhandled rejection in
+          // the supervisor. Durable identity remains authoritative on recovery.
+          console.error('MMSManager could not fully record an owned process exit.')
+          resolveClose()
+        })
       })
     })
     if (child.pid) {
       this.beginConsoleSession(serverId, managed)
-      managed.spawnRecorded = this.recordSpawn(serverId, child.pid)
+      managed.spawnRecorded = this.recordSpawn(serverId, child.pid,managed)
     }
     const waiting = setTimeout(() => {
       const row = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
@@ -727,7 +802,25 @@ export class ServerProcessManager {
     return { ...selected, startScriptSha256: script.sha256 }
   }
 
+  async scheduledLifecycle(serverId:string, action:'start'|'stop'|'restart', actor:string){
+    this.requireNoPendingWorldOperation(serverId)
+    if(action==='restart')return this.restart(serverId,actor)
+    if(this.fileMutations.has(serverId)||this.lifecycleOperations.has(serverId)||this.starting.has(serverId))throw new ServerProcessError('SCHEDULED_CONFLICT','Another server operation is in progress.')
+    this.lifecycleOperations.add(serverId)
+    try{
+      if(action==='start'){await this.startReserved(serverId,actor);await this.waitForReadiness(serverId)}
+      else{
+        const owned=this.children.get(serverId)
+        if(!owned||!this.ownedSession(serverId))throw new ServerProcessError('PROCESS_NOT_OWNED','A ready owned process is required.')
+        await this.stopReserved(serverId,actor)
+        await this.waitForProcessExit(serverId,owned)
+        if((await this.get(serverId)).status!=='stopped')throw new ServerProcessError('SCHEDULE_EXIT_UNCONFIRMED','A clean exit could not be confirmed.')
+      }
+      return this.get(serverId)
+    }finally{this.lifecycleOperations.delete(serverId)}
+  }
   async stop(serverId: string, actorUserId: string): Promise<ServerRuntime> {
+    if(this.nodeDataGuard?.(serverId))throw new ServerProcessError('DATA_RECOVERY_REQUIRED','Another data operation is pending.')
     if (this.fileMutations.has(serverId)) throw new ServerProcessError('SERVER_FILE_BUSY', 'A server file operation is in progress.')
     if (this.lifecycleOperations.has(serverId)) throw new ServerProcessError('SERVER_OPERATION_BUSY', 'Another lifecycle operation is already in progress for this server.')
     this.lifecycleOperations.add(serverId)
@@ -746,16 +839,19 @@ export class ServerProcessManager {
     }
     if (managed.stopRequested) return this.get(serverId)
     managed.stopRequested = true
+    managed.stopOperation=currentProcessOperation({kind:actorUserId?'panel':'schedule',action:'stop',id:null})
     await this.updateRuntime(serverId, { status: 'stopping', errorMessage: null })
     await this.addEntry(serverId, 'system', 'info', 'MMSManager sent the graceful stop command to its owned process.', new Date(this.now()).toISOString(), managed.sessionId)
     await this.event(serverId, actorUserId, 'server-stop-requested', 'success', 'A graceful stop was sent to the panel-owned process.')
     managed.child.stdin.write('stop\n', (error) => {
       if (error) void this.updateRuntime(serverId, { status: 'stopping', errorMessage: 'The stop request could not be written. No process was force-killed.' })
+      else managed.stopDelivered=true
     })
     return this.get(serverId)
   }
 
   async restart(serverId: string, actorUserId: string): Promise<ServerRuntime> {
+    this.requireNoPendingWorldOperation(serverId)
     if (this.fileMutations.has(serverId)) throw new ServerProcessError('SERVER_FILE_BUSY', 'A server file operation is in progress.')
     if (this.lifecycleOperations.has(serverId) || this.starting.has(serverId)) throw new ServerProcessError('SERVER_OPERATION_BUSY', 'Another lifecycle operation is already in progress for this server.')
     this.lifecycleOperations.add(serverId)
@@ -768,13 +864,13 @@ export class ServerProcessManager {
         throw new ServerProcessError('RESTART_NOT_RUNNING', 'Restart requires a ready or starting process that MMSManager still owns.')
       }
       await this.event(serverId, actorUserId, 'server-restart-requested', 'success', 'An orchestrated stop and start was requested for the panel-owned process.')
-      await this.stopReserved(serverId, actorUserId)
+      await withProcessOperation(currentProcessOperation({kind:actorUserId?'panel':'schedule',action:'restart',id:null}),()=>this.stopReserved(serverId,actorUserId))
       await this.waitForProcessExit(serverId, managed)
       const stopped = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
       if (stopped?.status !== 'stopped' || this.children.has(serverId)) {
         throw new ServerProcessError('RESTART_EXIT_UNCONFIRMED', 'The owned process did not reach a confirmed stopped state. No replacement process was started.')
       }
-      await this.startReserved(serverId, actorUserId)
+      await withProcessOperation(currentProcessOperation({kind:actorUserId?'panel':'schedule',action:'restart',id:null}),()=>this.startReserved(serverId,actorUserId))
       await this.waitForReadiness(serverId)
       const result = await this.get(serverId)
       await this.event(serverId, actorUserId, 'server-restart-completed', 'success', 'The replacement owned process reported Minecraft readiness.')
@@ -790,6 +886,7 @@ export class ServerProcessManager {
 
   /** Restarts only an already-ready owned child, holding the lifecycle gate through the fresh player check. */
   async restartScheduled(serverId: string, onlyWhenEmpty: boolean): Promise<ServerRuntime> {
+    this.requireNoPendingWorldOperation(serverId)
     if (this.fileMutations.has(serverId)) throw new ServerProcessError('SCHEDULED_CONFLICT', 'A server file, backup, or restore operation is in progress.')
     if (this.lifecycleOperations.has(serverId) || this.starting.has(serverId)) throw new ServerProcessError('SCHEDULED_CONFLICT', 'Another server lifecycle operation is in progress.')
     this.lifecycleOperations.add(serverId)
@@ -835,13 +932,13 @@ export class ServerProcessManager {
   private async restartReserved(serverId: string, actorUserId: string | null, managed: ManagedProcess): Promise<ServerRuntime> {
     try {
       await this.event(serverId, actorUserId, 'server-restart-requested', 'success', actorUserId ? 'An orchestrated stop and start was requested for the panel-owned process.' : 'A scheduled orchestrated restart was requested for the panel-owned process.')
-      await this.stopReserved(serverId, actorUserId)
+      await withProcessOperation(currentProcessOperation({kind:actorUserId?'panel':'schedule',action:'restart',id:null}),()=>this.stopReserved(serverId,actorUserId))
       await this.waitForProcessExit(serverId, managed)
       const stopped = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
       if (stopped?.status !== 'stopped' || this.children.has(serverId)) {
         throw new ServerProcessError('RESTART_EXIT_UNCONFIRMED', 'The owned process did not reach a confirmed stopped state. No replacement process was started.')
       }
-      await this.startReserved(serverId, actorUserId)
+      await withProcessOperation(currentProcessOperation({kind:actorUserId?'panel':'schedule',action:'restart',id:null}),()=>this.startReserved(serverId,actorUserId))
       await this.waitForReadiness(serverId)
       const result = await this.get(serverId)
       await this.event(serverId, actorUserId, 'server-restart-completed', 'success', 'The replacement owned process reported Minecraft readiness.')
@@ -887,7 +984,9 @@ export class ServerProcessManager {
     throw new ServerProcessError('RESTART_READINESS_TIMEOUT', message)
   }
 
-  async sendCommand(serverId: string, actorUserId: string, command: string): Promise<void> {
+  async sendCommand(serverId: string, actorUserId: string, command: string, expectedSession?:string): Promise<void> {
+    if(!gameInput.safeParse(command).success) throw new ServerProcessError('INVALID_GAME_COMMAND','A single Minecraft command is required.')
+    if(expectedSession!==undefined && this.ownedSession(serverId)!==expectedSession) throw new ServerProcessError('STATE_CHANGED','The owned game process changed.')
     if (this.lifecycleOperations.has(serverId)) throw new ServerProcessError('SERVER_OPERATION_BUSY', 'Console commands are temporarily unavailable during a lifecycle operation.')
     const server = this.serverRow(serverId)
     this.requirePanelManaged(server)
@@ -904,8 +1003,10 @@ export class ServerProcessManager {
     await new Promise<void>((resolveWrite, rejectWrite) => {
       managed.child.stdin.write(`${command}\n`, (error) => error ? rejectWrite(error) : resolveWrite())
     }).catch(() => { throw new ServerProcessError('COMMAND_WRITE_FAILED', 'The console command could not be written to the owned process.') })
-    await this.addEntry(serverId, 'command', 'info', `Command submitted (${command.length} characters; content not stored).`, new Date(this.now()).toISOString(), managed.sessionId)
-    await this.event(serverId, actorUserId, 'server-command-submitted', 'success', JSON.stringify({ length: command.length, sha256: commandHash }))
+    try {
+      await this.addEntry(serverId, 'command', 'info', `Command submitted (${command.length} characters; content not stored).`, new Date(this.now()).toISOString(), managed.sessionId)
+      await this.event(serverId, actorUserId, 'server-command-submitted', 'success', JSON.stringify({ length: command.length, sha256: commandHash }))
+    } catch {throw new ServerProcessError('STDIN_WRITTEN_AUDIT_UNAVAILABLE','Minecraft stdin accepted the command, but the audit record could not be completed. Do not retry.')}
   }
 
   async confirmStopped(serverId: string, actorUserId: string): Promise<ServerRuntime> {
@@ -930,10 +1031,12 @@ export class ServerProcessManager {
     }
     await this.updateRuntime(serverId, {
       status: 'stopped', processPid: null, processStartMarker: null, processBootId: null, processPort: null,
-      startedAt: null, lastExitCode: null, errorMessage: null,
+      startedAt: null, lastExitCode: null, exitCodeUnavailable: true, errorMessage: null,
     })
     await this.addEntry(serverId, 'system', 'info', 'Administrator confirmed the previous process is no longer running; its identity check passed.')
-    await this.event(serverId, actorUserId, 'server-unmanaged-process-cleared', 'success', 'A prior process was confirmed stopped without signaling its PID.')
+    const exit:ProcessExitSummary={reason:'disappeared',signal:null,endedAt:new Date(this.now()).toISOString()}
+    this.rememberExit(serverId,exit)
+    await this.event(serverId,actorUserId,'server-unmanaged-process-cleared','success',JSON.stringify({exit,exitCode:null,pid:row.processPid,startTicks:row.processStartMarker,startedAt:row.startedAt,lastState:row.status,stopRequested:null,observedAfterRestart:true}))
     return this.get(serverId)
   }
 
@@ -944,10 +1047,11 @@ export class ServerProcessManager {
       const managed = this.children.get(serverId)
       if (!managed || managed.stopRequested) return
       managed.stopRequested = true
+      managed.stopOperation={kind:'supervisor',action:'shutdown',id:null}
       await this.updateRuntime(serverId, { status: 'stopping', errorMessage: null })
       await this.addEntry(serverId, 'system', 'info', 'MMSManager is shutting down and requested a graceful server stop.')
       await this.event(serverId, null, 'server-stop-requested', 'success', 'A graceful stop was requested during local API shutdown.')
-      managed.child.stdin.write('stop\n', () => undefined)
+      managed.child.stdin.write('stop\n', (error) => {if(!error)managed.stopDelivered=true})
     }))
     const closeWait = Promise.all(ids.map((serverId) => this.children.get(serverId)?.closePromise ?? Promise.resolve()))
     const timeoutMs = this.waits.shutdownTimeoutMs ?? 15_000
@@ -977,9 +1081,10 @@ export class ServerProcessManager {
     }
   }
 
-  private async recordSpawn(serverId: string, pid: number | null): Promise<void> {
+  private async recordSpawn(serverId: string, pid: number | null, managed:ManagedProcess): Promise<void> {
     if (!pid) return
     const marker = await readProcessStartMarker(pid).catch(() => null)
+    if(marker)managed.cgroup=beginCgroup(pid,async()=>this.children.get(serverId)===managed && managed.child.exitCode===null && managed.child.signalCode===null && await readProcessStartMarker(pid)===marker)
     await this.updateRuntime(serverId, { processPid: pid, processStartMarker: marker, processBootId: this.bootId })
   }
 
@@ -992,35 +1097,72 @@ export class ServerProcessManager {
 
   private onOutput(serverId: string, managed: ManagedProcess, stream: OutputStream, chunk: Buffer): void {
     if (managed.abandoned) return
-    const queuedWrite = this.rawLogQueue.then(() => this.appendRaw(serverId, managed, stream, chunk))
-    this.rawLogQueue = queuedWrite.catch(() => undefined)
-    managed.writeQueues[stream] = this.rawLogQueue
+    // Slow disks and slow viewers must not accumulate arbitrary Java stdout in RAM.
+    // The retained SQLite display is independent of the private raw archive.
+    if(this.rawPendingBytes+chunk.length<=2*1024*1024){
+      this.rawPendingBytes+=chunk.length
+      const queuedWrite=this.rawLogQueue.then(()=>this.appendRaw(serverId,managed,stream,chunk))
+      this.rawLogQueue=queuedWrite.catch(()=>undefined).finally(()=>{this.rawPendingBytes-=chunk.length})
+      managed.writeQueues[stream]=this.rawLogQueue
+    }else if(!managed.rawBacklogNotified){
+      managed.rawBacklogNotified=true
+      void this.addEntry(serverId,'system','warn','Raw log writer fell behind; some raw bytes were omitted. Retained console entries remain available.',new Date(this.now()).toISOString(),managed.sessionId).catch(()=>{})
+    }
     const decoder = stream === 'stdout' ? managed.stdoutDecoder : managed.stderrDecoder
-    const text = decoder.write(chunk)
+    let text = decoder.write(chunk)
+    const discard=stream==='stdout'?'stdoutDiscard':'stderrDiscard'
+    if(managed[discard]){
+      const end=text.indexOf('\n'); if(end<0)return
+      text=text.slice(end+1);managed[discard]=false
+    }
     const pendingKey = stream === 'stdout' ? 'stdoutPending' : 'stderrPending'
     let pending = managed[pendingKey] + text
     const lines = pending.split('\n')
     pending = lines.pop() ?? ''
-    for (const line of lines) this.receivedLine(serverId, managed, stream, line.replace(/\r$/, ''))
+    this.receivedLines(serverId, managed, stream, lines.map((line) => line.replace(/\r$/, '')))
     if (pending.length > MAX_LINE_BYTES) {
-      this.receivedLine(serverId, managed, stream, `${pending.slice(0, MAX_LINE_BYTES)} [display truncated; raw log preserved]`)
+      void this.addEntry(serverId,stream,severityFor(pending,stream),pending.slice(0,MAX_LINE_BYTES-21)+' [display truncated]',new Date(this.now()).toISOString(),managed.sessionId).catch(()=>{})
+      managed[discard]=true
       pending = ''
     }
     managed[pendingKey] = pending
   }
 
-  private receivedLine(serverId: string, managed: ManagedProcess, stream: OutputStream, line: string): void {
-    const message = line.length > MAX_LINE_BYTES ? `${line.slice(0, MAX_LINE_BYTES)} [display truncated; raw log preserved]` : line
+  private receivedLines(serverId: string, managed: ManagedProcess, stream: OutputStream, lines: string[]): void {
+    // One durable WAL commit and one ring trim per batch, not per line.
+    // No deferred display backlog: batches remain within the current pipe read.
     const occurredAt = new Date(this.now()).toISOString()
-    void this.addEntry(serverId, stream, severityFor(message, stream), message, occurredAt, managed.sessionId).then((consoleEntryId) => {
-      if (stream !== 'stdout' || this.children.get(serverId) !== managed) return
-      const parsed = parseOwnedServerLogLine(line.slice(0, MAX_LINE_BYTES))
-      if (!parsed) return
-      recordStructuredServerEvent(this.db, {
-        serverId, consoleEntryId, occurredAt, ...parsed, rawMessage: line.slice(0, 8192), source: 'owned-log',
-      }, this.now)
-    }).catch(() => undefined)
-    if (stream === 'stdout' && this.children.get(serverId) === managed) {
+    for (let offset = 0; offset < lines.length; offset += CONSOLE_TRANSACTION_LINES) {
+      const batch = lines.slice(offset, offset + CONSOLE_TRANSACTION_LINES)
+      let ids: number[] = []
+      try {
+        ids = this.writeConsoleEntries(serverId, batch.map((line) => {
+          const message = line.length > MAX_LINE_BYTES ? line.slice(0, MAX_LINE_BYTES - 21) + ' [display truncated]' : line
+          return { serverId, sessionId: managed.sessionId, occurredAt, source: stream, severity: severityFor(message, stream), message }
+        }))
+      } catch {
+        // Keep processing trusted readiness/player responses even if the display
+        // database is temporarily unwritable. Raw output has its own bounds.
+      }
+      for (const [index, line] of batch.entries()) {
+        const consoleEntryId = ids[index]
+        if (consoleEntryId !== undefined && stream === 'stdout' && this.children.get(serverId) === managed) {
+          const parsed = parseOwnedServerLogLine(line.slice(0, MAX_LINE_BYTES))
+          if (parsed) {
+            try {
+              recordStructuredServerEvent(this.db, {
+                serverId, consoleEntryId, occurredAt, ...parsed, rawMessage: line.slice(0, MAX_LINE_BYTES), source: 'owned-log',
+              }, this.now)
+            } catch { /* Retained display rows and process signals are independent of derived statistics. */ }
+          }
+        }
+        this.observeProcessLine(serverId, managed, stream, line)
+      }
+    }
+  }
+
+  private observeProcessLine(serverId: string, managed: ManagedProcess, stream: OutputStream, line: string): void {
+    if (stream === 'stdout' && line.length<=MAX_LINE_BYTES && this.children.get(serverId) === managed) {
       const pending = this.playerQueries.get(serverId)
       const names = pending ? parsePlayerList(line) : null
       if (pending && names) {
@@ -1067,19 +1209,27 @@ export class ServerProcessManager {
     }
   }
 
-  private async finish(serverId: string, actorUserId: string | null, managed: ManagedProcess, code: number | null): Promise<void> {
+  private async finish(serverId: string, actorUserId: string | null, managed: ManagedProcess, code: number | null, signal:NodeJS.Signals|null): Promise<void> {
+    const occurredAt=new Date(this.now()).toISOString()
+    const before=this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId,serverId)).get()
+    const crashReport=await fatalReport(managed.directory,managed.dirIdentity,managed.child.pid,Date.parse(managed.startedAt))
+    const group=await endCgroup(await managed.cgroup)
+    const exit:ProcessExitSummary={reason:cause(code,signal,managed.stopRequested&&managed.stopDelivered===true,crashReport),signal,endedAt:occurredAt}
     if (managed.sampleTimer) clearInterval(managed.sampleTimer)
-    await managed.spawnRecorded
+    await managed.spawnRecorded.catch(()=>undefined)
+    let rawLogComplete=true
     for (const stream of ['stdout', 'stderr'] as const) {
       const decoder = stream === 'stdout' ? managed.stdoutDecoder : managed.stderrDecoder
       const pendingKey = stream === 'stdout' ? 'stdoutPending' : 'stderrPending'
-      const finalText = managed[pendingKey] + decoder.end()
-      if (finalText) this.receivedLine(serverId, managed, stream, finalText.replace(/\r$/, ''))
-      await managed.writeQueues[stream]
-      const segment = managed.segments[stream]
-      await segment?.handle.sync()
-      await segment?.handle.close()
+      try{
+        const finalText=managed[pendingKey]+decoder.end()
+        if(finalText)this.receivedLines(serverId,managed,stream,[finalText.replace(/\r$/,'')])
+      }catch{rawLogComplete=false}
+      try{await managed.writeQueues[stream];await managed.segments[stream]?.handle.sync()}
+      catch{rawLogComplete=false}
+      finally{try{await managed.segments[stream]?.handle.close()}catch{rawLogComplete=false}}
     }
+    if(!rawLogComplete)console.warn('Owned process exited; its raw log could not be fully flushed.')
     if (this.children.get(serverId) === managed) this.children.delete(serverId)
     const playerQuery = this.playerQueries.get(serverId)
     if (playerQuery) {
@@ -1088,22 +1238,26 @@ export class ServerProcessManager {
       playerQuery.resolve({ serverId, state: 'unavailable', source: 'unavailable', sampledAt: null, names: [], reason: 'The owned process exited before answering the list command.' })
     }
     for (const playerAction of [...(this.playerActions.get(serverId) ?? [])]) this.finishPlayerAction(serverId, playerAction, false)
-    this.cpuSnapshots.delete(serverId)
-    const status: 'stopped' | 'crashed' | 'error' = managed.spawnFailed ? 'error' : managed.stopRequested || code === 0 ? 'stopped' : 'crashed'
+    this.cpuSampler.clear(serverId)
+    const status: 'stopped' | 'crashed' | 'error' = managed.spawnFailed ? 'error' : ['graceful-stop','clean-exit'].includes(exit.reason) ? 'stopped' : 'crashed'
+    const explanation=exit.reason==='signal'?`The kernel reported process termination by ${signal}.`:exit.reason==='jvm-fatal-report'?'A matching JVM fatal error report was observed.':exit.reason==='nonzero-exit'?`The server process exited with code ${code}; the underlying cause is not confirmed.`:exit.reason==='graceful-stop'?'The owned process exited successfully after a graceful stop request.':exit.reason==='clean-exit'?'The owned process exited successfully without a panel stop request.':'The cause of process termination is unknown.'
+    const detail=JSON.stringify({exit,exitCode:code,rawLogComplete,stopRequested:managed.stopRequested,stopDelivered:managed.stopDelivered??false,generation:managed.launchId,session:managed.sessionId,pid:managed.child.pid??null,startTicks:before?.processStartMarker??null,startedAt:managed.startedAt,lastState:before?.status??null,launchOperation:managed.launchOperation,stopOperation:managed.stopOperation??null,lastResources:managed.lastResources??null,cgroupMemoryEvents:group,jvmFatalReport:crashReport})
     await this.updateRuntime(serverId, {
       status, processPid: null, processStartMarker: null, processBootId: null, processPort: null,
-      lastExitCode: code, errorMessage: status === 'crashed' ? `The server process exited unexpectedly with code ${code ?? 'unknown'}.` : null,
+      ...(managed.spawnFailed ? {} : { lastExitCode: code, exitCodeUnavailable: code === null }), errorMessage: managed.spawnFailed ? 'The selected Java process failed to start.' : status === 'crashed' ? explanation : null,
     })
-    const occurredAt = new Date(this.now()).toISOString()
+    if(!managed.spawnFailed){
+      this.rememberExit(serverId,exit)
+      try{await this.event(serverId,actorUserId,status==='crashed'?'server-crashed':'server-stopped',status==='crashed'?'failure':'success',detail)}
+      catch{console.error('Owned process exit status saved, but its detailed diagnostic event could not be persisted.')}
+    }
     finishServerSession(this.db, serverId, occurredAt, status === 'crashed' ? 'crashed' : status === 'error' ? 'interrupted' : 'stopped')
     recordStructuredServerEvent(this.db, {
       serverId, occurredAt, category: 'server', eventType: status === 'crashed' ? 'server_crashed' : 'server_stopped',
-      description: status === 'crashed' ? 'The owned server process exited unexpectedly.' : 'The owned server process stopped.',
+      description: managed.spawnFailed?'The selected Java process failed to start.':explanation,
       confidence: 'high', source: 'panel-process',
     }, this.now)
-    const detail = JSON.stringify({ exitCode: code, stopRequested: managed.stopRequested })
-    await this.event(serverId, actorUserId, status === 'crashed' ? 'server-crashed' : 'server-stopped', status === 'crashed' ? 'failure' : 'success', detail)
-    await this.addEntry(serverId, 'system', status === 'crashed' ? 'error' : 'info', status === 'crashed' ? `The server process exited unexpectedly (${code ?? 'unknown'}).` : 'The server process stopped.', occurredAt, managed.sessionId)
+    await this.addEntry(serverId, 'system', status === 'crashed' ? 'error' : 'info', managed.spawnFailed?'The selected Java process failed to start.':status==='stopped'?'The server process stopped.':explanation, occurredAt, managed.sessionId)
   }
 
   private async failStart(serverId: string, actorUserId: string | null, code: string, message: string): Promise<void> {
@@ -1137,13 +1291,17 @@ export class ServerProcessManager {
   }
 
   private async addEntry(serverId: string, source: 'stdout' | 'stderr' | 'system' | 'command', severity: 'info' | 'warn' | 'error' | 'debug', message: string, occurredAt = new Date(this.now()).toISOString(), sessionId: string | null = null): Promise<number> {
-    const result = this.db.insert(localServerConsoleEntries).values({
-      serverId, sessionId, occurredAt, source, severity, message: message.slice(0, MAX_LINE_BYTES),
-    }).run()
-    const latest = this.db.select({ id: localServerConsoleEntries.id }).from(localServerConsoleEntries)
-      .where(eq(localServerConsoleEntries.serverId, serverId)).orderBy(desc(localServerConsoleEntries.id)).limit(1).offset(MAX_CONSOLE_ENTRIES - 1).get()
-    if (latest) this.db.delete(localServerConsoleEntries).where(and(eq(localServerConsoleEntries.serverId, serverId), lt(localServerConsoleEntries.id, latest.id))).run()
-    return Number(result.lastInsertRowid)
+    return this.writeConsoleEntries(serverId, [{ serverId, sessionId, occurredAt, source, severity, message: message.slice(0, MAX_LINE_BYTES) }])[0]!
+  }
+
+  private writeConsoleEntries(serverId: string, entries: ConsoleWrite[]): number[] {
+    return this.db.transaction((tx) => {
+      const ids = entries.map((entry) => Number(tx.insert(localServerConsoleEntries).values(entry).run().lastInsertRowid))
+      const latest = tx.select({ id: localServerConsoleEntries.id }).from(localServerConsoleEntries)
+        .where(eq(localServerConsoleEntries.serverId, serverId)).orderBy(desc(localServerConsoleEntries.id)).limit(1).offset(MAX_CONSOLE_ENTRIES - 1).get()
+      if (latest) tx.delete(localServerConsoleEntries).where(and(eq(localServerConsoleEntries.serverId, serverId), lt(localServerConsoleEntries.id, latest.id))).run()
+      return ids
+    })
   }
 
   private async event(serverId: string | null, actorUserId: string | null, action: string, outcome: 'success' | 'failure', detail: string): Promise<void> {

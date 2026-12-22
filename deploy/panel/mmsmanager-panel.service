@@ -1,0 +1,28 @@
+[Unit]
+Description=MMSManager panel (WebUI and Local Provider)
+After=network.target
+ConditionPathExists=!/etc/mmsmanager-panel/maintenance
+
+[Service]
+Type=simple
+User=mmsmanager-panel
+Group=mmsmanager-panel
+WorkingDirectory=/opt/mmsmanager-panel/current
+EnvironmentFile=/etc/mmsmanager-panel/panel.env
+ExecStart=/usr/bin/node /opt/mmsmanager-panel/current/apps/api/dist/server.js
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/mmsmanager-panel
+# SIGTERM the API first: its close hook sends Minecraft "stop" and flushes telemetry.
+# Don't turn an unusually slow world save into an unconditional systemd SIGKILL.
+KillMode=mixed
+SendSIGKILL=no
+TimeoutStopSec=90s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,8 @@
 import { z } from 'zod'
+import { processExitSummary } from './process-exit.js'
+export * from './process-exit.js'
+import { publicHealthSchema, userRoleSchema, landingPageSchema, userPreferencesSchema, userPreferencesUpdateSchema, authUserSchema, authMeSchema, adminUserSchema, auditRecordSchema } from './auth.js'
+export * from './auth.js'
 
 const nullablePercent = z.number().finite().min(0).max(100).nullable()
 const nullableBytes = z.number().finite().nonnegative().nullable()
@@ -50,123 +54,6 @@ export const machineHostSchema = z.object({
   uptimeSeconds: z.number().finite().nonnegative().nullable(),
   source: z.literal('systeminformation'),
 })
-
-export const publicHealthSchema = z.object({
-  service: z.literal('mmsmanager-local-api'),
-  status: z.literal('ok'),
-  setupRequired: z.boolean(),
-})
-
-export const userRoleSchema = z.enum(['administrator', 'member'])
-export const landingPageSchema = z.enum(['dashboard', 'machine'])
-
-const usernameSchema = z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9._-]+$/)
-const displayNameSchema = z.string().trim().min(1).max(60)
-const passwordSchema = z.string().min(14).max(128)
-
-export const bootstrapSchema = z.object({
-  token: z.string().min(40).max(80),
-  username: usernameSchema,
-  displayName: displayNameSchema,
-  password: passwordSchema,
-  confirmPassword: z.string().min(14).max(128),
-}).strict().refine((value) => value.password === value.confirmPassword, {
-  path: ['confirmPassword'], message: 'Passwords do not match.',
-})
-
-export const loginSchema = z.object({
-  username: usernameSchema,
-  password: z.string().min(1).max(128),
-}).strict()
-
-export const passwordChangeSchema = z.object({
-  currentPassword: z.string().min(1).max(128),
-  newPassword: passwordSchema,
-  confirmPassword: z.string().min(14).max(128),
-}).strict().refine((value) => value.newPassword === value.confirmPassword, {
-  path: ['confirmPassword'], message: 'Passwords do not match.',
-})
-
-export const userCreateSchema = z.object({
-  username: usernameSchema,
-  displayName: displayNameSchema,
-  password: passwordSchema,
-  role: userRoleSchema,
-}).strict()
-
-export const userUpdateSchema = z.object({
-  role: userRoleSchema,
-  enabled: z.boolean(),
-}).strict()
-export const userDeleteRequestSchema = z.object({ confirmation: z.string().min(1).max(32) }).strict()
-export const userDeleteResultSchema = z.object({ ok: z.literal(true), avatarCleanup: z.enum(['done', 'pending']) }).strict()
-
-export const userPasswordResetSchema = z.object({ password: passwordSchema }).strict()
-export const profileUpdateSchema = z.object({ displayName: displayNameSchema }).strict()
-export const userPreferencesSchema = z.object({
-  compactNavigation: z.boolean(),
-  defaultLanding: landingPageSchema,
-  language: z.enum(['en', 'ru']).default('en'),
-  theme: z.enum(['dark', 'light', 'system']).default('dark'),
-  accent: z.enum(['moss', 'blue', 'clay']).default('moss'),
-  density: z.enum(['comfortable', 'compact']).default('comfortable'),
-  reducedMotion: z.boolean().default(false),
-}).strict()
-export const userPreferencesUpdateSchema = z.object({
-  compactNavigation: z.boolean().optional(),
-  defaultLanding: landingPageSchema.optional(),
-  language: z.enum(['en', 'ru']).optional(),
-  theme: z.enum(['dark', 'light', 'system']).optional(),
-  accent: z.enum(['moss', 'blue', 'clay']).optional(),
-  density: z.enum(['comfortable', 'compact']).optional(),
-  reducedMotion: z.boolean().optional(),
-}).strict().refine((value) => Object.keys(value).length > 0, { message: 'At least one preference is required.' })
-export const workspacePreferencesSchema = z.object({
-  displayName: z.string().trim().min(1).max(60),
-  defaultLanding: landingPageSchema,
-}).strict()
-
-export const authUserSchema = z.object({
-  id: z.string().uuid(),
-  username: z.string(),
-  displayName: z.string(),
-  role: userRoleSchema,
-  enabled: z.boolean(),
-  mustChangePassword: z.boolean().default(false),
-  createdAt: z.string().datetime({ offset: true }),
-  lastLoginAt: z.string().datetime({ offset: true }).nullable(),
-  avatarUrl: z.string().nullable(),
-  preferences: userPreferencesSchema,
-})
-
-export const authSessionSchema = z.object({
-  id: z.string(),
-  createdAt: z.string().datetime({ offset: true }),
-  lastSeenAt: z.string().datetime({ offset: true }),
-  current: z.boolean(),
-})
-
-export const authMeSchema = z.object({
-  user: authUserSchema,
-  workspace: workspacePreferencesSchema,
-  sessions: z.array(authSessionSchema),
-})
-
-export const adminUserSchema = authUserSchema.extend({
-  activeSessionCount: z.number().int().nonnegative(),
-})
-export const adminUsersSchema = z.object({ users: z.array(adminUserSchema) })
-export const adminUserResultSchema = z.object({ user: adminUserSchema })
-export const apiAckSchema = z.object({ ok: z.literal(true), signInAgain: z.boolean().optional() })
-export const auditRecordSchema = z.object({
-  id: z.number().int().positive(),
-  action: z.string(),
-  outcome: z.enum(['success', 'failure']),
-  occurredAt: z.string().datetime({ offset: true }),
-  actor: z.string().nullable(),
-  subject: z.string().nullable(),
-})
-export const auditRecordsSchema = z.object({ events: z.array(auditRecordSchema) })
 
 export const machineCurrentSchema = z.object({
   status: z.enum(['live', 'stale', 'collecting']),
@@ -385,7 +272,19 @@ export const serverSoftwareSchema = z.enum(['vanilla', 'fabric', 'paper', 'forge
 export const serverEulaSchema = z.enum(['accepted', 'not-accepted', 'unknown'])
 export const serverPortStatusSchema = z.enum(['valid', 'missing', 'invalid', 'unreadable'])
 export const serverPortErrorCodeSchema = z.enum(['PORT_FILE_MISSING', 'PORT_FILE_UNREADABLE', 'PORT_PROPERTY_MISSING', 'PORT_VALUE_INVALID']).nullable()
+// A provider capability describes a transport, not a grant to the signed-in user.
+export const providerCapabilitySchema = z.enum([
+  'runtime', 'lifecycle', 'consoleRead', 'consoleWrite', 'status', 'players', 'playerActions',
+  'runtimeSettings', 'files', 'mods', 'properties', 'worlds', 'worldRename', 'worldTrash',
+  'backups', 'automation', 'software', 'nativeLoader', 'registrations', 'nodeOverview',
+])
+export type ProviderCapability = z.infer<typeof providerCapabilitySchema>
+export const serverProviderIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/)
+export const serverProviderResultSchema = z.object({
+  provider: z.object({ id: serverProviderIdSchema, capabilities: z.array(providerCapabilitySchema) }).strict(),
+}).strict()
 export const registeredServerSchema = z.object({
+  providerId: serverProviderIdSchema.default('local'),
   id: z.string().uuid(),
   name: z.string(),
   directory: z.string(),
@@ -462,6 +361,7 @@ export const serverSoftwareChangeResultSchema = z.object({
 }).strict()
 export const serverSoftwareRollbackResultSchema = z.object({ serverId: z.string().uuid(), rolledBackTo: z.enum(['vanilla', 'fabric', 'paper', 'forge', 'neoforge', 'unknown']), version: z.string().nullable() }).strict()
 export const localServerSummarySchema = z.object({
+  providerId: serverProviderIdSchema.default('local'),
   id: z.string().uuid(),
   name: z.string(),
   source: z.enum(['created', 'imported']),
@@ -692,6 +592,10 @@ export const serverRuntimeSchema = z.object({
   portErrorCode: serverPortErrorCodeSchema,
   restartRequired: z.boolean(),
   lastExitCode: z.number().int().nullable(),
+  lastExit: processExitSummary.optional(),
+  lastExitStatus: z.enum(['none', 'code', 'unavailable']).optional(),
+  maintenancePending: z.literal(true).optional(),
+  cpuSampleState: z.enum(['inactive', 'warming', 'ready', 'unavailable']).optional(),
   errorMessage: z.string().nullable(),
 }).strict()
 export const serverRuntimeResultSchema = z.object({ runtime: serverRuntimeSchema }).strict()
@@ -808,12 +712,39 @@ export const serverModsInventorySchema = z.object({
   runtimeStatus: z.enum(['stopped', 'starting', 'running', 'stopping', 'crashed', 'error', 'external/unmanaged', 'unavailable']),
 }).strict()
 export const serverModsInventoryResultSchema = z.object({ mods: serverModsInventorySchema }).strict()
+export const MAX_SERVER_JAR_BYTES = 128 * 1024 * 1024
+export const MAX_SERVER_JAR_BATCH_FILES = 12
+export const serverJarFilenameSchema = z.string().min(5).max(180)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._ +\-]*\.jar$/i)
+  .refine((value) => !/[. ]$/.test(value.slice(0, -4)))
+const jarUploadConflictSchema = z.object({
+  fileName: serverJarFilenameSchema,
+  state: z.enum(['enabled', 'disabled']),
+}).strict()
+export const serverJarUploadPreviewSchema = z.object({
+  token: z.string().regex(/^[a-f0-9]{64}$/),
+  modId: z.string().max(128).nullable(),
+  conflict: jarUploadConflictSchema.nullable(),
+  modIdConflicts: z.array(jarUploadConflictSchema).max(500),
+}).strict()
+export const serverJarUploadInstallQuerySchema = z.object({
+  token: z.string().regex(/^[a-f0-9]{64}$/),
+  decision: z.enum(['add', 'replace']),
+}).strict()
+export const serverJarUploadResultSchema = z.object({
+  installed: z.literal(true),
+  restartRequired: z.boolean(),
+}).strict()
+export type ServerJarUploadPreview = z.infer<typeof serverJarUploadPreviewSchema>
+export type ServerJarUploadInstallQuery = z.infer<typeof serverJarUploadInstallQuerySchema>
 export const serverModMutationResultSchema = z.object({ ok: z.literal(true), restartRequired: z.boolean() }).strict()
 export const serverConsoleEntrySchema = z.object({
   id: z.number().int().positive(),
   occurredAt: z.string().datetime({ offset: true }),
   source: z.enum(['stdout', 'stderr', 'system', 'command']),
-  severity: z.enum(['info', 'warn', 'error', 'debug']),
+  severity: z.enum(['info', 'warn', 'error', 'debug','unknown']),
+  receivedAt:z.string().datetime({offset:true}).optional(),
+  eventClock:z.string().regex(/^\d{2}:\d{2}:\d{2}(?:[.,]\d{3})?$/).nullable().optional(),
   message: z.string().max(8192),
 }).strict()
 export const serverConsoleSessionIdSchema = z.union([z.string().uuid(), z.literal('legacy')])
@@ -829,6 +760,7 @@ export const serverConsoleSessionSchema = z.object({
 }).strict()
 export const serverConsoleSessionsResponseSchema = z.object({ sessions: z.array(serverConsoleSessionSchema).max(101) }).strict()
 export const serverConsoleResponseSchema = z.object({
+  scannedThrough:z.number().int().safe().nonnegative().optional(),
   sessionId: serverConsoleSessionIdSchema.nullable(),
   entries: z.array(serverConsoleEntrySchema),
   nextAfter: z.number().int().positive().nullable(),
@@ -841,21 +773,25 @@ export const serverConsoleQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(200),
 }).strict().refine((query) => query.after === undefined || query.before === undefined, 'Choose either an older or newer console cursor.')
 export const serverCommandSchema = z.object({ command: z.string().min(1).max(256).refine((value) => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value)) }).strict()
+export const serverPropertyViewDistanceWriteSchema = z.number().int().min(3).max(32)
+
 export const serverPropertySettingsSchema = z.object({
   onlineMode: z.boolean(),
   motd: z.string().max(120).refine((value) => !/[\u0000-\u001f\u007f]/.test(value), 'MOTD cannot contain control characters.'),
   gameMode: z.enum(['survival', 'creative', 'adventure', 'spectator']),
   difficulty: z.enum(['peaceful', 'easy', 'normal', 'hard']),
   maxPlayers: z.number().int().min(1).max(500),
-  viewDistance: z.number().int().min(3).max(32),
+  // Preserve a legacy value on reads without treating it as a new, supported setting.
+  viewDistance: z.union([z.literal(2), serverPropertyViewDistanceWriteSchema]),
   simulationDistance: z.number().int().min(3).max(32),
   spawnProtection: z.number().int().min(0).max(128),
   pvp: z.boolean(),
   whiteList: z.boolean(),
   allowNether: z.boolean(),
 }).strict()
-export const serverPropertiesUpdateSchema = serverPropertySettingsSchema.partial().strict().refine((value) => Object.keys(value).length > 0, 'At least one property change is required.')
-export const serverPropertiesUpdateRequestSchema = serverPropertySettingsSchema.partial().extend({
+const serverPropertyEditableSettingsSchema = serverPropertySettingsSchema.extend({ viewDistance: serverPropertyViewDistanceWriteSchema })
+export const serverPropertiesUpdateSchema = serverPropertyEditableSettingsSchema.partial().strict().refine((value) => Object.keys(value).length > 0, 'At least one property change is required.')
+export const serverPropertiesUpdateRequestSchema = serverPropertyEditableSettingsSchema.partial().extend({
   advancedProperties: z.record(z.string().min(1).max(80), z.string().max(8192)).optional(),
   expectedSha256: z.string().regex(/^[a-f0-9]{64}$/),
   confirmOnlineModeChange: z.boolean().optional(),
@@ -1431,3 +1367,33 @@ export const backupInventoryQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).max(1000000).default(0),
   archived: z.enum(['true', 'false']).optional(),
 }).strict()
+
+export const worldTrashItemSchema = z.object({
+  id: z.string().uuid(), name: z.string(), originalPath: z.string(), sizeBytes: z.number().int().nonnegative(),
+  deletedAt: z.string().datetime(), safetyBackupId: z.string().uuid(), canRename: z.boolean(), pending: z.boolean(), phase: z.string(),
+}).strict()
+export type WorldTrashItem = z.infer<typeof worldTrashItemSchema>
+export const worldTrashListSchema = z.object({items:z.array(worldTrashItemSchema)}).strict()
+export const worldTrashMoveSchema = worldRenameRequestSchema.pick({source:true,confirmation:true})
+export const worldTrashRestoreSchema = z.object({destination:z.string().min(1).max(64).optional(),confirmation:z.string().max(160)}).strict()
+export const worldTrashConfirmSchema = z.object({confirmation:z.string().max(160)}).strict()
+export const worldTrashResultSchema = z.object({id:z.string().uuid(),safetyBackupId:z.string().uuid()}).strict()
+
+// Supervisor-owned configuration IDs are opaque selectors, never executable paths.
+export const nodeJavaId = z.string().regex(/^j1-[a-f0-9]{64}$/)
+export const nodeLaunchProfile = z.object({javaVersion:z.string().max(120).nullable().optional(),javaMajor:z.number().int().positive().nullable(),minMemoryMb:z.number().int(),maxMemoryMb:z.number().int(),jvmOptions:jvmOptionsSchema}).strict()
+export const nodeRuntimeSettings = z.object({
+  settings:serverRuntimeSettingsSchema.extend({javaPath:nodeJavaId.nullable()}),
+  runtimes:z.array(javaRuntimeSchema.extend({path:nodeJavaId})).max(128), active:nodeLaunchProfile.nullable(),
+}).strict()
+export const nodeSoftwareProgress = z.object({id:z.string().uuid(), phase:z.enum(['backup','catalog','downloading','validating','publishing']),
+  percent:z.number().int().min(0).max(100).nullable(), cancellable:z.boolean()}).strict()
+export const nodeSoftwareInfo = serverSoftwareDetectionResultSchema.extend({ javaMajor:z.number().int().positive().nullable(), progress:nodeSoftwareProgress.nullable() }).strict()
+export const nodeTaskDefinition=z.object({action:z.enum(['start','stop','restart','backup']),frequency:z.enum(['once','daily','weekly']),
+  enabled:z.boolean(),at:z.string().datetime({offset:true}).nullable(),localTime:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  weekday:z.number().int().min(0).max(6).nullable(),timeZone:z.string().min(1).max(80)}).strict()
+export type NodeTaskDefinition=z.infer<typeof nodeTaskDefinition>
+export const nodeTaskList=z.object({tasks:z.array(nodeTaskDefinition.extend({id:z.string().uuid(),next:z.string().datetime().nullable()})).max(32),
+  history:z.array(z.object({id:z.string().uuid(),task:z.string().uuid(), action:nodeTaskDefinition.shape.action,scheduled:z.string().datetime(),
+  finished:z.string().datetime().nullable(),result:z.enum(['running','succeeded','failed','missed','interrupted']),code:z.string().max(80).nullable()}).strict()).max(50)}).strict()
+export * from './delegation.js'

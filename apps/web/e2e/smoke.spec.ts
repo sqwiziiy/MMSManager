@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { requireFixtureRoot } from './fixture-root.mjs'
 import type { ServerAutomation, ServerRestartScheduleUpdate } from '@mmsmanager/shared'
-import { isLocalizedText } from '../src/i18n/catalog'
+import { isLocalizedText } from '../src/i18n/catalog-ru'
 
 const screenshotDir = resolve(process.env['MMSMANAGER_E2E_SCREENSHOT_DIR'] ?? resolve(process.cwd(), '../../reports/screenshots'))
 function screenshotPath(name: string): string { return resolve(screenshotDir, `stage-06h-${name}`) }
@@ -101,13 +102,16 @@ async function expectNoHorizontalOverflow(page: Page, route: string): Promise<vo
 }
 
 async function expectAccessBadgeFits(page: Page, route: string): Promise<void> {
-  const geometry = await page.locator('.local-access-heading > .badge').evaluate((badge) => {
-    const card = badge.closest<HTMLElement>('.local-access-card')!
+  const badge = page.locator('.local-access-heading > .badge')
+  await expect(badge).toBeVisible()
+  await expect.poll(async () => badge.evaluate((element) => {
+    const card = element.closest<HTMLElement>('.local-access-card')!
     const bounds = card.getBoundingClientRect()
+    const badgeBounds = element.getBoundingClientRect()
     const paddingRight = Number.parseFloat(getComputedStyle(card).paddingRight)
-    return { badgeRight: badge.getBoundingClientRect().right, contentRight: bounds.right - paddingRight }
-  })
-  expect(geometry.badgeRight, `Administrator badge clipped on ${route}: ${JSON.stringify(geometry)}`).toBeLessThanOrEqual(geometry.contentRight + 1)
+    if (!bounds.width || !badgeBounds.width || !Number.isFinite(paddingRight)) return false
+    return badgeBounds.right <= bounds.right - paddingRight + 1
+  }).catch(() => false), { message: `Administrator badge clipped on ${route}` }).toBe(true)
 }
 
 async function findUnaccentedGreenUi(page: Page): Promise<string[]> {
@@ -156,12 +160,13 @@ type LocalServerFixtureOverrides = {
   eula?: 'accepted' | 'not-accepted' | 'unknown'
 }
 
-async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides: LocalServerFixtureOverrides = {}) {
+async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides: LocalServerFixtureOverrides = {}, viewDistance = 10) {
+  let maintenance = false
   const serverId = 'e03c1cf8-e2a1-4a4e-9de4-4536c7796091'
   const backupId = 'c03c1cf8-e2a1-4a4e-9de4-4536c7796091'
   const now = new Date().toISOString()
   const server = { id: serverId, name: 'Local Fixture', source: 'created', software: 'paper', version: '1.21.4', jarName: 'server.jar', javaMajor: 21, minMemoryMb: 1024, maxMemoryMb: 4096, port: 25565, portStatus: 'valid' as const, portErrorCode: null, eula: 'accepted', managed: true, worldFolders: ['world'], createdAt: now, runtimeStatus, ...overrides }
-  let settings = { onlineMode: true, motd: 'A local fixture', gameMode: 'survival', difficulty: 'normal', maxPlayers: 20, viewDistance: 10, simulationDistance: 8, spawnProtection: 16, pvp: true, whiteList: false, allowNether: true }
+  let settings = { onlineMode: true, motd: 'A local fixture', gameMode: 'survival', difficulty: 'normal', maxPlayers: 20, viewDistance, simulationDistance: 8, spawnProtection: 16, pvp: true, whiteList: false, allowNether: true }
   let advancedProperties: Record<string, string> = { 'server-port': '25565', 'allow-flight': 'false' }
   let propertyHash = 'c'.repeat(64)
   let restartRequired = false
@@ -256,7 +261,7 @@ async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides:
     restartRequired = false
     return route.fulfill({ json: { runtime: { serverId, status: runtimeStatus, startedAt: now, uptimeSeconds: 0, memoryRssBytes: null, cpuPercent: null, ready: true, playersOnline: null, eula: 'accepted', configuredPort: server.port, processPort: server.port, portStatus: server.portStatus, portErrorCode: server.portErrorCode, restartRequired: false, lastExitCode: 0, errorMessage: null } } })
   })
-  await page.route(`**/api/v1/servers/${serverId}/runtime`, (route) => route.fulfill({ json: { runtime: { serverId, status: runtimeStatus, startedAt: runtimeStatus === 'running' ? now : null, uptimeSeconds: runtimeStatus === 'running' ? 153 : null, memoryRssBytes: null, cpuPercent: null, ready: runtimeStatus === 'running', playersOnline: null, eula: 'accepted', configuredPort: server.port, processPort: runtimeStatus === 'running' ? server.port : null, portStatus: server.portStatus, portErrorCode: server.portErrorCode, restartRequired, lastExitCode: null, errorMessage: null } } }))
+  await page.route(`**/api/v1/servers/${serverId}/runtime`, (route) => route.fulfill({ json: { runtime: { serverId, status: runtimeStatus, startedAt: runtimeStatus === 'running' ? now : null, uptimeSeconds: runtimeStatus === 'running' ? 153 : null, memoryRssBytes: null, cpuPercent: null, ready: runtimeStatus === 'running', playersOnline: null, eula: 'accepted', configuredPort: server.port, processPort: runtimeStatus === 'running' ? server.port : null, portStatus: server.portStatus, portErrorCode: server.portErrorCode, restartRequired, lastExitCode: null, errorMessage: null, ...(maintenance ? { maintenancePending: true } : {}) } } }))
   await page.route(`**/api/v1/servers/${serverId}/status`, (route) => route.fulfill({ json: { status: { serverId, checkedAt: now, source: 'local-status-ping', state: 'reachable', configuredPort: server.port, processPort: runtimeStatus === 'running' ? server.port : null, portStatus: server.portStatus, portErrorCode: server.portErrorCode, restartRequired, playersOnline: 3, playersMax: 20, versionName: 'Paper 1.21.4', description: 'Local fixture', latencyMs: 4, errorCode: null, authoritativePlayerList: false } } }))
   await page.route(`**/api/v1/admin/servers/${serverId}/players`, (route) => route.fulfill({ json: { players: { serverId, state: 'authoritative', source: 'owned-console-list', sampledAt: now, names: ['FixturePlayer'], reason: null } } }))
   await page.route(`**/api/v1/admin/servers/${serverId}/worlds`, (route) => route.fulfill({ json: { worlds: {
@@ -271,12 +276,15 @@ async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides:
   await page.route(`**/api/v1/servers/${serverId}/mods`, (route) => route.fulfill({ json: { mods: modsInventory() } }))
   await page.route(`**/api/v1/admin/servers/${serverId}/mods**`, async (route) => {
     const path = new URL(route.request().url()).pathname
-    if (path.endsWith('/mods')) {
+    if (path.endsWith('/mods/preview')) {
+      return route.fulfill({ json: { token: 'a'.repeat(64), modId: null, conflict: null, modIdConflicts: [] } })
+    }
+    if (path.endsWith('/mods') || path.endsWith('/mods/install')) {
       const body = route.request().postDataBuffer()?.toString('latin1') ?? ''
       const fileName = /filename="([^"]+)"/.exec(body)?.[1] ?? 'uploaded-fixture.jar'
       modItems.push({ id: fileName, fileName, sizeBytes: 512, state: 'enabled', metadataKind: 'unknown', metadataState: 'unknown', modId: null, name: null, artifactVersion: null, minecraftConstraint: null, loaderConstraint: null, dependencies: [] })
       restartRequired = true
-      return route.fulfill({ status: 201, json: { mods: modsInventory() } })
+      return route.fulfill({ status: 201, json: path.endsWith('/mods/install') ? { installed: true, restartRequired } : { mods: modsInventory() } })
     }
     const restore = /\/quarantine\/([0-9a-f-]{36})\/restore$/.exec(path)
     if (restore) {
@@ -487,6 +495,7 @@ async function mockLocalServer(page: Page, runtimeStatus = 'running', overrides:
   return {
     serverId,
     setRuntimeStatus(status: string) { runtimeStatus = status; runtimeSettings = { ...runtimeSettings, runtimeStatus: status as typeof runtimeSettings.runtimeStatus } },
+    setMaintenance(value: boolean) { maintenance = value },
     get submittedCommand() { return submittedCommand }, get submittedPlayerAction() { return submittedPlayerAction }, get uploadRequests() { return uploadRequests }, get renameRequests() { return renameRequests }, get moveRequests() { return moveRequests },
   }
 }
@@ -500,7 +509,10 @@ test('first-run administrator setup creates the protected local workspace', asyn
 
   const token = readFileSync(resolve(process.env['MMSMANAGER_DATA_DIR']!, 'bootstrap-token'), 'utf8').trim()
   await page.getByLabel('One-time setup key').fill(token)
+  await page.getByLabel('Username').fill('invalid name')
+  expect(await page.getByLabel('Username').evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(true)
   await page.getByLabel('Username').fill('stage-admin')
+  expect(await page.getByLabel('Username').evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(false)
   await page.getByLabel('Display name').fill('Stage Administrator')
   await page.locator('input[name="password"]').fill(adminPassword)
   await page.getByLabel('Confirm password').fill(adminPassword)
@@ -512,6 +524,35 @@ test('first-run administrator setup creates the protected local workspace', asyn
   await page.screenshot({ path: screenshotPath('stage-03-dashboard-desktop.png'), fullPage: true })
   await page.screenshot({ path: screenshotPath('stage-05a-dashboard-empty-desktop.png'), fullPage: true })
   expect(page.url()).not.toContain('/setup')
+})
+
+// Match both hashed production assets and the development server's original modules.
+const templatesModule = /\/(?:assets\/templates-[\w-]+\.js|src\/pages\/templates\.tsx)(?:\?|$)/
+const editorModule = /\/(?:assets\/file-code-editor-[\w-]+\.js|src\/components\/file-code-editor\.tsx)(?:\?|$)/
+
+test('a stale route chunk leaves the shell usable and an explicit reload restores the direct URL', async ({ page }) => {
+  await signIn(page)
+  let missing = 0
+  await page.route(templatesModule, async (route) => {
+    missing++
+    await route.fulfill({ status: 404, contentType: 'text/plain', body: 'Old asset removed' })
+  })
+  await page.locator('.nav-link[href="/templates"]').click()
+  const reload = page.getByRole('button', { name: 'Reload page' })
+  await expect(reload).toBeVisible()
+  expect(missing).toBe(1)
+  await page.locator('.nav-link[href="/"]').click()
+  await expect(page.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible()
+  await page.locator('.nav-link[href="/templates"]').click()
+  await expect(reload).toBeVisible()
+  // Simulate deployment finishing. The old module promise is still rejected.
+  await page.unroute(templatesModule)
+  await page.evaluate(() => history.replaceState(history.state, '', '/templates?source=deep#saved'))
+  const oldDocument = await page.evaluate(() => performance.timeOrigin)
+  await reload.click()
+  await expect(page.locator('.templates-page, .page-stack').getByRole('heading', { name: 'Templates', exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/\/templates\?source=deep#saved$/)
+  expect(await page.evaluate(() => performance.timeOrigin)).not.toBe(oldDocument)
 })
 
 test('About presents release identity to administrators and members', async ({ page }) => {
@@ -542,7 +583,7 @@ test('About presents release identity to administrators and members', async ({ p
   await page.goto('/settings')
   await page.getByRole('button', { name: 'About', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'MMSManager', level: 3 })).toBeVisible()
-  await expect(page.getByText('0.1.0-alpha.2', { exact: true })).toBeVisible()
+  await expect(page.getByText('0.1.0-alpha.3', { exact: true })).toBeVisible()
   await expect(page.getByText('GNU General Public License v3.0 only', { exact: true })).toBeVisible()
   await expect(page.getByText('GPL-3.0-only', { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'GitHub author' })).toHaveAttribute('href', 'https://github.com/sqwiziiy')
@@ -598,7 +639,7 @@ test('About presents release identity to administrators and members', async ({ p
   await page.getByRole('button', { name: 'О проекте', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'MMSManager', level: 3 })).toBeVisible()
   await expect(page.getByText('Версия', { exact: true })).toBeVisible()
-  await expect(page.getByText('0.1.0-alpha.2', { exact: true })).toBeVisible()
+  await expect(page.getByText('0.1.0-alpha.3', { exact: true })).toBeVisible()
   await expect(page.getByText('Разработчик', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Workspace', exact: true })).toHaveCount(0)
   mockRole = 'administrator'
@@ -937,18 +978,55 @@ test('admin imports a disposable local folder through a read-only preview', asyn
   expect(existsSync(join(serverDirectory, 'server.jar'))).toBe(true)
   expect(existsSync(join(serverDirectory, 'eula.txt'))).toBe(false)
   await page.screenshot({ path: screenshotPath('stage-04a-servers-desktop.png'), fullPage: true })
+
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  const importedServer = page.getByRole('link', { name: /Temporary Smoke Server/ })
+  const overview = await importedServer.getAttribute('href')
+  expect(overview).toMatch(/^\/servers\/[0-9a-f-]{36}\/overview$/)
+  await page.goto(overview!)
+  const providerResponse = await page.request.get(`/api/v1${overview!.replace(/\/overview$/, '/provider')}`)
+  expect(providerResponse.ok()).toBe(true)
+  expect(await providerResponse.json()).toMatchObject({
+    provider: { id: 'local', capabilities: expect.arrayContaining(['lifecycle', 'worldTrash', 'backups']) },
+  })
+  const facts = page.locator('.local-detail-facts').filter({ hasText: 'Server provider' })
+  await expect(facts.getByText('Local host', { exact: true })).toBeVisible()
+  await expect(facts.getByText('Read only', { exact: true })).toBeVisible()
+  await page.screenshot({ path: resolve(screenshotDir, 'server-provider-en-dark-desktop.png'), fullPage: true, animations: 'disabled' })
+
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(overview!)
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
+    await expect(page.getByText('Провайдер сервера', { exact: true }).locator('..')).toContainText('Локальный хост')
+    await expectNoHorizontalOverflow(page, 'imported server provider at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'server-provider-ru-light-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally {
+    await setBackupVisualPreferences(page, 'en', 'dark')
+  }
 })
 
 test('local server overview, console and visual properties use mocked API data', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await signIn(page)
-  const fixture = await mockLocalServer(page)
+  const fixture = await mockLocalServer(page, 'running', {}, 2)
   await page.goto('/servers')
   await page.getByRole('link', { name: /Local Fixture/ }).click()
   await expect(page.getByRole('heading', { name: 'Local Fixture' })).toBeVisible()
   await expect(page.getByText('Running', { exact: true }).first()).toBeVisible()
   await expect(page.getByText('Players online').locator('..')).toContainText('3')
   await page.screenshot({ path: screenshotPath('stage-04c-local-server-desktop.png'), fullPage: true })
+  await page.setViewportSize({ width: 780, height: 900 })
+  const instanceFacts = page.locator('.local-detail-grid .card').filter({ has: page.getByRole('heading', { name: 'Instance configuration' }) })
+  await expect(instanceFacts.getByText('Configured port')).toBeVisible()
+  const clipped = await page.locator('.local-detail-grid .local-detail-facts strong, .local-runtime-metrics strong').evaluateAll((values) =>
+    values.filter((value) => value.scrollWidth > value.clientWidth + 1).map((value) => value.textContent),
+  )
+  expect(clipped).toEqual([])
+  await expectNoHorizontalOverflow(page, 'server overview at intermediate width')
+  await page.screenshot({ path: screenshotPath('server-overview-intermediate.png'), fullPage: true, animations: 'disabled' })
+  await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('link', { name: 'Players' }).click()
   await expect(page.getByRole('heading', { name: 'Online identities' })).toBeVisible()
   await expect(page.getByText('FixturePlayer', { exact: true })).toBeVisible()
@@ -992,6 +1070,7 @@ test('local server overview, console and visual properties use mocked API data',
   await page.screenshot({ path: screenshotPath('stage-06hr-properties-advanced-desktop.png'), fullPage: true, animations: 'disabled' })
   await page.getByRole('tab', { name: 'Basic properties' }).click()
   await expect(page.getByLabel('Message of the day')).toHaveValue('Changed in browser fixture')
+  await expect(page.locator('#property-viewDistance')).toHaveValue('2')
   await page.getByRole('button', { name: 'Preview restore' }).click()
   const propertyRestore = page.getByRole('dialog', { name: 'Restore properties' })
   await expect(propertyRestore.getByText('A previous fixture message')).toBeVisible()
@@ -1061,6 +1140,37 @@ for (const blocker of startBlockerFixtures) {
     await expect(page.getByText(blocker.message)).toBeVisible()
   })
 }
+
+test('Start stays disabled during maintenance and returns after the fence clears', async ({ page }) => {
+  await signIn(page)
+  const fixture = await mockLocalServer(page, 'stopped')
+  fixture.setMaintenance(true)
+  await page.goto('/servers/'+fixture.serverId+'/overview')
+  const start = page.getByRole('button', { name: 'Start server', exact: true })
+  await expect(start).toBeDisabled()
+  await expect(page.getByText('Start is blocked by server maintenance or required recovery.', { exact: true })).toBeVisible()
+  fixture.setMaintenance(false)
+  await expect(start).toBeEnabled({ timeout: 8500 })
+})
+
+test('an Agent maintenance generation disables Start without inventing a running game', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, serverId] = [randomUUID(), randomUUID()]
+  let maintenance = true
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Maintenance fixture node', online: true, filesOnline: true, worldsOnline: true,
+    servers: [{ id: serverId, name: 'Stopped Maintenance Fixture', software: 'vanilla', version: '1.21.4',
+      port: 25566, state: 'stopped', lastExitCode: null, managed: true,
+      generation: maintenance ? 'maintenance:stopped:-:-' : 'stopped:-:-' }],
+  }] } }))
+  await page.goto('/servers/nodes/'+nodeId+'/'+serverId+'/overview')
+  const workspace = page.getByTestId('server-workspace')
+  const start = workspace.getByRole('button', { name: 'Start', exact: true })
+  await expect(start).toBeDisabled()
+  await expect(workspace.getByText('Start is blocked by server maintenance or required recovery.', { exact: true })).toBeVisible()
+  maintenance = false
+  await expect(start).toBeEnabled({ timeout: 8500 })
+})
 
 test('server software settings list supported loaders and require compatibility acknowledgement', async ({ page }) => {
   await signIn(page)
@@ -1257,10 +1367,28 @@ test('R3 sidebar preference survives rapid toggles, keyboard, navigation and rel
   })
   expect(reducedDurationMs).toBeLessThanOrEqual(0.02)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
+  if (await frame.evaluate(element => element.classList.contains('sidebar-collapsed'))) {
+    await page.getByRole('button', { name: 'Expand sidebar' }).click()
+    await expect(toggle).toHaveAttribute('aria-busy', 'false')
+  }
+  await frame.evaluate(element => {
+    // Capture the real CSS transition, not an arbitrary wall-clock frame under CI load.
+    element.addEventListener('transitionrun', function capture(event: Event) {
+      if (!(event instanceof TransitionEvent) || event.target !== element || event.propertyName !== 'grid-template-columns') return
+      const animation = element.getAnimations().find(value => value instanceof CSSTransition && value.transitionProperty === event.propertyName)
+      const duration = animation?.effect?.getComputedTiming().activeDuration
+      if (!animation || typeof duration !== 'number' || duration <= 0) return
+      element.removeEventListener('transitionrun', capture)
+      animation.pause()
+      animation.currentTime = duration / 2
+      element.setAttribute('data-test-sidebar-intermediate', getComputedStyle(element).gridTemplateColumns.split(' ')[0] ?? '')
+      animation.play()
+    })
+  })
   await page.getByRole('button', { name: 'Collapse sidebar' }).click()
-  await expect(page.locator('.app-frame')).toHaveClass(/sidebar-collapsed/)
-  await page.waitForTimeout(80)
-  const sidebarTrackDuringCollapse = await frame.evaluate((element) => Number.parseFloat(getComputedStyle(element).gridTemplateColumns.split(' ')[0]!))
+  await expect(frame).toHaveClass(/sidebar-collapsed/)
+  await expect(frame).toHaveAttribute('data-test-sidebar-intermediate', /px$/)
+  const sidebarTrackDuringCollapse = Number.parseFloat((await frame.getAttribute('data-test-sidebar-intermediate'))!)
   expect(sidebarTrackDuringCollapse).toBeGreaterThan(76)
   expect(sidebarTrackDuringCollapse).toBeLessThan(256)
   await expect(page.getByRole('button', { name: 'Expand sidebar' })).toHaveAttribute('aria-expanded', 'false')
@@ -1314,7 +1442,7 @@ test('R3 workspace and server screens fit the 390/768/1280/1920px layout matrix'
       await expect(page.locator('.page-content')).toBeVisible()
       if (section === 'worlds') {
         await expect(page.locator('.local-world-row').first()).toBeVisible()
-        await page.locator('.local-worlds-card').screenshot({ path: screenshotPath(`world-layout-${width}.png`), animations: 'disabled' })
+        await page.locator('.local-worlds-card:not(.world-trash-card)').screenshot({ path: screenshotPath(`world-layout-${width}.png`), animations: 'disabled' })
       }
       if (section === 'access') await expectAccessBadgeFits(page, `${section} at ${width}px`)
       if (serverScreenshotSections.has(section)) await page.screenshot({ path: screenshotPath(`r3-server-${section}-${width}.png`), fullPage: true, animations: 'disabled' })
@@ -1340,7 +1468,7 @@ test('R3 workspace and server screens fit the 390/768/1280/1920px layout matrix'
       await expect(page.locator('.page-content')).toBeVisible()
       if (section === 'worlds') {
         await expect(page.locator('.local-world-row').first()).toBeVisible()
-        await page.locator('.local-worlds-card').screenshot({ path: screenshotPath(`world-layout-zoom-${zoom}.png`), animations: 'disabled' })
+        await page.locator('.local-worlds-card:not(.world-trash-card)').screenshot({ path: screenshotPath(`world-layout-zoom-${zoom}.png`), animations: 'disabled' })
       }
       if (section === 'access') await expectAccessBadgeFits(page, `${section} at ${zoom}% zoom`)
       await expectNoHorizontalOverflow(page, `${section} at ${zoom}% zoom (effective ${width}px)`)
@@ -1384,14 +1512,14 @@ test('dashboard player totals distinguish stopped and unavailable servers', asyn
   await page.setViewportSize({ width: 1280, height: 900 })
   await signIn(page)
   const stopped = await mockLocalServer(page, 'stopped')
-  let playerSummaryResponse = { playersOnline: 0, complete: true, registeredServerCount: 1, pollIntervalMs: 15_000, checkedAt: new Date().toISOString() }
+  let playerSummaryResponse = { playersOnline: 0 as number | null, complete: true, registeredServerCount: 1, pollIntervalMs: 5_000, checkedAt: new Date().toISOString() }
   await page.route('**/api/v1/dashboard/players', (route) => route.fulfill({ json: { summary: playerSummaryResponse } }))
   await page.goto('/')
   await expect(page.getByText('Players online').locator('..')).toContainText('0')
   await expect(page.getByText('Players online').locator('..')).toContainText('none online')
 
   await page.route(`**/api/v1/servers/${stopped.serverId}/status`, (route) => route.fulfill({ status: 503, json: { error: { code: 'STATUS_UNAVAILABLE', message: 'Status is unavailable.' } } }))
-  playerSummaryResponse = { ...playerSummaryResponse, playersOnline: null, complete: false, checkedAt: new Date().toISOString() }
+  playerSummaryResponse = { ...playerSummaryResponse, playersOnline: 2, complete: false, checkedAt: new Date().toISOString() }
   await page.route('**/api/v1/servers', (route) => route.fulfill({ json: { servers: [{
     id: stopped.serverId, name: 'Local Fixture', source: 'created', software: 'paper', version: '1.21.4', jarName: 'server.jar',
     javaMajor: 21, minMemoryMb: 1024, maxMemoryMb: 4096, port: 25565, portStatus: 'valid', portErrorCode: null, eula: 'accepted', managed: true,
@@ -1399,7 +1527,11 @@ test('dashboard player totals distinguish stopped and unavailable servers', asyn
   }] } }))
   await page.reload()
   const playerSummary = page.getByText('Players online').locator('..')
-  await expect(playerSummary).toContainText('unavailable')
+  await expect(playerSummary).toContainText('2+')
+  await expect(playerSummary).toContainText('partial count')
+  playerSummaryResponse = { ...playerSummaryResponse, playersOnline: null, checkedAt: new Date().toISOString() }
+  // Wait for the next update in the mounted dashboard, not its first-render placeholder.
+  await expect(playerSummary).toContainText('unavailable', { timeout: 10_000 })
   await expect(playerSummary).toContainText('—')
   await expect(playerSummary).not.toContainText('0')
 })
@@ -1517,6 +1649,215 @@ test('runtime settings, safe restart, backup schedule and restart schedule work 
   await page.screenshot({ path: screenshotPath('stage-05f-automation-mobile.png'), fullPage: true, animations: 'disabled' })
 })
 
+// Hold only the data response, not the route/chunk itself. A fast machine must
+// observe the interim label as well as the final registry/process result.
+for (const view of ['registry', 'overview'] as const) {
+  test(`server ${view} pending state is localized until the response arrives`, async ({ page }) => {
+    await signIn(page)
+    const { serverId } = await mockLocalServer(page, 'stopped')
+    for (const language of ['en', 'ru'] as const) {
+      const csrf = (await page.context().cookies()).find(cookie => cookie.name === 'mmsmanager_csrf')
+      expect(csrf).toBeDefined()
+      const origin = new URL(page.url()).origin
+      const preferences = await page.request.patch('/api/v1/profile/preferences', {
+        headers: { origin, 'x-mms-csrf': decodeURIComponent(csrf!.value) }, data: { language },
+      })
+      expect(preferences.status()).toBe(200)
+      const endpoint = view === 'registry' ? '**/api/v1/servers' : `**/api/v1/servers/${serverId}/runtime`
+      const path = view === 'registry' ? '/servers' : `/servers/${serverId}/overview`
+      const status = page.locator(view === 'registry' ? '.local-server-section .section-heading .badge' : '.local-process-state strong')
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const delayed = async (route: import('@playwright/test').Route) => { await gate; await route.fallback() }
+      await page.route(endpoint, delayed)
+      try {
+        await Promise.all([page.waitForRequest(endpoint), page.goto(path)])
+        await expect(page.locator('html')).toHaveAttribute('lang', language)
+        await expect(status).toHaveText(language === 'ru' ? 'Загрузка' : 'Loading')
+        if (view === 'overview') {
+          const cpu = page.locator('.local-detail-facts.compact > div').filter({
+            has: page.getByText(language === 'ru' ? 'Загрузка CPU процессом' : 'Process CPU', { exact: true }),
+          })
+          await expect(cpu.locator('strong')).toHaveText(language === 'ru' ? 'Загрузка' : 'Loading')
+        }
+        if (language === 'ru') await expect(page.getByText('Loading', { exact: true })).toHaveCount(0)
+      } finally {
+        release()
+        await page.unroute(endpoint, delayed)
+      }
+      await expect(status).toHaveText(view === 'registry'
+        ? language === 'ru' ? '1 зарегистрирован' : '1 registered'
+        : language === 'ru' ? 'Остановлен' : 'Stopped')
+    }
+  })
+}
+
+type RegistryRequestFixture = {
+  aborted: boolean
+  reject: () => void
+  respond: (status: number) => void
+}
+type RegistryTestWindow = Window & { registryRequests: RegistryRequestFixture[] }
+
+for (const scenario of [
+  { language: 'en', outcome: 'empty' },
+  { language: 'ru', outcome: 'one' },
+  { language: 'en', outcome: 'error' },
+] as const) {
+  test('server registry supersedes a pending refresh: ' + scenario.outcome, async ({ page }) => {
+    await signIn(page)
+    const { serverId } = await mockLocalServer(page, 'stopped')
+    const csrf = (await page.context().cookies()).find(cookie => cookie.name === 'mmsmanager_csrf')
+    const preferences = await page.request.patch('/api/v1/profile/preferences', {
+      headers: { origin: new URL(page.url()).origin, 'x-mms-csrf': decodeURIComponent(csrf!.value) },
+      data: { language: scenario.language },
+    })
+    expect(preferences.status()).toBe(200)
+    let restored = false
+    const retainedId = 'd4d927f2-bb4a-4f46-a2f5-665ac5ed4771'
+    await page.route('**/api/v1/admin/servers/unregistered', (route) => route.fulfill({ json: {
+      servers: restored ? [] : [{ id: retainedId, name: 'Retained Refresh Fixture', version: '1.21.4', removedAt: '2026-11-25T16:00:00.000Z', folderAvailable: true, restoreBlockedReason: null }],
+    } }))
+    await page.route('**/api/v1/admin/servers/' + retainedId + '/restore-registration', async (route) => {
+      expect(route.request().method()).toBe('POST')
+      restored = true
+      await route.fulfill({ json: { ok: true, serverId: retainedId } })
+    })
+    // The ordinary list still comes from the registry endpoint/mock. Gate only the
+    // admin inventory inside loadLocal, not AppShell's unrelated /api/v1/servers read.
+    await page.route('**/api/v1/servers', (route) => restored && scenario.outcome === 'empty'
+      ? route.fulfill({ json: { servers: [] } }) : route.fallback())
+    await page.addInitScript(() => {
+      const fixture = window as RegistryTestWindow
+      fixture.registryRequests = []
+      const fetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        if (typeof input !== 'string' || input !== '/api/v1/admin/servers') return fetch(input, init)
+        return new Promise<Response>((resolve, reject) => {
+          const pending: RegistryRequestFixture = {
+            aborted: init?.signal?.aborted === true,
+            reject: () => reject(new DOMException('Aborted', 'AbortError')),
+            respond: (status) => resolve(new Response(JSON.stringify(status === 200
+              ? { servers: [], managedRoot: '/test/registry', importRoots: ['/test/registry'] }
+              : { error: { code: 'INTERNAL_ERROR', message: 'Registry test failure' } }), {
+              status, headers: { 'content-type': 'application/json' },
+            })),
+          }
+          // Record cancellation separately from settlement: the test decides when A
+          // rejects (or resolves notwithstanding abort) after B has already started.
+          init?.signal?.addEventListener('abort', () => { pending.aborted = true }, { once: true })
+          fixture.registryRequests.push(pending)
+        })
+      }
+    })
+    await page.goto('/servers')
+    await expect(page.locator('html')).toHaveAttribute('lang', scenario.language)
+    const badge = page.locator('.local-server-section .section-heading .badge')
+    const loading = scenario.language === 'ru' ? 'Загрузка' : 'Loading'
+    const list = () => page.evaluate(() => (window as RegistryTestWindow).registryRequests.map(request => request.aborted))
+    // Flush asynchronous request parsing and the browser paint, not a wall-clock delay.
+    const settle = (index: number, status: number | 'abort') => page.evaluate(async ({ index, status }) => {
+      const request = (window as RegistryTestWindow).registryRequests[index]!
+      if (status === 'abort') request.reject()
+      else request.respond(status)
+      await new Promise<void>(resolve => requestAnimationFrame(() => { requestAnimationFrame(() => resolve()) }))
+    }, { index, status })
+    await expect(badge).toHaveText(loading)
+    await expect.poll(async () => (await list()).at(-1)).toBe(false)
+    const a = (await list()).length - 1
+    await page.locator('.unregistered-server-row').filter({ hasText: 'Retained Refresh Fixture' })
+      .getByRole('button', { name: /^(Restore|Восстановить)$/ }).click()
+    await expect.poll(async () => (await list()).length).toBe(a + 2)
+    const b = a + 1
+    expect((await list())[a]).toBe(true)
+    expect((await list())[b]).toBe(false)
+
+    if (scenario.outcome !== 'error') {
+      await settle(a, 'abort')
+      await expect(badge).toHaveText(loading)
+      await settle(b, 200)
+      await expect(badge).toHaveText(scenario.outcome === 'empty' ? '0 registered' : '1 зарегистрирован')
+      await expect(page.locator('.local-server-card-link')).toHaveCount(scenario.outcome === 'empty' ? 0 : 1)
+      if (scenario.outcome === 'one') {
+        await expect(page.locator('.local-server-card-link')).toHaveAttribute('href', '/servers/' + serverId + '/overview')
+        // Exercise an in-place role change through the shell's real snapshot update.
+        // This fixes the UI transition; the fixture supplies the role, not server-side ACLs.
+        const me = await page.request.get('/api/v1/auth/me')
+        expect(me.ok()).toBeTruthy()
+        const member = await me.json() as { user: { role: string; preferences: { compactNavigation: boolean } } }
+        member.user.role = 'member'
+        const memberPreference = (route: import('@playwright/test').Route) => {
+          const body = route.request().postDataJSON() as { compactNavigation?: boolean }
+          if (typeof body.compactNavigation !== 'boolean') return route.fallback()
+          member.user.preferences.compactNavigation = body.compactNavigation
+          return route.fulfill({ json: member })
+        }
+        await page.route('**/api/v1/profile/preferences', memberPreference)
+        let releaseMember!: () => void
+        const memberPending = new Promise<void>(resolve => { releaseMember = resolve })
+        const memberList = async (route: import('@playwright/test').Route) => {
+          await memberPending
+          await route.fulfill({ json: { servers: [] } })
+        }
+        await page.route('**/api/v1/servers', memberList)
+        try {
+          await Promise.all([page.waitForRequest('**/api/v1/servers'), page.locator('.collapse-sidebar').click()])
+          await expect(badge).toHaveText(loading)
+          await expect(page.locator('.local-server-card-link')).toHaveCount(0)
+          await expect(page.locator('.servers-page-actions')).toHaveCount(0)
+          expect((await list()).length).toBe(b + 1)
+        } finally {
+          releaseMember()
+          await page.unroute('**/api/v1/servers', memberList)
+          await page.unroute('**/api/v1/profile/preferences', memberPreference)
+        }
+        await expect(page.locator('.local-server-empty-card').first()).toBeVisible()
+        await expect(badge).toHaveText(/^0 /)
+      }
+    } else {
+      await settle(b, 503)
+      await expect(badge).toHaveText('Unavailable')
+      await expect(page.getByText('Local server inventory unavailable', { exact: true })).toBeVisible()
+      await expect(page.getByText('Registry test failure', { exact: true })).toBeVisible()
+      await settle(a, 200)
+      await expect(badge).toHaveText('Unavailable')
+      await expect(page.locator('.local-server-card-link')).toHaveCount(0)
+    }
+  })
+}
+
+test('backup storage loading is localized while inventory is delayed', async ({ page }) => {
+  await signIn(page)
+  const { serverId } = await mockLocalServer(page, 'stopped')
+  const inventory = `**/api/v1/admin/servers/${serverId}/backups`
+  for (const language of ['en', 'ru'] as const) {
+    const status = await page.evaluate(async (language) => {
+      const csrf = document.cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('mmsmanager_csrf='))?.split('=')[1] ?? ''
+      return (await fetch('/api/v1/profile/preferences', { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-mms-csrf': decodeURIComponent(csrf) }, body: JSON.stringify({ language }) })).status
+    }, language)
+    expect(status).toBe(200)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let requested = false
+    await page.route(inventory, async (route) => {
+      requested = true
+      await gate
+      await route.fulfill({ json: { serverId, items: [], truncated: false, storageUsedBytes: 1024, storageLimitBytes: null, storageAvailableBytes: 4096, quotaWarning: false, runtimeStatus: 'stopped' } })
+    })
+    try {
+      await page.setViewportSize(language === 'en' ? { width: 1440, height: 900 } : { width: 390, height: 844 })
+      await page.goto(`/servers/${serverId}/backups`)
+      await expect.poll(() => requested).toBe(true)
+      await expect(page.getByText(language === 'en' ? 'Loading storage usage…' : 'Загрузка данных об использовании хранилища…', { exact: true })).toBeVisible()
+      if (language === 'ru') await expect(page.getByText('Loading storage usage…', { exact: true })).toHaveCount(0)
+      await expectNoHorizontalOverflow(page, `backup loading ${language}`)
+      await page.screenshot({ path: screenshotPath(`backup-storage-loading-${language}.png`), fullPage: true, animations: 'disabled' })
+    } finally { release() }
+    await expect(page.getByText(language === 'en' ? 'No shared quota' : 'Общая квота отключена', { exact: false }).first()).toBeVisible()
+    await page.unroute(inventory)
+  }
+})
+
 test('managed server backups preview, download and restore at desktop and mobile widths', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await signIn(page)
@@ -1595,9 +1936,10 @@ test('local Paper plugin inventory uploads and disables only acknowledged files'
   await expect(page.getByText('Fixture Plugin')).toBeVisible()
   await expect(page.getByText('LuckPerms')).toBeVisible()
   await page.locator('input[name="mod-file"]').setInputFiles({ name: 'new-addon.jar', mimeType: 'application/java-archive', buffer: Buffer.from('mock archive fixture') })
-  await page.getByRole('button', { name: 'Upload JAR' }).click()
+  await page.getByRole('button', { name: 'Review JARs', exact: true }).click()
+  await page.getByRole('button', { name: 'Upload JAR', exact: true }).click()
   await expect(page.locator('.local-mod-row').filter({ hasText: 'new-addon.jar' })).toBeVisible()
-  await expect(page.getByText('JAR installed. Restart required before it is loaded.')).toBeVisible()
+  await expect(page.getByText('JAR files installed. Restart required before the changes take effect.')).toBeVisible()
   const fixtureRow = page.locator('.local-mod-row').filter({ hasText: 'Fixture Plugin' })
   await fixtureRow.getByRole('button', { name: 'Disable' }).click()
   await expect(fixtureRow.getByText('disabled', { exact: true })).toBeVisible()
@@ -1812,22 +2154,64 @@ test('operational notifications can be reviewed and marked read on desktop and m
     description: 'The local process exited before the server became ready.', outcome: 'failure', source: 'server-action',
     serverId: 'e03c1cf8-e2a1-4a4e-9de4-4536c7796091', serverName: 'Local Fixture', actor: null, redacted: false,
   }
-  let readAt: string | null = null
+  const earlier = { ...event, id: 'server-action:fixture-earlier-failure', occurredAt: '2020-03-04T10:00:00Z' }
+  const read = new Set<string>()
   await page.route('**/api/v1/notifications**', async (route) => {
-    if (route.request().method() === 'PATCH') readAt = new Date().toISOString()
-    return route.fulfill({ json: { items: [{ eventId, event, readAt }], unreadCount: readAt ? 0 : 1 } })
+    if (route.request().method() === 'PATCH') {
+      if (route.request().url().endsWith('/read-all')) { read.add(eventId); read.add(earlier.id) }
+      else read.add(eventId)
+    }
+    const items = [event, earlier].map(row => ({ eventId: row.id, event: row, readAt: read.has(row.id) ? event.occurredAt : null }))
+    return route.fulfill({ json: { items, unreadCount: items.filter(item => !item.readAt).length } })
   })
   await page.goto('/settings')
-  await page.getByRole('button', { name: 'Notifications' }).click()
-  await expect(page.getByText('Server start failed')).toBeVisible()
-  await expect(page.getByText('1 unread notification')).toBeVisible()
+  const section = page.getByRole('button', { name: 'Notifications', exact: true })
+  await expect(section).toHaveAccessibleDescription('2 unread notifications')
+  await section.click()
+  await expect(page.getByText('Server start failed')).toHaveCount(2)
+  await expect(page.locator('.notification-day')).toHaveCount(2)
   await page.screenshot({ path: screenshotPath('stage-06c-notifications-desktop.png'), fullPage: true, animations: 'disabled' })
-  await page.getByRole('button', { name: 'Mark read' }).click()
+  await page.getByRole('button', { name: 'Mark read', exact: true }).first().click()
+  await expect(page.getByText('1 unread notification')).toBeVisible()
+  await page.getByRole('button', { name: 'Mark all as read' }).click()
+  await expect(section).toHaveAccessibleDescription('0 unread notifications')
+  await expect(page.getByRole('button', { name: 'Mark all as read' })).toBeDisabled()
+  await page.goto('/settings?section=notifications')
   await expect(page.getByText('0 unread notifications')).toBeVisible()
-  await expect(page.getByText('Read', { exact: true })).toBeVisible()
+  await expect(page.getByText('Read', { exact: true })).toHaveCount(2)
   await page.setViewportSize({ width: 390, height: 844 })
   await expectNoHorizontalOverflow(page, 'notifications mobile')
   await page.screenshot({ path: screenshotPath('stage-06c-notifications-mobile.png'), fullPage: true, animations: 'disabled' })
+})
+
+test('process overview labels separate warmup, zero, no exit and unavailable data', async ({ page }) => {
+  await signIn(page)
+  const { serverId } = await mockLocalServer(page)
+  const runtime = {
+    serverId, status: 'running', startedAt: new Date().toISOString(), uptimeSeconds: 100,
+    memoryRssBytes: null, cpuPercent: null as number | null, cpuSampleState: 'warming', ready: true, playersOnline: null, eula: 'accepted',
+    configuredPort: 25565, processPort: 25565, portStatus: 'valid', portErrorCode: null,
+    restartRequired: false, lastExitCode: null as number | null, lastExitStatus: 'none', errorMessage: null,
+  }
+  let failed = false
+  await page.route(`**/api/v1/servers/${serverId}/runtime`, route => failed
+    ? route.fulfill({ status: 503, json: { error: { code: 'UNAVAILABLE', message: 'Fixture runtime unavailable' } } })
+    : route.fulfill({ json: { runtime } }))
+  await page.goto(`/servers/${serverId}/overview`)
+  const facts = page.locator('.local-detail-facts.compact')
+  const hint = facts.getByText('Waiting for a second CPU sample.')
+  await expect(hint).toBeVisible()
+  await expect(facts.getByText('No recorded exit')).toBeVisible()
+  Object.assign(runtime, { cpuSampleState: 'ready', cpuPercent: 0, lastExitStatus: 'code', lastExitCode: 0 })
+  await expect(facts.getByText('0.0%', { exact: true })).toBeVisible()
+  await expect(facts.getByText('0', { exact: true })).toBeVisible()
+  await expect(hint).toHaveCount(0)
+  Object.assign(runtime, { cpuSampleState: 'unavailable', cpuPercent: null, lastExitStatus: 'unavailable', lastExitCode: null })
+  await expect(facts.getByText('Exit code unavailable')).toBeVisible()
+  await expect(hint).toHaveCount(0)
+  failed = true
+  await expect(facts.locator('strong')).toHaveText(['Unavailable', 'Unavailable'])
+  await expect(page.locator('.local-process-state strong')).toHaveText('Unavailable')
 })
 
 test('online-mode edits require stopped state and an explicit confirmation', async ({ page }) => {
@@ -1992,7 +2376,10 @@ test('local accounts enforce administrator-only management and member access', a
   await page.screenshot({ path: screenshotPath('stage-03-users-desktop.png'), fullPage: true })
   await page.getByRole('button', { name: 'Add user' }).click()
   const dialog = page.getByRole('dialog', { name: 'Add a user' })
+  await dialog.getByLabel('Username').fill('invalid name')
+  expect(await dialog.getByLabel('Username').evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(true)
   await dialog.getByLabel('Username').fill('stage-member')
+  expect(await dialog.getByLabel('Username').evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(false)
   await dialog.getByLabel('Display name').fill('Stage Member')
   await dialog.getByLabel('Initial password').fill(memberPassword)
   await dialog.getByLabel('Role').selectOption('member')
@@ -2006,10 +2393,11 @@ test('local accounts enforce administrator-only management and member access', a
   const registeredServerId = registeredServerHref!.split('/')[2]!
   await page.goto(`/servers/${registeredServerId}/access`)
   await expect(page.getByRole('heading', { name: 'Access policy' })).toBeVisible()
-  await page.getByRole('combobox', { name: 'Choose member account' }).selectOption({ label: 'Stage Member · @stage-member' })
-  await page.getByRole('button', { name: 'Advanced' }).click()
-  await page.getByRole('checkbox', { name: /View overview and status/ }).check()
-  await page.getByRole('button', { name: 'Save permissions' }).click()
+  const access = page.getByTestId('granular-access')
+  await access.getByRole('combobox', { name: 'Member account' }).selectOption({ label: 'Stage Member · @stage-member' })
+  await access.getByRole('checkbox', { name: 'View server', exact: true }).check()
+  await page.once('dialog', dialog => void dialog.accept())
+  await access.getByRole('button', { name: 'Save permissions' }).click()
   await expect(page.getByText('Permissions saved and active immediately.')).toBeVisible()
 
   await signOut(page)
@@ -2103,12 +2491,14 @@ test('profile, avatar and personal preferences persist; password change revokes 
 
   await page.goto('/settings')
   await page.getByRole('button', { name: 'Personal' }).click()
+  const compact = page.getByRole('checkbox', { name: 'Compact navigation' })
+  const wasCompact = await compact.isChecked()
   await page.locator('.account-switch').click()
   await page.getByRole('button', { name: 'Save preferences' }).click()
-  await expect(page.getByRole('checkbox', { name: 'Compact navigation' })).toBeChecked()
+  await expect(compact).toBeChecked({ checked: !wasCompact })
   await page.reload()
   await page.getByRole('button', { name: 'Personal' }).click()
-  await expect(page.getByRole('checkbox', { name: 'Compact navigation' })).toBeChecked()
+  await expect(compact).toBeChecked({ checked: !wasCompact })
 
   const newPassword = `${adminPassword}Changed!`
   await page.goto('/profile')
@@ -3228,9 +3618,9 @@ test('backup management handles selection, policies, archived copies and Russian
 
 // A single stored ZIP entry is sufficient for the metadata reader. This is a
 // generated fixture, not a distribution of Fabric API.
-function fabricModFixture(): Buffer {
+function fabricModFixture(id = 'fixture_fabric_api', version = '0.92.13+1.20.1'): Buffer {
   const name = Buffer.from('fabric.mod.json')
-  const contents = Buffer.from(JSON.stringify({ id: 'fixture_fabric_api', name: 'Fabric API fixture', version: '0.92.13+1.20.1' }))
+  const contents = Buffer.from(JSON.stringify({ id, name: 'Fabric API fixture', version }))
   let crc = 0xffffffff
   for (const byte of contents) {
     crc ^= byte
@@ -3265,7 +3655,7 @@ test('real Fabric mod inventory and uploads preserve plus in JAR filenames', asy
   test.setTimeout(120_000)
   const data = process.env['MMSMANAGER_DATA_DIR']!
   const root = process.env['MMSMANAGER_SERVER_ROOT']!
-  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  if (requireFixtureRoot() !== data || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
   const serverId = randomUUID()
   const directory = join(root, 'mod-fixture-' + serverId)
   const fileName = 'fabric-api-0.92.13+1.20.1.jar'
@@ -3301,8 +3691,9 @@ test('real Fabric mod inventory and uploads preserve plus in JAR filenames', asy
     await expect(row).toHaveCount(0)
     const picker = page.locator('.local-mod-upload input[type="file"]')
     await picker.setInputFiles({ name: fileName, mimeType: 'application/java-archive', buffer: bytes })
-    const upload = page.waitForResponse((response) => response.url().endsWith(`/admin/servers/${serverId}/mods`) && response.request().method() === 'POST')
-    await page.getByRole('button', { name: 'Upload JAR' }).click()
+    await page.getByRole('button', { name: 'Review JARs', exact: true }).click()
+    const upload = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/admin/servers/${serverId}/mods/install`) && response.request().method() === 'POST')
+    await page.getByRole('button', { name: 'Upload JAR', exact: true }).click()
     expect((await upload).status()).toBe(201)
     await expect(row).toContainText('0.92.13+1.20.1')
     expect(readFileSync(join(directory, 'mods', fileName))).toEqual(bytes)
@@ -3311,9 +3702,99 @@ test('real Fabric mod inventory and uploads preserve plus in JAR filenames', asy
     await page.reload()
     await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
     await picker.setInputFiles({ name: 'bad@name.jar', mimeType: 'application/java-archive', buffer: bytes })
-    await page.getByRole('button', { name: 'Загрузить JAR-файл' }).click()
-    await expect(page.locator('.local-mods-card').getByRole('alert')).toContainText('Имя не должно содержать путь.')
+    await expect(page.locator('.local-mod-upload')).toContainText('bad@name.jar')
+    await expect(page.locator('.local-mod-upload').getByRole('alert')).toContainText('Имя не должно содержать путь.')
     await expect(row).toContainText(fileName)
+  } finally {
+    await setBackupVisualPreferences(page, 'en', 'dark').catch(() => undefined)
+    db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)
+    db.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('batch JAR review requires an explicit filename decision and preserves the skipped file', async ({ page }) => {
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  const root = process.env['MMSMANAGER_SERVER_ROOT']!
+  if (requireFixtureRoot() !== data || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  const serverId = randomUUID()
+  const directory = join(root, 'batch-jar-fixture-' + serverId)
+  const mods = join(directory, 'mods')
+  const original = fabricModFixture('batch_existing', '1.0.0')
+  const replace = fabricModFixture('batch_existing', '2.0.0')
+  const fresh = fabricModFixture('batch_new', '1.0.0')
+  const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
+  db.exec('PRAGMA foreign_keys = ON')
+  const at = new Date().toISOString()
+  try {
+    mkdirSync(mods, { recursive: true })
+    writeFileSync(join(mods, 'existing.jar'), original)
+    db.prepare(`INSERT INTO local_servers (id, name, directory, source, software, version, min_memory_mb, max_memory_mb, eula, managed, world_folders, created_at, updated_at)
+      VALUES (?, ?, ?, 'created', 'fabric', '1.20.1', 512, 1024, 'accepted', 1, '[]', ?, ?)`).run(serverId, 'Batch JAR fixture', directory, at, at)
+    db.prepare('INSERT INTO local_server_runtime (server_id, status, updated_at, restart_required) VALUES (?, ?, ?, 0)').run(serverId, 'stopped', at)
+    await signIn(page)
+    await setBackupVisualPreferences(page, 'en', 'dark')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`/servers/${serverId}/mods`)
+    const picker = page.locator('input[name="mod-file"]')
+    const batch = page.locator('.local-mod-upload')
+    const choose = page.getByRole('button', { name: 'Review JARs', exact: true })
+    const uploadRequests: string[] = []
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith(`/admin/servers/${serverId}/mods/install`)) {
+        uploadRequests.push(new URL(request.url()).searchParams.get('decision') ?? '')
+      }
+    })
+    await picker.setInputFiles([
+      { name: 'EXISTING.jar', mimeType: 'application/java-archive', buffer: replace },
+      { name: 'new-addon.jar', mimeType: 'application/java-archive', buffer: fresh },
+      { name: 'bad-archive.jar', mimeType: 'application/java-archive', buffer: Buffer.from('not a ZIP archive') },
+    ])
+    await expect(batch).toContainText('EXISTING.jar')
+    await expect(batch).toContainText('new-addon.jar')
+    await choose.click()
+    const upload = page.getByRole('button', { name: 'Upload JARs', exact: true })
+    await expect(batch.getByRole('button', { name: 'Replace', exact: true })).toBeVisible()
+    await expect(batch.locator('.jar-batch-item').filter({ hasText: 'bad-archive.jar' }).locator('.jar-batch-status')).toHaveText('Upload error')
+    await expect(upload).toBeDisabled()
+    expect(uploadRequests).toEqual([])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(original)
+    const conflictingFile = batch.locator('.jar-batch-item').filter({ hasText: 'EXISTING.jar' })
+    await conflictingFile.getByRole('button', { name: 'Skip', exact: true }).click()
+    await expect(conflictingFile.locator('.jar-batch-status')).toHaveText('Skipped')
+    await upload.click()
+    await expect(page.locator('.local-mod-row').filter({ hasText: 'new-addon.jar' })).toBeVisible()
+    expect(uploadRequests).toEqual(['add'])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(original)
+    expect(existsSync(join(mods, 'EXISTING.jar'))).toBe(false)
+    expect(readFileSync(join(mods, 'new-addon.jar'))).toEqual(fresh)
+    expect(existsSync(join(mods, 'bad-archive.jar'))).toBe(false)
+    await expectNoHorizontalOverflow(page, 'batch JAR upload mobile')
+
+    const replacementFile = { name: 'EXISTING.jar', mimeType: 'application/java-archive', buffer: replace }
+    await picker.setInputFiles(replacementFile)
+    await choose.click()
+    await conflictingFile.getByRole('button', { name: 'Replace', exact: true }).click()
+    await batch.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(conflictingFile.locator('.jar-batch-status')).toHaveText('Skipped')
+    expect(uploadRequests).toEqual(['add'])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(original)
+
+    await picker.setInputFiles(replacementFile)
+    await choose.click()
+    await conflictingFile.getByRole('button', { name: 'Replace', exact: true }).click()
+    await page.getByRole('button', { name: 'Upload JAR', exact: true }).click()
+    await expect(conflictingFile.locator('.jar-batch-status')).toHaveText('Installed')
+    expect(uploadRequests).toEqual(['add', 'replace'])
+    expect(readFileSync(join(mods, 'existing.jar'))).toEqual(replace)
+    expect(existsSync(join(mods, 'EXISTING.jar'))).toBe(false)
+
+    await picker.setInputFiles({ ...replacementFile, name: 'same-id.jar' })
+    await choose.click()
+    await expect(batch).toContainText('The same mod or plugin ID is used by another JAR')
+    await expect(page.getByRole('button', { name: 'Upload JAR', exact: true })).toBeDisabled()
+    expect(uploadRequests).toEqual(['add', 'replace'])
+    expect(existsSync(join(mods, 'same-id.jar'))).toBe(false)
   } finally {
     await setBackupVisualPreferences(page, 'en', 'dark').catch(() => undefined)
     db.prepare('DELETE FROM local_servers WHERE id = ?').run(serverId)
@@ -3325,8 +3806,10 @@ test('real Fabric mod inventory and uploads preserve plus in JAR filenames', asy
 test('real file policy opens nested configuration and keeps Member views read only', async ({ page }) => {
   const data = process.env['MMSMANAGER_DATA_DIR']!
   const root = process.env['MMSMANAGER_SERVER_ROOT']!
-  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  if (requireFixtureRoot() !== data || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
   const serverId = randomUUID()
+  const editorRequests: string[] = []
+  page.on('request', (request) => { if (editorModule.test(request.url())) editorRequests.push(request.url()) })
   const directory = join(root, `file-policy-fixture-${serverId}`)
   const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
   db.exec('PRAGMA foreign_keys = ON')
@@ -3349,10 +3832,12 @@ test('real file policy opens nested configuration and keeps Member views read on
     await page.goto(`/servers/${serverId}/files`)
     await page.getByRole('button', { name: 'Custom World', exact: true }).click()
     await page.getByRole('button', { name: 'serverconfig', exact: true }).click()
+    expect(editorRequests).toHaveLength(0)
     await page.getByRole('button', { name: 'fixture.toml', exact: true }).click()
     const editor = page.getByRole('dialog', { name: /Edit .*fixture.toml/ })
     await expect(editor.getByRole('textbox', { name: 'Text file contents' })).toBeVisible()
     await expect(editor.locator('.cm-lineNumbers')).toBeVisible()
+    expect(editorRequests).toHaveLength(1)
     await editor.getByRole('button', { name: 'Find in file' }).click()
     await expect(editor.locator('.cm-search')).toBeVisible()
     await page.keyboard.press('Escape')
@@ -3380,12 +3865,15 @@ test('real file policy opens nested configuration and keeps Member views read on
     expect(created.status()).toBe(201)
     memberId = (await created.json() as { user: { id: string } }).user.id
     await page.goto(`/servers/${serverId}/access`)
-    await page.getByLabel('Choose member account').selectOption(memberId)
-    await page.getByRole('button', { name: 'Advanced' }).click()
-    await expect(page.getByText('File changes require an Administrator.')).toBeVisible()
+    const access = page.getByTestId('granular-access')
+    await access.getByRole('combobox', { name: 'Member account' }).selectOption(memberId)
+    await access.getByRole('checkbox', { name: 'View server', exact: true }).check()
+    await access.getByRole('searchbox').fill('files')
+    await expect(access.getByRole('checkbox', { name: 'Edit files', exact: true })).not.toBeChecked()
     await page.screenshot({ path: screenshotPath('file-policy-access-desktop.png'), fullPage: true })
-    await page.getByLabel('View and download server files').check()
-    await page.getByRole('button', { name: 'Save permissions' }).click()
+    await access.getByRole('checkbox', { name: 'Browse and read files', exact: true }).check()
+    await page.once('dialog', dialog => void dialog.accept())
+    await access.getByRole('button', { name: 'Save permissions' }).click()
     await expect(page.getByText('Permissions saved and active immediately.')).toBeVisible()
     const fileAccess = page.locator('.file-access-editor')
     await fileAccess.getByRole('checkbox', { name: 'List folders' }).check()
@@ -3427,8 +3915,9 @@ test('real file policy opens nested configuration and keeps Member views read on
     await page.screenshot({ path: screenshotPath('file-policy-editor-russian-mobile.png'), fullPage: true, animations: 'disabled' })
     await page.getByRole('dialog').getByRole('button', { name: 'Закрыть' }).click()
     await page.goto(`/servers/${serverId}/access`)
-    await page.locator('.access-editor-toolbar select').selectOption(memberId)
-    await page.locator('.access-mode-switch button').last().click()
+    const mobileAccess = page.getByTestId('granular-access')
+    await mobileAccess.getByRole('combobox', { name: 'Учётная запись участника' }).selectOption(memberId)
+    await mobileAccess.getByRole('searchbox').fill('файл')
     await expectNoHorizontalOverflow(page, 'Russian file access mobile')
     await page.screenshot({ path: screenshotPath('file-policy-access-russian-mobile.png'), fullPage: true, animations: 'disabled' })
   } finally {
@@ -3444,7 +3933,7 @@ test('real world rename requires a safety confirmation and file limits persist',
   test.setTimeout(120_000)
   const data = process.env['MMSMANAGER_DATA_DIR']!
   const root = process.env['MMSMANAGER_SERVER_ROOT']!
-  if (!data.startsWith('/tmp/mmsmanager-stage3-e2e-') || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  if (requireFixtureRoot() !== data || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
   const serverId = randomUUID()
   const directory = join(root, 'world-fixture-' + serverId)
   const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
@@ -3670,4 +4159,1380 @@ test('late catalog responses cannot replace the current version and Paper review
   await dialog.locator('.wizard-footer .button-primary').click()
   await expect(dialog.getByText(/Paper 1.21.4 · build 231/)).toBeVisible()
   await page.screenshot({ path: resolve(screenshotDir, 'catalog-paper-review.png'), animations: 'disabled' })
+})
+
+test('world trash preserves an isolated world, refuses an overwrite and keeps safety backups', async ({ page }) => {
+  test.setTimeout(150_000)
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  const root = process.env['MMSMANAGER_SERVER_ROOT']!
+  if (requireFixtureRoot() !== data || root !== join(data, 'servers')) throw new Error('Disposable browser fixture required.')
+  const serverId = randomUUID()
+  const directory = join(root, 'world-trash-fixture-' + serverId)
+  const primary = join(directory, 'world')
+  const original = join(directory, 'world-extra')
+  const alternate = join(directory, 'world-restored')
+  const sibling = join(directory, 'world-sibling')
+  const nested = join('DIM-1', 'region', 'r.0.0.mca')
+  const region = Buffer.from([0x50, 0x4b, 0x11, 0xfb, 0xfa, 0x45])
+  const primaryBytes = Buffer.from('primary world stays untouched')
+  const levelBytes = Buffer.from('extra world data')
+  const conflictBytes = Buffer.from('unrelated active directory must not be overwritten')
+  const at = new Date().toISOString()
+  const db = new DatabaseSync(join(data, 'mmsmanager.sqlite'))
+  db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000')
+  try {
+    mkdirSync(primary, { recursive: true })
+    mkdirSync(sibling, { recursive: true })
+    writeFileSync(join(sibling, 'level.dat'), 'separate trash item')
+    mkdirSync(join(original, 'DIM-1', 'region'), { recursive: true })
+    writeFileSync(join(primary, 'level.dat'), primaryBytes)
+    writeFileSync(join(original, 'level.dat'), levelBytes)
+    writeFileSync(join(original, nested), region)
+    writeFileSync(join(directory, 'server.properties'), 'level-name=world\nserver-port=35971\n')
+    db.prepare(`INSERT INTO local_servers (id,name,directory,source,software,version,min_memory_mb,max_memory_mb,eula,managed,world_folders,created_at,updated_at)
+      VALUES (?, 'World trash fixture', ?, 'created','vanilla','1.21.4',512,1024,'accepted',1,'["world-extra","world-sibling"]',?,?)`).run(serverId, directory, at, at)
+    db.prepare("INSERT INTO local_server_runtime (server_id,status,updated_at,restart_required) VALUES (?,'stopped',?,0)").run(serverId, at)
+    await signIn(page)
+    await setBackupVisualPreferences(page, 'en', 'dark')
+    await page.setViewportSize({ width: 1440, height: 980 })
+    await page.goto(`/servers/${serverId}/worlds`)
+    const worlds = () => page.locator('.local-world-row')
+    const row = (name: string) => worlds().filter({ has: page.getByText(name, { exact: true }) }).first()
+    const dialog = () => page.getByRole('dialog').or(page.getByRole('alertdialog')).first()
+    const confirmation = () => dialog().getByLabel(/Type the confirmation/i)
+    const close = () => dialog().getByRole('button', { name: /^(Cancel|Close)$/ })
+    const csrf = (await page.context().cookies()).find(cookie => cookie.name === 'mmsmanager_csrf')?.value
+    if (!csrf) throw new Error('Missing fixture CSRF token.')
+    const headers = { origin: new URL(page.url()).origin, 'x-mms-csrf': decodeURIComponent(csrf) }
+    const rootApi = `/api/v1/admin/servers/${serverId}/worlds/trash`
+    const primaryRejected = await page.request.post(rootApi, { headers, data: { source: 'world', confirmation: 'TRASH world' } })
+    expect(primaryRejected.ok()).toBe(false)
+    expect(await primaryRejected.text()).not.toContain(directory)
+    expect(readFileSync(join(primary, 'level.dat'))).toEqual(primaryBytes)
+    const itemId = async (name: string): Promise<string> => {
+      const response = await page.request.get(rootApi)
+      expect(response.ok(), await response.text()).toBe(true)
+      const json: unknown = await response.json()
+      const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+      const find = (value: unknown): string | undefined => {
+        if (Array.isArray(value)) return value.map(find).find(Boolean)
+        if (!value || typeof value !== 'object') return undefined
+        const record = value as Record<string, unknown>
+        if (typeof record['id'] === 'string' && uuid.test(record['id']) && record['id'] !== serverId && Object.values(record).includes(name)) return record['id']
+        return Object.values(record).map(find).find(Boolean)
+      }
+      const result = find(json)
+      if (!result) throw new Error('Missing trash metadata for ' + name)
+      expect(JSON.stringify(json)).not.toContain(directory)
+      return result
+    }
+    const move = async (name: string) => {
+      await row(name).getByRole('button', { name: /^Move to trash$/i }).click()
+      await expect(dialog()).toBeVisible()
+      const submit = dialog().getByRole('button', { name: /^Move to trash$/i })
+      await expect(submit).toBeDisabled()
+      await confirmation().fill('TRASH ' + name)
+      await submit.click()
+      await expect.poll(() => existsSync(join(directory, name)), { timeout: 30_000 }).toBe(false)
+      await expect(dialog()).toHaveCount(0, { timeout: 30_000 })
+    }
+    await row('world-extra').getByRole('button', { name: /^Move to trash$/i }).click()
+    await close().click()
+    expect(readFileSync(join(original, nested))).toEqual(region)
+    await move('world-extra')
+    await expect(page.getByRole('heading', { name: 'World trash', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: /^Restore world$/i }).first().click()
+    await confirmation().fill('RESTORE world-extra')
+    await dialog().getByRole('button', { name: /^Restore world$/i }).click()
+    await expect(dialog()).toHaveCount(0, { timeout: 30_000 })
+    expect(readFileSync(join(original, 'level.dat'))).toEqual(levelBytes)
+    expect(readFileSync(join(original, nested))).toEqual(region)
+    await move('world-extra')
+    const id = await itemId('world-extra')
+    await expect(page.getByText('world-extra', { exact: true }).first()).toBeVisible()
+    await page.screenshot({ path: screenshotPath('world-trash-en-dark-desktop.png'), fullPage: true, animations: 'disabled' })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.reload()
+    await expect(page.getByRole('heading', { name: /Корзина/i }).first()).toBeVisible()
+    await expect(page.getByText('world-extra', { exact: true }).first()).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'world trash mobile list in Russian')
+    await page.screenshot({ path: screenshotPath('world-trash-ru-light-mobile.png'), fullPage: true, animations: 'disabled' })
+    await setBackupVisualPreferences(page, 'en', 'dark')
+    await page.reload()
+    expect(readFileSync(join(primary, 'level.dat'))).toEqual(primaryBytes)
+
+    mkdirSync(original)
+    writeFileSync(join(original, 'level.dat'), conflictBytes)
+    const blocked = await page.request.post(rootApi + '/' + id + '/restore', { headers, data: { confirmation: 'RESTORE world-extra' } })
+    expect(blocked.ok()).toBe(false)
+    expect(await blocked.text()).not.toContain(directory)
+    expect(readFileSync(join(original, 'level.dat'))).toEqual(conflictBytes)
+    await page.getByRole('button', { name: /^Restore world$/i }).first().click()
+    await dialog().getByLabel(/Restore as/i).fill('world-restored')
+    await confirmation().fill('RESTORE world-restored')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expectNoHorizontalOverflow(page, 'world trash mobile restore')
+    await page.screenshot({ path: screenshotPath('world-trash-restore-en-dark-mobile.png'), animations: 'disabled' })
+    await dialog().getByRole('button', { name: /^Restore world$/i }).click()
+    await expect.poll(() => existsSync(join(alternate, nested)), { timeout: 30_000 }).toBe(true)
+    await expect(dialog()).toHaveCount(0, { timeout: 30_000 })
+    expect(readFileSync(join(alternate, nested))).toEqual(region)
+    expect(readFileSync(join(alternate, 'level.dat'))).toEqual(levelBytes)
+    expect(readFileSync(join(original, 'level.dat'))).toEqual(conflictBytes)
+    await move('world-restored')
+    const secondId = await itemId('world-restored')
+    await move('world-sibling')
+    const siblingId = await itemId('world-sibling')
+    const purge = () => page.locator('article').filter({ has: page.getByText('world-restored', { exact: true }) }).getByRole('button', { name: /^Delete permanently$/i })
+    await purge().click()
+    await close().click()
+    expect(await itemId('world-restored')).toBe(secondId)
+    await purge().click()
+    await expect(dialog().getByRole('button', { name: /^Delete permanently$/i })).toBeDisabled()
+    await page.screenshot({ path: screenshotPath('world-trash-permanent-confirmation.png'), animations: 'disabled' })
+    await confirmation().fill('DELETE ' + secondId)
+    await dialog().getByRole('button', { name: /^Delete permanently$/i }).click()
+    await expect(dialog()).toHaveCount(0, { timeout: 30_000 })
+    const safety = db.prepare('SELECT count(*) AS n FROM local_server_backups WHERE server_id=?').get(serverId) as { n: number }
+    expect(safety.n).toBeGreaterThanOrEqual(4)
+    expect(await itemId('world-sibling')).toBe(siblingId)
+    await expect(purge()).toHaveCount(0)
+    expect(readFileSync(join(primary, 'level.dat'))).toEqual(primaryBytes)
+    expect(readFileSync(join(original, 'level.dat'))).toEqual(conflictBytes)
+  } finally { db.close() }
+})
+
+test('Nodes shows the four provider states in English and on a Russian phone', async ({ page }) => {
+  await signIn(page)
+  const seen = new Date().toISOString()
+  const makeNode = (name: string, status: 'online' | 'offline' | 'connecting' | 'incompatible') => ({
+    id: randomUUID(), name, status, revoked: false,
+    lastSeenAt: status === 'connecting' ? null : seen,
+    host: status === 'online' ? { hostname: 'disposable-node', os: 'Linux', arch: 'x64', agentVersion: '0.1.0' } : null,
+    inventoryState: status === 'online' ? 'ready' : 'unconfigured',
+    servers: status === 'online' ? [{ id: randomUUID(), name: 'Isolated Paper server', software: 'paper', version: '1.21.4' }] : [],
+  })
+  const nodes = [makeNode('Fixture Online', 'online'), makeNode('Fixture Offline', 'offline'),
+    makeNode('Fixture Connecting', 'connecting'), makeNode('Fixture Incompatible', 'incompatible')]
+  await page.route('**/api/v1/admin/nodes', route => route.fulfill({ json: { nodes } }))
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto('/nodes')
+  await expect(page.getByRole('heading', { name: 'Nodes', exact: true })).toBeVisible()
+  for (const [fixture, status] of [['Fixture Online', 'Online'], ['Fixture Offline', 'Offline'],
+    ['Fixture Connecting', 'Connecting'], ['Fixture Incompatible', 'Incompatible']] as const) {
+    const node = page.locator('.node-card').filter({ has: page.getByRole('heading', { name: fixture, exact: true }) })
+    await expect(node.getByText(status, { exact: true })).toBeVisible()
+  }
+  await expect(page.getByText('Isolated Paper server', { exact: true })).toBeVisible()
+  await expect(page.locator('.node-card').getByRole('button', { name: /^(Start|Stop|Restart)$/ })).toHaveCount(0)
+  await expectNoHorizontalOverflow(page, 'Nodes EN at 1440px')
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto('/nodes')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
+    await expect(page.getByRole('heading', { name: 'Узлы', exact: true })).toBeVisible()
+    for (const status of ['В сети', 'Не в сети', 'Подключается', 'Несовместим']) {
+      await expect(page.locator('.node-card').getByText(status, { exact: true })).toBeVisible()
+    }
+    await expectNoHorizontalOverflow(page, 'Nodes RU at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'nodes-all-states-ru-light-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('remote server dashboard separates nodes and checks one command ID after a lost response', async ({ page }) => {
+  await signIn(page)
+  const [alpha, beta, serverId] = [randomUUID(), randomUUID(), randomUUID()]
+  let online = true, state = 'stopped', receipt = '', posts = 0
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [
+    { id: alpha, name: 'Runtime Alpha', online, servers: [{ id: serverId, name: 'Survival on Alpha', software: 'vanilla', version: '1.21.4', port: 25565, state, lastExitCode: null, managed: true }] },
+    { id: beta, name: 'Runtime Beta', online: false, servers: [{ id: serverId, name: 'Survival on Beta', software: 'paper', version: '1.21.4', port: 25566, state: 'running', lastExitCode: null, managed: true }] },
+  ] } }))
+  await page.route(`**/api/v1/admin/nodes/${alpha}/commands`, async route => {
+    ++posts
+    receipt = route.request().headers()['idempotency-key'] ?? ''
+    expect(receipt).toMatch(/^[a-f0-9-]{36}$/)
+    expect(route.request().postDataJSON()).toEqual({ type: 'start', serverId })
+    state = 'running'
+    await route.abort()
+  })
+  await page.route(`**/api/v1/admin/nodes/${alpha}/commands/*`, async route => {
+    expect(route.request().url().split('/').at(-1)).toBe(receipt)
+    await route.fulfill({ json: { id: receipt, status: 'succeeded', error: null, serverId } })
+  })
+  await page.route(`**/api/v1/admin/nodes/${alpha}/servers/${serverId}/console?after=*`, route =>
+    route.fulfill({ json: { online: true, lines: [{ seq: 1, text: 'Vanilla fixture ready' }] } }))
+
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto('/servers')
+  await expect(page.getByRole('heading', { name: 'Remote servers', exact: true })).toBeVisible()
+  const betaCard = page.getByRole('link', { name: /Survival on Beta/ })
+  await expect(betaCard.getByText('Offline', { exact: true })).toBeVisible()
+  await expect(betaCard.getByText('Running', { exact: true })).toHaveCount(0)
+  await page.locator('.servers-page-actions').getByRole('button', { name: 'Create server' }).click()
+  const wizard = page.getByRole('dialog', { name: 'Create server' })
+  const target = wizard.getByLabel('Install on')
+  await expect(target.locator('option')).toHaveText(['Local machine', 'Runtime Alpha'])
+  await target.selectOption(alpha)
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-runtime-target-desktop.png'), fullPage: true, animations: 'disabled' })
+  await wizard.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('link', { name: /Survival on Alpha/ }).click()
+  await expect(page.getByRole('heading', { name: 'Survival on Alpha' })).toBeVisible()
+  await page.getByRole('button', { name: 'Start', exact: true }).click()
+  await expect(page.getByText('Command completed', { exact: true })).toBeVisible()
+  expect(posts).toBe(1)
+  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled()
+  await page.getByRole('link', { name: 'Console', exact: true }).click()
+  await expect(page.getByRole('log')).toContainText('Vanilla fixture ready')
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-runtime-console-desktop.png'), fullPage: true, animations: 'disabled' })
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    online = false
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`/servers/nodes/${alpha}/${serverId}/overview`)
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
+    await expect(page.getByText('Узел не в сети или недоступен. Текущее состояние сервера неизвестно.', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Остановить', exact: true })).toBeDisabled()
+    await expectNoHorizontalOverflow(page, 'offline remote server at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'remote-runtime-offline-ru-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('remote telemetry dashboard, node and calendar keep fresh and offline observations separate', async ({ page }) => {
+  await signIn(page)
+  const [alpha, beta, serverId] = [randomUUID(), randomUUID(), randomUUID()]
+  const date = '2026-10-25'
+  const from = Date.parse('2026-10-24T22:00:00Z')
+  const to = from + 25 * 60 * 60_000
+  const at = Date.now()
+  const reading = {
+    at, intervalMs: 1000,
+    host: { cpuPercent: 23, cpuModel: 'Fixture CPU', coreCount: 8, memoryUsedBytes: 3 * 2 ** 30, memoryTotalBytes: 8 * 2 ** 30,
+      swapUsedBytes: 0, swapTotalBytes: 2 * 2 ** 30, rxBytesPerSecond: 4096, txBytesPerSecond: 1024, uptimeSeconds: 3661,
+      loadAverage: [0.1, 0.2, 0.3], temperatures: [{ name: 'Package', celsius: 45 }],
+      disks: [{ id: 'data', name: 'Data disk', totalBytes: 20 * 2 ** 30, usedBytes: 4 * 2 ** 30, availableBytes: 16 * 2 ** 30 }] },
+    servers: [{ id: serverId, name: 'Telemetry Survival', state: 'running', cpuPercent: 10, memoryRssBytes: 512 * 2 ** 20,
+      playersOnline: 3, uptimeSeconds: 500, lastExitCode: null, tps: null, mspt: null }],
+  }
+  let online = true
+  const inventory = [
+    { id: alpha, name: 'Telemetry Alpha', servers: [{ id: serverId, name: 'Telemetry Survival', software: 'vanilla', version: '1.21.4', port: 25565, state: 'running', lastExitCode: null, managed: true }] },
+    { id: beta, name: 'Telemetry Beta', servers: [{ id: serverId, name: 'Telemetry Archive', software: 'paper', version: '1.21.4', port: 25566, state: 'running', lastExitCode: null, managed: true }] },
+  ]
+  await page.route('**/api/v1/admin/nodes/runtime', (route) => route.fulfill({ json: { nodes: inventory.map((node) => ({ ...node, online: node.id === alpha && online })) } }))
+  await page.route('**/api/v1/admin/nodes', (route) => route.fulfill({ json: { nodes: inventory.map((node) => ({
+    id: node.id, name: node.name, status: node.id === alpha && online ? 'online' : 'offline', revoked: false,
+    lastSeenAt: new Date(at).toISOString(), host: null, inventoryState: 'unconfigured', servers: [],
+  })) } }))
+  await page.route(/\/api\/v1\/admin\/nodes\/telemetry(\?|$)/, (route) => {
+    const nodeId = new URL(route.request().url()).searchParams.get('nodeId')
+    const nodes = [
+      { id: alpha, name: 'Telemetry Alpha', online, lastSampleAt: at, sample: reading },
+      { id: beta, name: 'Telemetry Beta', online: false, lastSampleAt: at - 90_000, sample: {
+        ...reading, at: at - 90_000, host: { ...reading.host, cpuPercent: 88 }, servers: [{ ...reading.servers[0], playersOnline: 77 }],
+      } },
+    ]
+    return route.fulfill({ json: { nodes: nodeId ? nodes.filter((node) => node.id === nodeId) : nodes } })
+  })
+  await page.route(`**/api/v1/admin/nodes/${alpha}/telemetry/calendar?*`, (route) => {
+    const query = new URL(route.request().url()).searchParams
+    expect(query.get('serverId')).toBe(serverId)
+    return route.fulfill({ json: { days: [{ date: '2026-10-24', samples: 0 }, { date, samples: 43 }] } })
+  })
+  await page.route(`**/api/v1/admin/nodes/${alpha}/telemetry/history?*`, (route) => {
+    const query = new URL(route.request().url()).searchParams
+    expect(query.get('serverId')).toBe(serverId)
+    if (query.get('date') === '2026-10-24') {
+      return route.fulfill({ json: { date: query.get('date'), timeZone: query.get('timeZone'), from: from - 24 * 3600000, to: from,
+        summary: { samples: 0, cpuAvg: null, cpuPeak: null, ramAvg: null, ramPeak: null, playersAvg: 0, playersPeak: 0, observedRunningMs: 0 },
+        points: [], events: [], outages: [],
+      } })
+    }
+    const summary = { samples: 43, cpuAvg: 10, cpuPeak: 18, ramAvg: 480 * 2 ** 20, ramPeak: 512 * 2 ** 20, playersAvg: 2.3, playersPeak: 5, observedRunningMs: 40_000 }
+    return route.fulfill({ json: { date: query.get('date'), timeZone: query.get('timeZone'), from, to, summary,
+      points: [{ ...summary, at: from + 5 * 60_000 }, { ...summary, at: from + 31 * 60_000 }],
+      events: [{ at: from + 5 * 60_000, serverId, type: 'server_started' }],
+      outages: [{ from: from + 8 * 60_000, to: from + 28 * 60_000 }],
+    } })
+  })
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto('/')
+  const filter = page.getByLabel('Show node')
+  await expect(filter).toHaveValue('all')
+  const hostCards = page.locator('.remote-dashboard-hosts')
+  await expect(hostCards.getByText('23%', { exact: true })).toBeVisible()
+  await expect(hostCards.getByText('88%', { exact: true })).toBeVisible()
+  await expect(hostCards.getByText('Last verified reading:', { exact: false })).toBeVisible()
+  await expect(hostCards.getByText('111%', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: /Telemetry Archive/ }).getByText('Offline', { exact: true })).toBeVisible()
+  await expectNoHorizontalOverflow(page, 'all telemetry nodes EN at 1440px')
+  await page.screenshot({ path: resolve(screenshotDir, 'telemetry-dashboard-en-dark.png'), fullPage: true, animations: 'disabled' })
+  await filter.selectOption(alpha)
+  await expect(page.locator('.overview-number').filter({ hasText: 'Players online' }).locator('strong')).toHaveText('3current count')
+  await expect(hostCards.getByText('Data disk')).toBeVisible()
+  await expect(hostCards.getByText('Telemetry Beta')).toHaveCount(0)
+  await filter.selectOption('local')
+  await expect(hostCards).toHaveCount(0)
+  await page.goto('/nodes')
+  await expect(page.getByText('Fixture CPU', { exact: false }).first()).toBeVisible()
+  await expect(page.getByText('Package: 45 °C', { exact: true }).first()).toBeVisible()
+  await page.screenshot({ path: resolve(screenshotDir, 'telemetry-nodes-en-dark.png'), fullPage: true, animations: 'disabled' })
+
+  await page.goto(`/servers/nodes/${alpha}/${serverId}/overview`)
+  const process = page.locator('.remote-process-telemetry')
+  await expect(process.getByText('512.0 MiB')).toBeVisible()
+  await expect(process.getByText('TPS / MSPT')).toHaveCount(0)
+  online = false
+  await expect(process.getByText('No live readings. Showing the last verified sample.')).toBeVisible()
+  const source = `node:${alpha}:${serverId}`
+  await process.getByRole('link', { name: 'History' }).click()
+  await expect(page.getByLabel('History source')).toHaveValue(source)
+  await page.goto('/machine/history?' + new URLSearchParams({ source, date }))
+  await expect(page.getByText('Server started', { exact: true })).toBeVisible()
+  await expect(page.getByText('Connection unavailable', { exact: true })).toBeVisible()
+  await expect(page.getByText('Server stopped', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('2.3 / 5', { exact: true })).toBeVisible()
+  await expect(page.getByRole('img', { name: 'CPU history with gaps left blank' }).locator('circle')).toHaveCount(2)
+  await page.screenshot({ path: resolve(screenshotDir, 'telemetry-calendar-en-dark.png'), fullPage: true, animations: 'disabled' })
+  await page.getByRole('button', { name: /October 24, 2026.*Saved readings/ }).click()
+  await expect(page.getByText('0 / 0', { exact: true })).toBeVisible()
+  await expect(page.getByText('No verified readings for this day.')).toHaveCount(0)
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto('/machine/history?' + new URLSearchParams({ source, date }))
+    await expect(page.getByRole('heading', { name: 'Удалённая история', exact: true })).toBeVisible()
+    await expect(page.getByText('Потеря связи не означает остановку Minecraft.')).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'telemetry history RU at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'telemetry-calendar-ru-light-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('remote Files and Plugins reuse the Editors, validate scoped bytes and require explicit installation', async ({ page }) => {
+  await signIn(page)
+  const [alpha, beta, serverId] = [randomUUID(), randomUUID(), randomUUID()]
+  const server = { id: serverId, name: 'Files on Alpha', software: 'paper', version: '1.21.4', port: 25565, state: 'stopped', lastExitCode: null, managed: true }
+  const routeA = `/servers/nodes/${alpha}/${serverId}`
+  const routeB = `/servers/nodes/${beta}/${serverId}`
+  const apiA = `/api/v1/admin/nodes/${alpha}/servers/${serverId}`
+  const apiB = `/api/v1/admin/nodes/${beta}/servers/${serverId}`
+  let channel = true
+  let online = true
+  const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
+  const now = new Date().toISOString()
+  const notesPath = 'notes.txt'
+  let notes = 'Initial text'
+  let concurrentChange = true
+  let reviews = 0
+  let installs = 0
+  let deletions = 0
+  let downloaded = 0
+  const stages = new Map<string, { purpose: string; path: string; size: number; sha256: string; bytes: Buffer }>()
+  const received = new Map<string, Buffer>()
+  let installed = false
+  let allowJar = false
+  const basicSettings = { onlineMode: true, motd: 'Remote fixture', gameMode: 'survival', difficulty: 'easy', maxPlayers: 20,
+    viewDistance: 2, simulationDistance: 10, spawnProtection: 16, pvp: true, whiteList: false, allowNether: true }
+  const makeFile = (name: string, value: string | Buffer) => ({
+    name, path: name, kind: 'file', sizeBytes: Buffer.byteLength(value), modifiedAt: now, contentState: typeof value === 'string' ? 'editable' : 'binary',
+    reason: null, canRead: typeof value === 'string', canDownload: true, canEdit: typeof value === 'string', canRename: true, canTrash: true,
+  })
+  const inventory = (which: 'alpha' | 'beta') => ({
+    serverId, path: '', breadcrumbs: [], truncated: false, trashCount: 0, canCreate: true, canUpload: true, mutationReason: null,
+    entries: which === 'beta' ? [makeFile('other-node.txt', 'A different node')] : [
+      makeFile(notesPath, notes), ...Array.from(received, ([name, bytes]) => makeFile(name, bytes)),
+    ],
+  })
+  const textReply = () => ({ path: notesPath, sizeBytes: Buffer.byteLength(notes), modifiedAt: now, sha256: hash(notes), text: notes, contentState: 'editable', reason: null })
+  await page.addInitScript(() => {
+    const target = window as Window & { fixtureSavedFile?: { name: string; size: number } }
+    Object.defineProperty(target, 'showSaveFilePicker', { configurable: true, value: async ({ suggestedName }: { suggestedName: string }) => ({
+      createWritable: async () => {
+        let size = 0
+        return new WritableStream<Uint8Array>({
+          write(bytes) { size += bytes.length },
+          close() { target.fixtureSavedFile = { name: suggestedName, size } },
+        })
+      },
+    }) })
+  })
+  await page.route('**/api/v1/admin/nodes/runtime', (route) => route.fulfill({ json: { nodes: [
+    { id: alpha, name: 'Files Alpha', online, filesOnline: channel, servers: [server] },
+    { id: beta, name: 'Files Beta', online: true, filesOnline: true, servers: [{ ...server, name: 'Files on Beta' }] },
+  ] } }))
+  await page.route((url) => url.pathname.startsWith(apiA + '/') || url.pathname.startsWith(apiB + '/'), (route) => {
+    const req = route.request()
+    const url = new URL(req.url())
+    const onBeta = url.pathname.startsWith(apiB + '/')
+    const suffix = url.pathname.slice((onBeta ? apiB : apiA).length)
+    const respond = (body: unknown, status = 200) => route.fulfill({ json: body, status })
+    if (onBeta) {
+      expect(suffix).toBe('/files')
+      expect(req.method()).toBe('GET')
+      return respond(inventory('beta'))
+    }
+    if (suffix === '/files' && req.method() === 'GET') return respond(inventory('alpha'))
+    if (suffix === '/files/read') return respond(textReply())
+    if (suffix === '/files' && req.method() === 'PUT') {
+      const body = req.postDataJSON()
+      expect(body.expectedSha256).toBe(hash(notes))
+      if (concurrentChange) {
+        concurrentChange = false
+        notes = 'Changed from another session'
+        return respond({ error: { code: 'FILE_CONFLICT', message: 'File changed after opening.' } }, 409)
+      }
+      notes = body.text
+      return respond(textReply())
+    }
+    if (suffix === '/files/copy') {
+      expect(req.postDataJSON()).toEqual({ sourcePath: 'fixture.bin', destinationDirectory: 'copies' })
+      received.set('copy.bin', Buffer.from(received.get('fixture.bin')!))
+      return respond(inventory('alpha'))
+    }
+    if (suffix === '/files' && req.method() === 'DELETE') {
+      expect(req.postDataJSON()).toEqual({ path: 'copy.bin', confirm: true })
+      const sizeBytes = received.get('copy.bin')!.length
+      received.delete('copy.bin')
+      return respond({ item: { id: randomUUID(), name: 'copy.bin', originalPath: 'copy.bin', kind: 'file', sizeBytes, deletedAt: now }, inventory: inventory('alpha') })
+    }
+    if (suffix === '/files/download') {
+      const bytes = received.get(url.searchParams.get('path') ?? '')
+      expect(bytes).toBeDefined()
+      downloaded++
+      return route.fulfill({ body: bytes, headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes!.length),
+        'content-disposition': 'attachment; filename="fixture.bin"', 'x-content-sha256': hash(bytes!),
+      } })
+    }
+    if (suffix === '/properties') {
+      if (req.method() === 'PATCH') {
+        const update = req.postDataJSON()
+        expect(update.expectedSha256).toBe('c'.repeat(64))
+        basicSettings.motd = update.motd
+      }
+      return respond({ properties: { settings: basicSettings, advancedProperties: {}, sha256: 'c'.repeat(64), serverVersion: '1.21.4',
+        serverSoftware: 'paper', configuredPort: 25565, portStatus: 'valid', portErrorCode: null, presentKeys: ['motd'], unknownKeys: [],
+        protectedProperties: [], unsupportedKeys: [], backups: [], restartRequired: false } })
+    }
+    if (suffix === '/mods') return respond({ mods: { serverId, supported: true, loader: 'paper', loadDirectory: 'plugins', items: [],
+      truncated: false, restartRequired: installed, runtimeStatus: 'stopped' } })
+    if (suffix === '/transfers') {
+      const id = randomUUID()
+      const fields = req.postDataJSON()
+      stages.set(id, { ...fields, bytes: Buffer.alloc(0) })
+      return respond({ id, offset: 0, chunkSize: 262144 })
+    }
+    const parts = suffix.split('/')
+    const id = parts[2]!
+    const staged = stages.get(id)
+    expect(staged).toBeDefined()
+    if (parts[3] === 'chunks') {
+      const input = req.postDataJSON()
+      const bytes = Buffer.from(input.data, 'base64')
+      expect(input.offset).toBe(staged!.bytes.length)
+      expect(input.sha256).toBe(hash(bytes))
+      staged!.bytes = Buffer.concat([staged!.bytes, bytes])
+      return respond({ offset: staged!.bytes.length })
+    }
+    if (parts[3] === 'finish') {
+      expect(staged!.bytes.length).toBe(staged!.size)
+      expect(hash(staged!.bytes)).toBe(staged!.sha256)
+      if (staged!.purpose === 'file') {
+        received.set(staged!.path, staged!.bytes)
+        return respond(inventory('alpha'))
+      }
+      reviews++
+      return respond({ token: 'b'.repeat(64), modId: 'fixture', conflict: { fileName: 'Fixture.jar', state: 'enabled' }, modIdConflicts: [] })
+    }
+    if (parts[3] === 'install') {
+      const input = req.postDataJSON()
+      expect(input).toEqual({ token: 'b'.repeat(64), decision: 'replace' })
+      installs++
+      if (!allowJar) return respond({ error: { code: 'JAR_NOT_TRUSTED_ON_NODE', message: 'Unapproved digest.' } }, 403)
+      installed = true
+      return respond({ installed: true, restartRequired: true })
+    }
+    if (req.method() === 'DELETE') {
+      stages.delete(id); deletions++
+      return respond({ cancelled: true })
+    }
+    throw new Error('Unexpected isolated remote fixture route ' + suffix)
+  })
+
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto(routeA + '/files')
+  await expect(page.getByRole('heading', { name: server.name })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Download server', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: notesPath, exact: true }).click()
+  const editor = page.locator('.local-file-editor')
+  const source = editor.locator('.cm-content')
+  await expect(source).toContainText('Initial text')
+  await source.fill('My local draft')
+  await editor.getByRole('button', { name: 'Save text' }).click()
+  await expect(editor.getByRole('button', { name: 'Reload file' })).toBeVisible()
+  await expect(source).toContainText('My local draft')
+  page.once('dialog', (dialog) => void dialog.accept())
+  await editor.getByRole('button', { name: 'Reload file' }).click()
+  await expect(source).toContainText('Changed from another session')
+  await source.fill('Remote edited text')
+  await editor.getByRole('button', { name: 'Save text' }).click()
+  await expect(editor.getByText('No unsaved edits', { exact: false })).toBeVisible()
+  expect(notes).toBe('Remote edited text')
+  await editor.getByRole('button', { name: 'Close' }).click()
+
+  const binary = Buffer.alloc(320_000, 129)
+  await page.getByTestId('server-file-upload-input').setInputFiles({ name: 'fixture.bin', mimeType: 'application/octet-stream', buffer: binary })
+  await expect(page.getByText('Upload complete.', { exact: true })).toBeVisible()
+  expect(hash(received.get('fixture.bin')!)).toBe(hash(binary))
+  await page.getByRole('button', { name: 'Download fixture.bin', exact: true }).click()
+  await expect(page.getByText('Download verified and saved.', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => (window as Window & { fixtureSavedFile?: unknown }).fixtureSavedFile)).toEqual({ name: 'fixture.bin', size: binary.length })
+  expect(downloaded).toBe(1)
+  await page.getByRole('button', { name: 'Copy file fixture.bin', exact: true }).click()
+  const copy = page.getByRole('dialog', { name: 'Copy file' })
+  await copy.getByLabel('Destination folder').fill('copies')
+  await copy.getByRole('button', { name: 'Copy file', exact: true }).click()
+  await expect(page.getByText('copy.bin', { exact: true })).toBeVisible()
+  expect(hash(received.get('copy.bin')!)).toBe(hash(binary))
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page.getByRole('button', { name: 'Remove file copy.bin', exact: true }).click()
+  await expect(page.getByText('copy.bin', { exact: true })).toHaveCount(0)
+  expect(hash(received.get('fixture.bin')!)).toBe(hash(binary))
+  await expectNoHorizontalOverflow(page, 'remote Files at 1440px')
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-files-en-dark.png'), fullPage: true, animations: 'disabled' })
+
+  await page.getByRole('link', { name: 'Properties', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Server properties', exact: true, level: 2 })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Server properties', exact: true, level: 3 })).toBeVisible()
+  await expect(page.locator('#property-viewDistance')).toHaveValue('2')
+  await page.locator('#property-motd').fill('Remote changed MOTD')
+  await page.getByRole('button', { name: 'Save properties', exact: true }).click()
+  await expect(page.getByText('Saved with a recovery copy.', { exact: true })).toBeVisible()
+  expect(basicSettings.motd).toBe('Remote changed MOTD')
+  expect(basicSettings.viewDistance).toBe(2)
+
+  await page.getByRole('link', { name: 'Plugins', exact: true }).click()
+  const jarPicker = page.getByLabel('Choose mod or plugin JAR')
+  const jar = { name: 'fixture.jar', mimeType: 'application/java-archive', buffer: Buffer.from('fixture issued to the mock API only') }
+  await jarPicker.setInputFiles(jar)
+  await page.getByRole('button', { name: 'Review JARs', exact: true }).click()
+  await expect(page.getByText('SHA-256 ' + hash(jar.buffer), { exact: true })).toBeVisible()
+  const install = page.getByRole('button', { name: 'Upload JAR', exact: true })
+  await expect(install).toBeDisabled()
+  await page.getByRole('button', { name: 'Replace', exact: true }).click()
+  await install.click()
+  await expect(page.getByText('Approve this SHA-256 on the node before installing. Then retry installation.', { exact: true })).toBeVisible()
+  allowJar = true
+  await install.click()
+  await expect(page.getByText('Installed', { exact: true })).toBeVisible()
+  expect(reviews).toBe(1)
+  expect(installs).toBe(2)
+  await jarPicker.setInputFiles(jar)
+  await page.getByRole('button', { name: 'Review JARs', exact: true }).click()
+  await expect(page.getByText('SHA-256 ' + hash(jar.buffer), { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Skip', exact: true }).click()
+  await expect.poll(() => deletions).toBe(1)
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-plugins-en-dark.png'), fullPage: true, animations: 'disabled' })
+
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(routeB + '/files')
+    await expect(page.getByRole('button', { name: 'other-node.txt', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: notesPath, exact: true })).toHaveCount(0)
+    await expect(page.locator('.topbar-page')).toHaveText('Удалённый сервер')
+    await expectNoHorizontalOverflow(page, 'remote Files in Russian at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'remote-files-ru-light-mobile.png'), fullPage: true, animations: 'disabled' })
+    channel = false
+    await page.goto(routeA + '/files')
+    await expect(page.getByText('Узел в сети, но файловый канал ещё не готов. Дождитесь переподключения или обновите старый агент.', { exact: true })).toBeVisible()
+    const checkConnection = page.getByRole('button', { name: 'Проверить подключение', exact: true })
+    await expect(checkConnection).toBeEnabled()
+    await expect(page.getByRole('button', { name: notesPath, exact: true })).toHaveCount(0)
+    await expect(page.getByTestId('server-file-upload-input')).toHaveCount(0)
+    await expectNoHorizontalOverflow(page, 'reconnecting Files in Russian at 390px')
+    online = false
+    await page.goto(routeA + '/files')
+    await expect(page.getByText('Файловый канал недоступен. Переподключите или обновите агент.', { exact: true })).toBeVisible()
+    await expect(page.getByTestId('server-file-upload-input')).toHaveCount(0)
+    await expectNoHorizontalOverflow(page, 'offline Files in Russian at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'remote-files-offline-ru-light-mobile.png'), fullPage: true, animations: 'disabled' })
+    const inventoryCheck = page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/admin/nodes/runtime')
+    await checkConnection.click()
+    await inventoryCheck
+    await expect(page.getByTestId('server-file-upload-input')).toHaveCount(0)
+    online = true
+    channel = true
+    await expect(page.getByRole('button', { name: notesPath, exact: true })).toBeVisible()
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('remote Worlds and Backups keep node receipts, confirmations and verified downloads scoped', async ({ page }) => {
+  await signIn(page)
+  const [alpha, beta, serverId, trashId, backupId, backupBeta, safetyId] = Array.from({ length: 7 }, () => randomUUID()) as [string, string, string, string, string, string, string]
+  const now = new Date().toISOString()
+  const routeA = `/servers/nodes/${alpha}/${serverId}`
+  const apiA = `/api/v1/admin/nodes/${alpha}/servers/${serverId}`, apiB = `/api/v1/admin/nodes/${beta}/servers/${serverId}`
+  const server = { id: serverId, name: 'Vanilla on Alpha', software: 'vanilla', version: '1.21.4', port: 25565, state: 'stopped', lastExitCode: null, managed: true }
+  let online = true, trashed = false, archived = false, completedRestore = false
+  let movePosts = 0, polls = 0
+  let levelName = 'world'
+  const settings = { onlineMode: true, motd: 'World fixture', gameMode: 'survival', difficulty: 'easy', maxPlayers: 20,
+    viewDistance: 10, simulationDistance: 10, spawnProtection: 16, pvp: true, whiteList: false, allowNether: true }
+  const clock = { enabled: false, frequency: 'daily' as const, localTime: '03:00', weekday: null, timeZone: 'Europe/Paris',
+    nextRunAt: null, lastRunAt: null, lastStatus: null }
+  const automation: ServerAutomation = {
+    ...clock, serverId, lastError: null, unacknowledgedCount: 0, jobs: [],
+    restartSchedule: { ...clock, onlyWhenEmpty: true, waitPolicy: 'skip', retryIntervalMinutes: 5, waitDeadlineMinutes: 30, lastOutcome: null }, restartJobs: [],
+  }
+  const issued = new Map<string, string>()
+  const receipts = new Map<string, { id: string; kind: string; state: 'running' | 'succeeded'; processedBytes: number; updatedAt: string; error: null; result: unknown }>()
+  const archive = Buffer.from('Archive content fixture for the browser transport')
+  const sha256 = createHash('sha256').update(archive).digest('hex')
+  const backup = (id: string) => ({ id, serverId, kind: 'manual', origin: 'manual', createdAt: now, archiveSizeBytes: archive.length, archiveSha256: sha256,
+    manifestSha256: sha256, entryCount: 2, fileCount: 1, totalFileBytes: 32, excludedCount: 0 })
+  const world = (path: string, dimension: 'overworld' | 'nether' | 'custom', state = 'available') => ({
+    name: path, path, dimension, state, sizeBytes: 4_194_304, sizeComplete: true, modifiedAt: now, backupAvailable: true, reason: null,
+  })
+  await page.addInitScript(() => {
+    const target = window as Window & { worldArchiveBytes?: number[] }
+    Object.defineProperty(target, 'showSaveFilePicker', { configurable: true, value: async () => ({
+      createWritable: async () => {
+        const captured: number[] = []
+        return new WritableStream<Uint8Array>({ write(bytes) { captured.push(...bytes) }, close() { target.worldArchiveBytes = captured } })
+      },
+    }) })
+  })
+  await page.route('**/api/v1/admin/nodes/runtime', (route) => route.fulfill({ json: { nodes: [
+    { id: alpha, name: 'Worlds Alpha', online, filesOnline: online, worldsOnline: online, servers: [server] },
+    { id: beta, name: 'Worlds Beta', online: true, filesOnline: true, worldsOnline: true, servers: [{ ...server, name: 'Vanilla on Beta' }] },
+  ] } }))
+  await page.route((url) => url.pathname.startsWith(apiA + '/') || url.pathname.startsWith(apiB + '/'), (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    const other = path.startsWith(apiB + '/')
+    const suffix = path.slice((other ? apiB : apiA).length)
+    const respond = (json: unknown, status = 200) => route.fulfill({ json, status })
+    if (suffix === '/backups' && request.method() === 'GET') return respond({ serverId, items: other ? [backup(backupBeta)] : archived ? [backup(backupId)] : [],
+      truncated: false, storageUsedBytes: 128, storageLimitBytes: null, storageAvailableBytes: 536_870_912, quotaWarning: false, runtimeStatus: 'stopped' })
+    expect(other).toBe(false)
+    if (suffix === '/worlds') return respond({ worlds: { serverId, status: 'available', levelName, levelNameSource: 'server.properties',
+      entries: [world('world', levelName === 'world' ? 'overworld' : 'custom'), world('world/DIM-1', 'nether'), world('world-spare', levelName === 'world-spare' ? 'overworld' : 'custom', trashed ? 'missing' : 'available')], reason: null } })
+    if (suffix === '/worlds/trash' && request.method() === 'GET') return respond({ items: trashed ? [{
+      id: trashId, name: 'world-spare', originalPath: 'world-spare', sizeBytes: 4_194_304, deletedAt: now, safetyBackupId: safetyId,
+      canRename: true, pending: false, phase: 'available',
+    }] : [] })
+    if (suffix === '/properties') return respond({ properties: {
+      settings, advancedProperties: {}, sha256, serverVersion: '1.21.4', serverSoftware: 'vanilla',
+      configuredPort: 25565, portStatus: 'valid', portErrorCode: null, presentKeys: ['level-name'], unknownKeys: [],
+      protectedProperties: [], unsupportedKeys: [], backups: [], restartRequired: false,
+    } })
+    if (suffix === '/delegation/schedule-proposals' && request.method() === 'GET') return respond({ proposals: [] })
+    if (suffix === '/automation' && request.method() === 'GET') return respond({ automation })
+    if (suffix === '/backup-policy') return respond({ skipUnchanged: false, exclusions: [] })
+    if (suffix === '/data-operations/ticket') {
+      expect(request.method()).toBe('POST')
+      expect(request.headers()['x-mms-csrf']).toBeTruthy()
+      const id = randomUUID(), ticket = randomUUID() + '.1.' + 'A'.repeat(43)
+      issued.set(id, ticket)
+      return respond({ id, ticket })
+    }
+    if (suffix === '/data-operations') return respond({ operations: [...receipts.values()].reverse() })
+    if (suffix.startsWith('/data-operations/')) {
+      const current = receipts.get(suffix.split('/').at(-1)!)!
+      if (!current) return respond({}, 404)
+      if (++polls > 1) current.state = 'succeeded'
+      return respond({ operation: current })
+    }
+    if (suffix === `/backups/${backupId}/download`) return route.fulfill({ body: archive, headers: {
+      'content-type': 'application/octet-stream', 'content-length': String(archive.length), 'x-content-sha256': sha256, etag: `"${sha256}"`,
+    } })
+    if (suffix === `/backups/${backupId}/preview`) return respond({ preview: {
+      backup: backup(backupId), integrityValid: true, serverStopped: true, canRestore: true, confirmationText: 'RESTORE Vanilla on Alpha',
+      issue: null, entries: [{ path: 'world/level.dat', kind: 'file', sizeBytes: 32, sha256 }], entriesTruncated: false, excludedPaths: [], excludedPathsTruncated: false,
+    } })
+    const id = request.headers()['idempotency-key']!
+    expect(id).toMatch(/^[a-f0-9-]{36}$/)
+    expect(request.headers()['x-mms-csrf']).toBeTruthy()
+    expect(issued.get(id)).toBe(request.headers()['x-mms-data-ticket'])
+    expect(receipts.has(id)).toBe(false)
+    const accepted = (kind: string, result: unknown, state: 'running' | 'succeeded' = 'succeeded') => {
+      const operation = { id, kind, state, processedBytes: 128, updatedAt: now, error: null, result }
+      receipts.set(id, operation)
+      return operation
+    }
+    if (suffix === '/worlds/trash') {
+      movePosts++
+      expect(request.postDataJSON()).toEqual({ source: 'world-spare', confirmation: 'TRASH world-spare' })
+      trashed = true
+      accepted('worldTrash', { id: trashId, safetyBackupId: safetyId }, 'running')
+      return route.abort('failed')
+    }
+    if (suffix === `/worlds/trash/${trashId}/restore`) {
+      expect(request.postDataJSON().confirmation).toBe('RESTORE world-spare')
+      trashed = false
+      return respond({ operation: accepted('worldRestore', { id: trashId, safetyBackupId: safetyId }) }, 202)
+    }
+    if (suffix === '/worlds/active') {
+      expect(request.postDataJSON()).toEqual({ destination: 'world-spare', expectedSha256: sha256, confirmation: 'SWITCH world-spare' })
+      levelName = 'world-spare'
+      return respond({ operation: accepted('worldActive', { safetyBackupId: safetyId }) }, 202)
+    }
+    if (suffix === '/automation' && request.method() === 'PUT') {
+      expect(request.postDataJSON()).toEqual({ enabled: true, frequency: 'daily', localTime: '03:00', weekday: null })
+      automation.enabled = true
+      return respond({ operation: accepted('automationUpdate', { automation }) }, 202)
+    }
+    if (suffix === '/backups') {
+      archived = true
+      return respond({ operation: accepted('backupCreate', { backup: backup(backupId) }) }, 202)
+    }
+    if (suffix === `/backups/${backupId}/restore`) {
+      expect(request.postDataJSON().confirmation).toBe('RESTORE Vanilla on Alpha')
+      completedRestore = true
+      return respond({ operation: accepted('backupRestore', { ok: true, restoreId: randomUUID(), backupId, safetyBackupId: safetyId,
+        restoredFileCount: 1, restoredDirectoryCount: 1, restoredBytes: 32, completedAt: now, rollbackCleanupPending: false }) }, 202)
+    }
+    throw new Error('Unknown fixture route: ' + suffix)
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(routeA + '/worlds')
+  await expect(page.getByRole('heading', { name: 'World folders' })).toBeVisible()
+  await expect(page.locator('.local-world-row').filter({ hasText: 'world · overworld' }).getByRole('button', { name: 'Move to trash' })).toBeDisabled()
+  await page.locator('.local-world-row').filter({ hasText: 'world-spare' }).getByRole('button', { name: 'Move to trash' }).click()
+  const trash = page.getByRole('dialog', { name: 'Move to trash' })
+  await expect(trash.getByRole('button', { name: 'Move to trash' })).toBeDisabled()
+  await trash.getByLabel('Type the confirmation').fill('TRASH world-spare')
+  await trash.getByRole('button', { name: 'Move to trash' }).click()
+  await expect(page.getByText('World moved to trash.', { exact: false })).toBeVisible({ timeout: 10_000 })
+  expect(movePosts).toBe(1)
+  expect(polls).toBeGreaterThan(1)
+  await expectNoHorizontalOverflow(page, 'remote worlds at 1440px')
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-worlds-en-dark-1440.png'), fullPage: true, animations: 'disabled' })
+  await page.locator('.world-trash-row').getByRole('button', { name: 'Restore world' }).click()
+  const restored = page.getByRole('dialog', { name: 'Restore world' })
+  await restored.getByLabel('Type the confirmation').fill('RESTORE world-spare')
+  await restored.getByRole('button', { name: 'Restore world' }).click()
+  await expect(page.getByText('World restored.', { exact: false })).toBeVisible()
+
+  await page.locator('.local-world-row').filter({ hasText: 'world-spare · custom' }).getByRole('button', { name: 'Set as active world' }).click()
+  const switchWorld = page.getByRole('dialog', { name: 'Set as active world' })
+  await switchWorld.getByLabel('Type the confirmation').fill('SWITCH world-spare')
+  await switchWorld.getByRole('button', { name: 'Set as active world' }).click()
+  await expect(page.getByText('Active world changed. Safety backup', { exact: false })).toBeVisible()
+  await expect(page.locator('.local-world-row').filter({ hasText: 'world-spare · overworld' }).getByRole('button', { name: 'Move to trash' })).toBeDisabled()
+  await page.getByRole('navigation', { name: 'Server sections' }).getByRole('link', { name: 'Automation', exact: true }).click()
+  await page.getByLabel('Enable automatic backup', { exact: false }).check()
+  await page.getByRole('button', { name: 'Save backup schedule' }).click()
+  await expect(page.getByText(/Schedule saved in Europe\/Paris/)).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Scheduled restarts' })).toHaveCount(0)
+
+  await page.getByRole('navigation', { name: 'Server sections' }).getByRole('link', { name: 'Backups', exact: true }).click()
+  await page.getByRole('button', { name: 'Create backup', exact: true }).click()
+  await expect(page.getByText(/Backup verified and saved/)).toBeVisible()
+  await page.getByRole('button', { name: 'Download Vanilla on Alpha' }).click()
+  await expect(page.getByText('Archive downloaded and verified.')).toBeVisible()
+  expect(await page.evaluate(() => (window as Window & { worldArchiveBytes?: number[] }).worldArchiveBytes)).toEqual([...archive])
+  await page.getByRole('button', { name: 'Preview restore Vanilla on Alpha' }).click()
+  const restore = page.getByRole('dialog', { name: 'Preview server restore' })
+  await expect(restore.getByRole('button', { name: 'Restore Vanilla on Alpha' })).toBeDisabled()
+  await restore.getByRole('textbox').fill('RESTORE Vanilla on Alpha')
+  await restore.getByRole('button', { name: 'Restore Vanilla on Alpha' }).click()
+  await expect(page.getByText(/Restore complete/)).toBeVisible()
+  expect(completedRestore).toBe(true)
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-backups-en-dark-1440.png'), fullPage: true, animations: 'disabled' })
+
+  await page.goto('/backups')
+  await page.getByLabel('Backup source').selectOption(beta)
+  await expect(page.getByText('Vanilla on Beta', { exact: true })).toBeVisible()
+  await expect(page.getByText('Vanilla on Alpha', { exact: true })).toHaveCount(0)
+
+  await page.screenshot({ path: resolve(screenshotDir, 'remote-backups-node-filter-en-dark-1440.png'), fullPage: true, animations: 'disabled' })
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(routeA + '/backups')
+    await expect(page.getByRole('heading', { name: 'Закрытые снимки сервера' })).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'remote backups at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'remote-backups-ru-light-390.png'), fullPage: true, animations: 'disabled' })
+    await page.goto(routeA + '/worlds')
+    await expect(page.getByRole('heading', { name: 'Папки миров' })).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'remote worlds at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'remote-worlds-ru-light-390.png'), fullPage: true, animations: 'disabled' })
+    online = false
+    await expect(page.getByRole('heading', { name: 'Данные узла недоступны' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Сделать мир основным' })).toHaveCount(0)
+    await expectNoHorizontalOverflow(page, 'offline remote worlds at 390px')
+    await page.screenshot({ path: resolve(screenshotDir, 'remote-worlds-offline-ru-light-390.png'), fullPage: true, animations: 'disabled' })
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('Nodes setup keeps enrollment secrets in the file and only advertises compatible verified updates', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, wrongPlatform] = [randomUUID(), randomUUID()]
+  const token = 'X'.repeat(43)
+  const panel = 'https://panel.example.org'
+  const host = { hostname: 'isolated-agent', os: 'Linux 6.12', arch: 'x64', agentVersion: '0.1.0', agentReleaseRevision: 7 }
+  const node = { id: nodeId, name: 'Isolated build', status: 'online', revoked: false, lastSeenAt: new Date().toISOString(),
+    host, inventoryState: 'ready', servers: [] }
+  let checks = 0, invalid = false
+  await page.route('**/api/v1/admin/nodes', (route) => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ name: 'Wizard fixture' })
+      expect(route.request().headers()['x-mms-csrf']).toBeTruthy()
+      return route.fulfill({ json: { nodeId, token, expiresAt: new Date(Date.now() + 60_000).toISOString() } })
+    }
+    return route.fulfill({ json: { nodes: [node, { ...node, id: wrongPlatform, name: 'Unsupported platform', host: { ...host, arch: 'ppc64' } }] } })
+  })
+  await page.route('**/api/v1/admin/nodes/agent-release', (route) => {
+    expect(route.request().method()).toBe('GET')
+    checks++
+    return route.fulfill({ json: { panel, state: invalid ? 'invalid' : 'verified',
+      release: invalid ? null : { version: '0.1.0', revision: 8, targets: ['x86_64', 'aarch64'], compatible: true } } })
+  })
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto('/nodes')
+  await expect(page.getByText('Verified update available. Confirm it on the node.')).toBeVisible()
+  await expect(page.getByText('No verified package for this platform.')).toBeVisible()
+  await page.getByLabel('Node name').fill('Wizard fixture')
+  await page.getByRole('button', { name: 'Add node', exact: true }).click()
+  await expect(page.getByText('Enrollment ticket ready')).toBeVisible()
+  const guide = page.getByRole('region', { name: 'Agent setup wizard' })
+  await guide.getByLabel('Use a private trusted CA').check()
+  const command = guide.locator('.node-command code')
+  await expect(command).toHaveText(/mms-agentctl enroll.*https:\/\/panel\.example\.org.*--ticket-file.*--ca-file/)
+  await expect(page.locator('body')).not.toContainText(token)
+  const downloading = page.waitForEvent('download')
+  await guide.getByRole('button', { name: 'Download enrollment file' }).click()
+  const download = await downloading
+  expect(download.suggestedFilename()).toBe('mms-agent-' + nodeId + '.json')
+  expect(JSON.parse(readFileSync(await download.path(), 'utf8'))).toMatchObject({ nodeId, token })
+  await expectNoHorizontalOverflow(page, 'agent setup EN 1440')
+  await page.getByRole('region', { name: 'Agent setup wizard' }).screenshot({ path: resolve(screenshotDir, 'agent-installer-en-desktop.png'), animations: 'disabled' })
+  invalid = true
+  await page.getByRole('button', { name: 'Check releases' }).click()
+  await expect(page.getByText('The release manifest could not be verified.')).toBeVisible()
+  await expect(page.getByText('Verified update available. Confirm it on the node.')).toHaveCount(0)
+  expect(checks).toBeGreaterThanOrEqual(2)
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto('/nodes')
+    await page.getByRole('button', { name: 'Открыть мастер подключения' }).click()
+    await expect(page.getByRole('region', { name: 'Мастер подключения агента' })).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'agent setup RU 390')
+    await page.screenshot({ path: resolve(screenshotDir, 'agent-installer-ru-mobile.png'), fullPage: true, animations: 'disabled' })
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('history V2 keeps gaps visible, changes granularity and requires a distinct cleanup confirmation', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, serverId] = [randomUUID(), randomUUID()]
+  const source = `node:${nodeId}:${serverId}`
+  const endpoint = '/api/v1/admin/history/v2'
+  const counts = { minute: 801, hour: 21, day: 11 }
+  const settings = { minuteDays: 30, hourDays: 365, dayDays: null, quotaMiB: 2048 }
+  const summary = { samples: 27, coveredMinutes: 21, cpuAvg: 12.5, cpuPeak: 96, ramAvg: null, ramPeak: null,
+    playersAvg: 4, playersPeak: 6, observedRunningMs: 1_260_000, starts: 3, stops: 2, crashes: 1, diskPeakBytes: null,
+    rxBytes: null, txBytes: null }
+  let ranges = 0, deletes = 0, lastSpan = 0
+  const token = 'a'.repeat(64)
+  await page.route('**/api/v1/admin/history/v2/**', route => {
+    const req = route.request(), url = new URL(req.url()), suffix = url.pathname.slice(endpoint.length)
+    const respond = (json: unknown) => route.fulfill({ json })
+    if (suffix === '/range') {
+      expect(url.searchParams.get('node')).toBe(nodeId)
+      expect(url.searchParams.get('scope')).toBe(serverId)
+      const zone = url.searchParams.get('timeZone')
+      expect(zone).toBeTruthy()
+      const from = Date.parse(url.searchParams.get('from')! + 'T00:00:00Z')
+      const to = Date.parse(url.searchParams.get('to')! + 'T00:00:00Z') + 86_400_000
+      lastSpan = (to - from) / 86_400_000
+      ranges++
+      return respond({ from, to, timeZone: zone, detail: lastSpan > 35 ? 'day' : 'hour',
+        points: [{ ...summary, at: from, end: from + 3600000, cpuAvg: 3 }, { ...summary, at: to - 3600000, end: to }],
+        summary, partialBoundaries: true, outages: [{ from: from + 3600000, to: from + 7200000, reason: 'transport' }] })
+    }
+    if (suffix === '/storage') return respond({ settings, rows: deletes ? { minute:0,hour:0,day:0 } : counts,
+      historyBytes: 12058624, databaseBytes: 22058624, quotaReached: true })
+    expect(req.headers()['x-mms-csrf']).toBeTruthy()
+    if (suffix === '/cleanup/preview') return respond({ before: req.postDataJSON().before, rows: counts, legacyRows: 2, outageRows: 1, token })
+    if (suffix === '/cleanup') {
+      expect(req.postDataJSON()).toEqual({ before: '2026-12-01', token, confirm: true })
+      deletes++
+      return respond({ ok: true })
+    }
+    throw new Error('Unexpected V2 fixture request: ' + suffix)
+  })
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto('/machine/history?view=range&source=' + encodeURIComponent(source))
+  await expect(page.getByRole('heading', { name: 'Historical statistics' })).toBeVisible()
+  await expect(page.getByText('12.5% / 96%', { exact: true })).toBeVisible()
+  await expect(page.getByText('— / —', { exact: true }).first()).toBeVisible()
+  await page.getByRole('combobox', { name: 'Period', exact: true }).selectOption('year')
+  await expect(page.getByText('Day', { exact: true })).toBeVisible()
+  expect(lastSpan).toBe(365)
+  expect(ranges).toBeGreaterThan(1)
+  await expectNoHorizontalOverflow(page, 'history V2 desktop')
+  await page.screenshot({ path: resolve(screenshotDir, 'history-v2-en-desktop.png'), fullPage:true, animations:'disabled' })
+
+  await page.goto('/settings?section=history-storage')
+  await expect(page.getByRole('heading', { name: 'History storage' })).toBeVisible()
+  await expect(page.getByText('History quota reached.', { exact:false })).toBeVisible()
+  await page.getByLabel('Delete before (UTC)').fill('2026-12-01')
+  await page.getByRole('button', { name:'Preview cleanup' }).click()
+  const clear = page.getByRole('button', { name:'Clear selected history' })
+  await expect(clear).toBeDisabled()
+  await page.getByLabel('Type CLEAR HISTORY to confirm').fill('CLEAR HISTORY')
+  await clear.click()
+  await expect(page.getByText('Selected history was cleared.')).toBeVisible()
+  expect(deletes).toBe(1)
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto('/settings?section=history-storage')
+    await expect(page.getByRole('heading', { name: 'Хранение истории' })).toBeVisible()
+    await expectNoHorizontalOverflow(page, 'history storage RU 390')
+    await page.screenshot({ path: resolve(screenshotDir, 'history-v2-storage-ru-mobile.png'), fullPage:true, animations:'disabled' })
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('unified Local and Agent workspaces share a responsive shell without advertising unsupported capabilities', async ({ page }) => {
+  await signIn(page)
+  const { serverId: localId } = await mockLocalServer(page)
+  const [nodeId, serverId] = [randomUUID(), randomUUID()]
+  const remoteBase = '/servers/nodes/' + nodeId + '/' + serverId
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Parity node', online: true, filesOnline: true, worldsOnline: true,
+    servers: [{ id: serverId, name: 'Parity agent server', software: 'paper', version: '1.21.4', port: 25566,
+      state: 'running', lastExitCode: null, managed: true }],
+  }] } }))
+  let restartRequests = 0
+  await page.route(`**/api/v1/admin/nodes/${nodeId}/commands`, route => {
+    restartRequests++
+    return route.fulfill({ status: 400, json: { error: { code: 'TEST_UNEXPECTED_SUBMISSION' } } })
+  })
+  const common = ['Overview', 'Console', 'Files', 'Properties', 'Worlds', 'Backups']
+  const shell = page.getByTestId('server-workspace')
+  const tabs = page.getByTestId('server-workspace-tabs')
+  await setBackupVisualPreferences(page, 'en', 'dark')
+  await page.setViewportSize({ width: 1440, height: 980 })
+  await page.goto('/servers/' + localId + '/overview')
+  await expect(shell).toHaveAttribute('data-provider', 'local')
+  for (const name of common) await expect(tabs.getByRole('link', { name, exact: true }).locator('svg')).toHaveCount(1)
+  await expect(tabs.getByRole('link', { name: 'Logs', exact: true })).toBeVisible()
+  await page.goto(remoteBase + '/overview')
+  await expect(shell).toHaveAttribute('data-provider', 'agent')
+  for (const name of common) await expect(tabs.getByRole('link', { name, exact: true }).locator('svg')).toHaveCount(1)
+  await expect(shell.getByRole('heading', { name: 'Parity agent server', exact: true })).toBeVisible()
+  await expect(shell.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled()
+  const restarted = page.waitForEvent('dialog', { timeout: 5000 }).then(async dialog => {
+    expect(dialog.type()).toBe('confirm')
+    expect(dialog.message()).toMatch(/restart/i)
+    await dialog.dismiss()
+  })
+  await shell.getByRole('button', { name: 'Restart', exact: true }).click()
+  await restarted
+  expect(restartRequests).toBe(0)
+  await expect(shell.getByText('Parity node', { exact: true }).first()).toBeVisible()
+  await expect(tabs.getByRole('link', { name: 'Logs', exact: true })).toHaveCount(0)
+  // Access grants belong to the panel, so the administrator can manage them even
+  // on an old agent. Node-side Danger Zone must still require the new capability.
+  await expect(tabs.getByRole('link', { name: 'Access', exact: true })).toBeVisible()
+  await expect(tabs.getByRole('link', { name: 'Danger zone', exact: true })).toHaveCount(0)
+  await expect(tabs.getByRole('link', { name: 'Overview', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expectNoHorizontalOverflow(page, 'shared Agent shell at 1440px')
+  try {
+    await setBackupVisualPreferences(page, 'ru', 'light')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(remoteBase + '/overview')
+    await expect(tabs.getByRole('link', { name: 'Обзор', exact: true })).toHaveAttribute('aria-current', 'page')
+    await expectNoHorizontalOverflow(page, 'shared Agent shell at 390px')
+  } finally { await setBackupVisualPreferences(page, 'en', 'dark') }
+})
+
+test('unified Agent workspace offers no mutation on offline or unmanaged routes', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, serverId] = [randomUUID(), randomUUID()]
+  const remoteBase = '/servers/nodes/' + nodeId + '/' + serverId
+  let online = false, managed = true, serviceRequests = 0
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Unavailable parity node', online, filesOnline: online, worldsOnline: online,
+    servers: [{ id: serverId, name: 'Unconfirmed runtime', software: 'vanilla', version: '1.21.4', port: 25565,
+      state: 'running', lastExitCode: 0, managed }],
+  }] } }))
+  await page.route(`**/api/v1/admin/nodes/${nodeId}/servers/${serverId}/**`, route => {
+    serviceRequests++
+    return route.fulfill({ status: 403, json: { error: { code: 'TEST_UNEXPECTED_REQUEST' } } })
+  })
+  const shell = page.getByTestId('server-workspace')
+  const tabs = page.getByTestId('server-workspace-tabs')
+  await page.goto(remoteBase + '/overview')
+  await expect(shell.getByRole('heading', { name: 'Unconfirmed runtime', exact: true })).toBeVisible()
+  await expect(shell.getByText('Node is offline or unavailable. The live server state is unknown.', { exact: true })).toBeVisible()
+  await expect(shell.getByRole('button', { name: 'Stop', exact: true })).toBeDisabled()
+  await expect(shell.getByText('Running', { exact: true })).toHaveCount(0)
+  await page.goto(remoteBase + '/files')
+  await expect(shell).toHaveAttribute('data-provider', 'agent')
+  await expect(shell.getByRole('button', { name: 'Stop', exact: true })).toBeDisabled()
+  expect(serviceRequests).toBe(0)
+  online = true; managed = false
+  await page.goto(remoteBase + '/worlds')
+  await expect(shell.getByRole('heading', { name: 'Unconfirmed runtime', exact: true })).toBeVisible()
+  await expect(tabs.getByRole('link', { name: 'Worlds', exact: true })).toHaveCount(0)
+  await expect(shell.getByRole('button', { name: /^(Start|Stop|Restart)$/, disabled: false })).toHaveCount(0)
+  expect(serviceRequests).toBe(0)
+  await page.route(`**/api/v1/admin/nodes/${nodeId}/servers/${serverId}/console?after=*`, route =>
+    route.fulfill({ json: { online: true, lines: [{ seq: 1, text: 'Read-only retained console output' }] } }))
+  await page.goto(remoteBase + '/console')
+  await expect(shell.getByRole('log')).toContainText('Read-only retained console output')
+  await expect(shell.getByRole('textbox', { name: /Minecraft command/ })).toBeDisabled()
+})
+
+test('unified Agent overview distinguishes measured zero, missing fields and stale process observations', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, serverId] = [randomUUID(), randomUUID()]
+  const serverName = 'Parity telemetry server'
+  const observedAt = Date.now()
+  let stale = false
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Parity telemetry node', online: true,
+    servers: [{ id: serverId, name: serverName, software: 'vanilla', version: '1.21.4', port: 25565,
+      state: 'running', lastExitCode: null, managed: true }],
+  }] } }))
+  await page.route(/\/api\/v1\/admin\/nodes\/telemetry(\?|$)/, route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Parity telemetry node', online: !stale, lastSampleAt: stale ? observedAt - 3_600_000 : observedAt,
+    sample: {
+      at: stale ? observedAt - 3_600_000 : observedAt, intervalMs: 1000,
+      host: { cpuPercent: null, cpuModel: null, coreCount: null, memoryUsedBytes: null, memoryTotalBytes: null,
+        swapUsedBytes: null, swapTotalBytes: null, rxBytesPerSecond: null, txBytesPerSecond: null, uptimeSeconds: null,
+        loadAverage: null, temperatures: [], disks: [] },
+      servers: [{ id: serverId, name: serverName, state: 'running', cpuPercent: null, memoryRssBytes: 512 * 2 ** 20,
+        playersOnline: 0, uptimeSeconds: 83, lastExitCode: null, tps: null, mspt: null }],
+    },
+  }] } }))
+  await page.goto('/servers/nodes/' + nodeId + '/' + serverId + '/overview')
+  const shell = page.getByTestId('server-workspace')
+  const strip = shell.locator('.local-runtime-metrics')
+  const observations = page.getByTestId('process-observations')
+  await expect(observations).toHaveAttribute('data-freshness', 'live')
+  await expect(strip.locator(':scope > div').filter({ hasText: 'Players online' }).locator('strong')).toHaveText('0')
+  await expect(strip.locator(':scope > div').filter({ hasText: 'Process CPU' }).locator('strong')).toHaveText('—')
+  await expect(shell.getByRole('link', { name: 'Explore period', exact: true })).toHaveAttribute(
+    'href', '/machine/history?' + new URLSearchParams({ source: 'node:' + nodeId + ':' + serverId }) + '&view=range',
+  )
+  stale = true
+  await page.reload()
+  await expect(observations).toHaveAttribute('data-freshness', 'stale')
+  await expect(shell.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled()
+  await expect(strip.locator(':scope > div').filter({ hasText: 'Players online' }).locator('strong')).toHaveText('0')
+})
+
+test('Agent Players distinguishes unknown lists and confirms a typed action only with game evidence', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, serverId] = [randomUUID(), randomUUID()]
+  const generation = 'running:' + randomUUID()
+  const routeBase = '/servers/nodes/' + nodeId + '/' + serverId
+  const apiBase = '/api/v1/admin/nodes/' + nodeId
+  let online = true, posts = 0, commandId = ''
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Players node', online, workspaceSupported: true, workspaceOnline: online, filesOnline: true, worldsOnline: true,
+    servers: [{ id: serverId, name: 'Players parity server', software: 'vanilla', version: '1.21.4', port: 25565,
+      state: 'running', lastExitCode: null, managed: true, generation }],
+  }] } }))
+  const api = apiBase + '/servers/' + serverId + '/workspace'
+  await page.route('**' + api + '/players', route => route.fulfill({ json: { players: {
+    serverId, state: 'authoritative', source: 'owned-console-list', names: ['FixturePlayer'], sampledAt: new Date().toISOString(), reason: null,
+  } } }))
+  await page.route('**' + api + '/lists', route => route.fulfill({ json: { onlineMode: false, ops: ['ExistingOp'], bans: [], whitelist: null } }))
+  await page.route('**' + apiBase + '/commands', route => {
+    posts++
+    expect(route.request().postDataJSON()).toEqual({ type: 'player', serverId, generation, action: 'op', username: 'FixturePlayer', confirmed: true })
+    commandId = route.request().headers()['idempotency-key'] ?? ''
+    expect(commandId).toMatch(/^[a-f0-9-]{36}$/)
+    return route.fulfill({ status: 202, json: { id: commandId, status: 'queued', error: null, serverId } })
+  })
+  await page.route('**' + apiBase + '/commands/*', route => {
+    expect(new URL(route.request().url()).pathname).toBe(apiBase + '/commands/' + commandId)
+    return route.fulfill({ json: { id: commandId, status: 'unverified', error: 'GAME_RESULT_UNVERIFIED', serverId } })
+  })
+  await page.goto(routeBase + '/players')
+  await expect(page.getByRole('heading', { name: 'Online identities', exact: true })).toBeVisible()
+  await expect(page.getByText('FixturePlayer', { exact: true })).toBeVisible()
+  await expect(page.getByText('ExistingOp', { exact: true })).toBeVisible()
+  await expect(page.getByText('Banned players', { exact: true }).locator('..')).toContainText('No entries')
+  await expect(page.getByText('Whitelisted players', { exact: true }).locator('..')).toContainText('Unavailable')
+  await page.getByLabel('Player action').selectOption('op')
+  await page.getByLabel('Minecraft username').fill('FixturePlayer')
+  page.once('dialog', dialog => void dialog.dismiss())
+  await page.getByRole('button', { name: 'Send player command' }).click()
+  expect(posts).toBe(0)
+  page.once('dialog', dialog => void dialog.accept())
+  await page.getByRole('button', { name: 'Send player command' }).click()
+  await expect(page.getByText(/command was sent, but the server response was not recognized/)).toBeVisible()
+  expect(posts).toBe(1)
+  await expect(page.getByText('The Minecraft process confirmed the player action.')).toHaveCount(0)
+  online = false
+  await page.goto(routeBase + '/players')
+  await expect(page.getByRole('button', { name: 'Send player command' })).toHaveCount(0)
+  await expect(page.getByText('FixturePlayer', { exact: true })).toHaveCount(0)
+  expect(posts).toBe(1)
+})
+
+test('a server absent from the authenticated inventory shows not found after loading', async ({ page }) => {
+  await signIn(page)
+  let requests = 0
+  await page.route('**/api/v1/servers', route => {
+    requests++
+    return route.fulfill({ json: { servers: [] } })
+  })
+  await page.goto('/servers/00000000-0000-4000-8000-000000000001/overview')
+  await expect(page.getByRole('heading', { name: 'Server not found' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Return to servers' })).toBeVisible()
+  expect(requests).toBeGreaterThan(0)
+  await expect(page.getByRole('heading', { name: 'Loading local server' })).toHaveCount(0)
+})
+
+test('Agent Console binds a single Minecraft line to the live generation and Logs keeps session history', async ({ page }) => {
+  await signIn(page)
+  const [nodeId, serverId, live, old] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()]
+  const generation = 'running:' + live
+  const routeBase = '/servers/nodes/' + nodeId + '/' + serverId
+  const apiBase = '/api/v1/admin/nodes/' + nodeId
+  const workspaceApi = apiBase + '/servers/' + serverId + '/workspace'
+  const now = new Date().toISOString()
+  let posts = 0, sought = false
+  const inputLine = 'tellraw @a {"text":"Привет Minecraft!","bold":true}'
+  await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
+    id: nodeId, name: 'Console node', online: true, workspaceOnline: true, workspaceSupported: true,
+    servers: [{ id: serverId, name: 'Console parity server', software: 'vanilla', version: '1.21.4', port: 25565,
+      state: 'running', lastExitCode: 0, managed: true, generation }],
+  }] } }))
+  await page.route('**' + workspaceApi + '/sessions', route => route.fulfill({ json: { sessions: [
+    { id: live, startedAt: now, endedAt: null, outcome: 'running', entryCount: 1, oldestEntryId: 3, latestEntryId: 3, live: true },
+    { id: old, startedAt: '2026-12-01T10:00:00Z', endedAt: '2026-12-01T11:00:00Z', outcome: 'stopped', entryCount: 2, oldestEntryId: 1, latestEntryId: 2, live: false },
+  ] } }))
+  const entry = (id: number, message: string, severity: 'warn' | 'info' = 'info') => ({
+    id, occurredAt: now, receivedAt: now, eventClock: id === 2 ? '10:59:58' : null,
+    source: 'stdout', severity, message,
+  })
+  await page.route('**' + workspaceApi + '/logs?*', route => {
+    const query = new URL(route.request().url()).searchParams
+    const id = query.get('sessionId')
+    const before = query.get('before'), search = query.get('search')
+    expect(Number(query.get('limit'))).toBeLessThanOrEqual(24)
+    if (search === 'Archived warning') sought = true
+    if (id === live) return route.fulfill({ json: {
+      sessionId: live, entries: Number(query.get('after')) > 0 ? [] : [entry(3, 'Current session online')], nextAfter: null, olderThan: null,
+    } })
+    expect(id).toBe(old)
+    return route.fulfill({ json: { sessionId: old, nextAfter: null, olderThan: before || search ? null : 2,
+      entries: before ? [entry(1, 'Archived startup')] : [entry(2, 'Archived warning', 'warn')],
+    } })
+  })
+  await page.route('**' + apiBase + '/commands', route => {
+    posts++
+    expect(route.request().postDataJSON()).toEqual({ type: 'minecraft', serverId, generation, command: inputLine })
+    const id = route.request().headers()['idempotency-key']
+    expect(id).toMatch(/^[a-f0-9-]{36}$/)
+    return route.fulfill({ status: 202, json: { id, status: 'succeeded', error: null, serverId } })
+  })
+  await page.goto(routeBase + '/console')
+  const console = page.getByRole('log', { name: 'Minecraft process output' })
+  await expect(console).toContainText('Current session online')
+  const input = page.getByRole('textbox', { name: 'Minecraft server command' })
+  await expect(input).toBeEnabled()
+  await input.fill(inputLine)
+  await input.press('Enter')
+  await expect(page.getByText('Delivered to Minecraft stdin. Check the game output for the result.', { exact: true })).toBeVisible()
+  expect(posts).toBe(1)
+  await input.press('ArrowUp')
+  await expect(input).toHaveValue(inputLine)
+  await page.getByRole('textbox', { name: 'Search console' }).fill('absent')
+  await expect(console.getByText('Current session online')).toHaveCount(0)
+  await page.getByRole('textbox', { name: 'Search console' }).fill('')
+  await page.getByRole('button', { name: 'Clear view' }).click()
+  await expect(console.getByText('Current session online')).toHaveCount(0)
+
+  await page.getByRole('link', { name: 'Logs', exact: true }).click()
+  const logs = page.getByRole('log', { name: 'Node process logs' })
+  await expect(logs).toContainText('Current session online')
+  await page.getByLabel('Choose process session').selectOption(old)
+  await expect(logs).toContainText('Archived warning')
+  await expect(logs.locator('time[title="Event clock: 10:59:58"]')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Load earlier lines' }).click()
+  await expect(logs).toContainText('Archived startup')
+  await page.getByRole('textbox', { name: 'Search node process logs' }).fill('Archived warning')
+  await expect.poll(() => sought).toBe(true)
+  await expect(logs).not.toContainText('Archived startup')
+  await expect(page.getByRole('link', { name: 'Download session log (JSONL)' })).toHaveAttribute('href', workspaceApi + '/download?sessionId=' + old)
+  expect(posts).toBe(1)
+})
+
+test.describe('Onboarding', () => {
+  // The legacy login helper caches the browser profile after re-login. Share its authentication
+  // cookies, but each independent test starts as a fresh browser for tour progress. Reloads and
+  // account switches *within* a test still exercise the application's real persistence.
+  test.use({ storageState: async ({browser: _browser}, use) => {
+    void _browser
+    if (!existsSync(browserSessionPath)) return use(undefined)
+    const snapshot: Awaited<ReturnType<BrowserContext['storageState']>> = JSON.parse(readFileSync(browserSessionPath,'utf8'))
+    await use({...snapshot, origins: snapshot.origins.map(origin => ({
+      ...origin, localStorage:origin.localStorage.filter(item => !item.name.startsWith('mmsmanager:guided-tours:')),
+    }))})
+  } })
+
+test('guided tours: first visit, keyboard, routes, resume, replay and explicit reset', async ({page})=>{
+  await signIn(page)
+  const prompt = page.locator('[data-guide-invite="welcome"]')
+  const guide = page.locator('[data-guide-dialog="welcome"]')
+  await prompt.getByRole('button',{name:'Start tour',exact:true}).click()
+  await expect(guide.getByRole('heading',{name:'Your dashboard'})).toBeVisible()
+  await page.keyboard.press('Control+k')
+  await expect(page.getByRole('dialog')).toHaveCount(1)
+  await expect.poll(()=>guide.evaluate(el=>el.contains(document.activeElement))).toBe(true)
+  await guide.getByRole('button',{name:'Next',exact:true}).click()
+  await expect(guide.getByRole('heading',{name:'Find your way'})).toBeVisible()
+  await page.reload()
+  await expect(guide).toHaveCount(0)
+  await prompt.getByRole('button',{name:'Resume tour'}).click()
+  await expect(guide.getByRole('heading',{name:'Find your way'})).toBeVisible()
+  await guide.getByRole('button',{name:'Back',exact:true}).click()
+  await expect(guide.getByRole('heading',{name:'Your dashboard'})).toBeVisible()
+  const writes:string[]=[]
+  page.on('request',req=>{if(req.url().includes('/api/')&&!['HEAD','GET','OPTIONS'].includes(req.method()))writes.push(req.method()+' '+new URL(req.url()).pathname)})
+  for(const path of ['/','/servers','/nodes','/backups','/settings']){
+    await guide.getByRole('button',{name:'Next',exact:true}).click()
+    await expect.poll(()=>new URL(page.url()).pathname).toBe(path)
+    await expect(guide.locator('#guided-description')).not.toHaveText(/^\s*$/)
+    await expect(page.locator('.guided-ring')).toBeVisible()
+  }
+  await guide.getByRole('button',{name:'Finish',exact:true}).click()
+  expect(writes).toEqual([])
+  await page.getByRole('button',{name:'Guided tours',exact:true}).click()
+  const row=page.locator('.guided-settings-row').filter({has:page.locator('[data-guide-replay="welcome"]')})
+  await expect(row).toContainText('Completed')
+  await row.getByRole('button').click()
+  await expect(guide).toBeVisible();await page.keyboard.press('Escape')
+  await expect(guide).toHaveCount(0)
+  await signOut(page);await signIn(page)
+  await expect(prompt).toHaveCount(0)
+  await page.goto('/settings');await page.getByRole('button',{name:'Guided tours',exact:true}).click()
+  await expect(row).toContainText('Skipped')
+  await page.getByRole('button',{name:'Reset tour progress'}).click()
+  await page.getByRole('button',{name:'Cancel',exact:true}).click();await expect(row).toContainText('Skipped')
+  await page.getByRole('button',{name:'Reset tour progress'}).click()
+  await page.getByRole('button',{name:'Reset progress',exact:true}).click()
+  await expect(row).toContainText('Not started')
+})
+
+test('guided tours: wizard, nodes, users and snapshots are observational',async({page})=>{
+  await signIn(page)
+  await page.locator('[data-guide-invite="welcome"]').getByRole('button',{name:'Skip tour'}).click()
+  const writes:string[]=[]
+  page.on('request',req=>{if(req.url().includes('/api/')&&!['HEAD','GET','OPTIONS'].includes(req.method()))writes.push(req.method()+' '+new URL(req.url()).pathname)})
+  await page.locator('.top-create').click()
+  const originalName = await page.locator('input[placeholder="e.g. Alder community"]').inputValue()
+  await page.locator('[data-guide-invite="wizard"]').getByRole('button',{name:'Start tour'}).click()
+  const guide=page.locator('[data-guide-dialog]')
+  for(const title of ['A dedicated server folder','Software and version','Java and memory','Review before installation']){
+    await expect(guide.getByRole('heading',{name:title})).toBeVisible()
+    await guide.getByRole('button',{name:title==='Review before installation'?'Finish':'Next',exact:true}).click()
+  }
+  await expect(page.locator('input[placeholder="e.g. Alder community"]')).toBeFocused()
+  await expect(page.locator('input[placeholder="e.g. Alder community"]')).toHaveValue(originalName)
+  await page.getByRole('button',{name:'Close server setup'}).click()
+  for(const [path,id,title] of [['/nodes','nodes','Pair a game host'],['/users','users','Workspace accounts'],['/backups','worlds','Worlds and snapshots']]){
+    await page.goto(path!)
+    await page.locator('[data-guide-invite="'+id+'"]').getByRole('button',{name:'Start tour'}).click()
+    await expect(guide.getByRole('heading',{name:title!})).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(guide).toHaveCount(0)
+  }
+  expect(writes).toEqual([])
+})
+
+test('guided tours: small light Russian workspace and disappearing targets',async({page})=>{
+  await signIn(page)
+  try {
+    await setBackupVisualPreferences(page,'ru','light')
+    await page.setViewportSize({width:390,height:844});await page.goto('/')
+    await page.locator('[data-guide-invite="welcome"]').getByRole('button',{name:'Начать обучение'}).click()
+    const guide=page.locator('[data-guide-dialog="welcome"]')
+    await expect(guide.getByRole('heading',{name:'Ваш обзор'})).toBeVisible()
+    await guide.getByRole('button',{name:'Далее',exact:true}).click()
+    await expect(guide.getByRole('heading',{name:'Навигация по панели'})).toBeVisible()
+    const rect=await guide.boundingBox()
+    expect(rect).not.toBeNull();expect(rect!.x).toBeGreaterThanOrEqual(0);expect(rect!.x+rect!.width).toBeLessThanOrEqual(390)
+    await expectNoHorizontalOverflow(page,'mobile guided tour')
+    // Models disappearance of an anchor without swapping the application route.
+    await page.locator('[data-guide-target="mobile-menu"]').evaluate(el=>el.setAttribute('aria-hidden','true'))
+    await expect(guide.getByRole('heading',{name:'Этот шаг сейчас недоступен.'})).toBeVisible()
+    await expect(page.locator('.guided-ring')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(guide).toHaveCount(0)
+  }finally{await setBackupVisualPreferences(page,'en','dark')}
+})
+
+test('guided tours: real Member grants, account isolation and live workspace revocation',async({page,browser})=>{
+  const data = process.env['MMSMANAGER_DATA_DIR']!
+  if (requireFixtureRoot() !== data) throw Error('Isolated database required')
+  const id=randomUUID(), now=new Date().toISOString(),username='guide-'+id.slice(0,8),password='Disposable Guide 48603! '+id.slice(0,6)
+  const directory=mkdtempSync(join(data,'guide-server-'))
+  const db=new DatabaseSync(join(data,'mmsmanager.sqlite')); db.exec('PRAGMA foreign_keys=ON')
+  // Do not inherit the suite's cached administrator storageState through Playwright defaults.
+  const memberContext=await browser.newContext({baseURL:test.info().project.use.baseURL,storageState:{cookies:[],origins:[]}})
+  const member=await memberContext.newPage();let userId=''
+  try {
+    await signIn(page)
+    await page.locator('[data-guide-invite="welcome"]').getByRole('button',{name:'Skip tour'}).click()
+    db.prepare(`INSERT INTO local_servers (id,name,directory,source,software,version,min_memory_mb,max_memory_mb,eula,managed,world_folders,created_at,updated_at)
+      VALUES (?,?,?,'created','vanilla','1.21.4',512,1024,'accepted',1,'[]',?,?)`).run(id,'Guide QA',directory,now,now)
+    db.prepare('INSERT INTO local_server_runtime (server_id,status,updated_at,restart_required) VALUES (?, ?, ?, 0)').run(id,'stopped',now)
+    const cookie=(await page.context().cookies()).find(c=>c.name==='mmsmanager_csrf')
+    const headers={origin:new URL(page.url()).origin,'x-mms-csrf':decodeURIComponent(cookie!.value)}
+    const created=await page.request.post('/api/v1/admin/users',{headers,data:{username,displayName:'Guide Member',password,role:'member'}})
+    expect(created.status()).toBe(201);userId=(await created.json()).user.id
+    const endpoint='/api/v1/admin/servers/'+id+'/access'
+    const users=await (await page.request.get(endpoint)).json() as {users:{userId:string;permissions:Record<string,boolean>}[]}
+    const permissions=users.users.find(u=>u.userId===userId)!.permissions
+    const grant=async(allowed:boolean)=>expect((await page.request.put(endpoint,{headers,data:{userId,permissions:{...permissions,viewServer:allowed}}})).ok()).toBe(true)
+    await grant(true)
+    await member.goto('/login')
+    await expect(member.locator('[data-guide-invite]')).toHaveCount(0)
+    await member.getByLabel('Username').fill(username);await member.locator('input[name=password]').fill(password)
+    await member.getByRole('button',{name:'Sign in'}).click()
+    await expect(member.locator('#required-password-title')).toBeVisible()
+    await expect(member.locator('[data-guide-invite]')).toHaveCount(0)
+    await member.locator('input[name=currentPassword]').fill(password)
+    const nextPassword=password+' B'
+    await member.locator('input[name=newPassword]').fill(nextPassword);await member.locator('input[name=confirmPassword]').fill(nextPassword)
+    await member.getByRole('button',{name:'Change password'}).click()
+    await member.locator('[data-guide-invite="welcome"]').getByRole('button',{name:'Skip tour'}).click()
+    await member.goto('/settings');await member.getByRole('button',{name:'Guided tours',exact:true}).click()
+    await expect(member.locator('[data-guide-replay="nodes"],[data-guide-replay="wizard"],[data-guide-replay="users"]')).toHaveCount(0)
+    await member.locator('[data-guide-replay="workspace"]').click()
+    await expect(member.getByText('Select a server you can access to start its tour.')).toBeVisible()
+    await member.locator('a[href="/servers/'+id+'/overview"]').first().click()
+    const guide=member.locator('[data-guide-dialog="workspace"]')
+    await expect(guide.getByRole('heading',{name:'Server identity and status'})).toBeVisible()
+    await grant(false)
+    await expect(guide.getByRole('heading',{name:'This step is unavailable here.'})).toBeVisible({timeout:9500})
+    await expect(member.locator('.guided-ring')).toHaveCount(0)
+    await expect(guide.getByText('Process controls')).toHaveCount(0)
+    await member.keyboard.press('Escape')
+    await expect(member.locator('[data-guide-dialog]')).toHaveCount(0)
+  }finally{
+    await memberContext.close()
+    db.prepare('DELETE FROM local_servers WHERE id=?').run(id)
+    if(userId)db.prepare('DELETE FROM users WHERE id=?').run(userId)
+    db.close();rmSync(directory,{recursive:true,force:true})
+  }
+})
+
 })

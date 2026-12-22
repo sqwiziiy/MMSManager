@@ -7,7 +7,7 @@ import {
   authMeSchema,
   publicHealthSchema,
   workspacePreferencesSchema,
-} from '@mmsmanager/shared'
+} from '@mmsmanager/shared/auth'
 import type { AuthMe, LandingPage, UserPreferencesUpdate, UserRole } from '@mmsmanager/shared'
 import { apiRequest } from './client'
 export { ApiRequestError } from './client'

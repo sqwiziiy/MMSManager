@@ -1,16 +1,21 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
 import { createHash, randomUUID } from 'node:crypto'
 import { eq } from 'drizzle-orm'
+import { createLocalProvider } from '../providers/local.js'
+import { ServerProviderRegistry } from '../providers/provider.js'
+import { NodeConfiguration } from '../nodes/configuration.js'
+import { DataLedger } from '../nodes/data-ledger.js'
 import { openDatabase } from '../db/client.js'
 import { localServerEvents, localServerRuntime, localServers, users } from '../db/schema.js'
 import { JavaRuntimeRegistry, type JavaRuntime } from './java.js'
 import { ServerProcessManager } from './processes.js'
 import { ServerRegistry } from './registry.js'
 import { generatedStartScript, jvmArguments, ServerRuntimeSettingsService } from './runtime.js'
+import { delegatedLaunchPatch, delegatedRamLimit } from '../auth/delegated-launch.js'
 
 describe('typed local server runtime settings', () => {
   let temp: string
@@ -75,6 +80,57 @@ done
     processes = new ServerProcessManager(opened.db, servers, Date.now, { stopTimeoutMs: 1500, readinessTimeoutMs: 1500, shutdownTimeoutMs: 1500 }, javaRuntimes)
     await processes.prepare()
     service = new ServerRuntimeSettingsService(opened.db, servers, processes, javaRuntimes)
+  })
+
+  it.each(['manual','auto'] as const)('recovers removed saved Java using a compatible checked node runtime (%s)', async (mode) => {
+    const old = javaPath
+    await rm(old)
+    const replacement = join(temp, 'replacement-java-25')
+    discoveredRuntimes = [{ path: replacement, version: '25.0.1', major: 25, vendor: 'OpenJDK', source: 'discovered' }]
+    const probe = vi.spyOn(javaRuntimes, 'probe')
+    const at = new Date().toISOString()
+    await opened.db.insert(users).values({
+      id: 'runtime-service', username: 'runtime-service', usernameKey: 'runtime-service', displayName: 'Node',
+      role: 'member', enabled: false, passwordHash: '!', createdAt: at, updatedAt: at, passwordChangedAt: at,
+    }).run()
+    const local = await createLocalProvider({ db: opened.db, servers, javaRuntimes, timeZone: 'UTC' }, 1000)
+    const registry = new ServerProviderRegistry(() => 'local', [local.provider])
+    const config = new NodeConfiguration(opened.native, registry, local, javaRuntimes, new DataLedger(opened.native), fn => fn())
+    const before = await config.runtime(serverId)
+    expect(before.settings).toMatchObject({ javaMajor:null,compatibility:'unknown',javaCompatibilityOverrideConfirmed:false })
+    expect(before.settings.javaPath).toMatch(/^j1-[a-f0-9]{64}$/)
+    expect(JSON.stringify(before)).not.toContain(temp)
+    const next = {
+      javaSelectionMode: mode,
+      javaPath: mode === 'manual' ? before.runtimes[0]!.path : null,
+      minMemoryMb: 512, maxMemoryMb: 1024, jvmOptions: before.settings.jvmOptions,
+    }
+    await expect(config.submit(serverId,'runtimeUpdate',randomUUID(),undefined,{...next,javaPath:old})).rejects.toThrow()
+    expect(probe).not.toHaveBeenCalled()
+    const result = await config.submit(serverId,'runtimeUpdate',randomUUID(),undefined,next)
+    expect(result).toMatchObject({settings:{javaSelectionMode:mode,javaPath:before.runtimes[0]!.path,javaMajor:25,compatibility:'meets-minimum'}})
+    expect(probe).not.toHaveBeenCalled()
+    expect(opened.db.select().from(localServers).where(eq(localServers.id,serverId)).get()?.javaPath).toBe(replacement)
+    expect((await config.runtime(serverId)).settings.javaMajor).toBe(25)
+    expect(probe).not.toHaveBeenCalled()
+  })
+
+  it('changes only the authorized settings group through the same file mutation fence', async () => {
+    const next = await service.update(serverId, userId, latest => ({ ...latest, maxMemoryMb: 1536 }), discoveredRuntimes)
+    expect(next).toMatchObject({ javaPath, minMemoryMb: 512, maxMemoryMb: 1536, javaMajor: 21 })
+    const config = await service.get(serverId, discoveredRuntimes)
+    expect(config.jvmOptions.collector).toBe('default')
+    expect(await readFile(join(serverDirectory, 'start.sh'), 'utf8')).toContain('-Xmx1536M')
+    await expect(service.update(serverId, userId, () => { throw new Error('test permission withdrawn') }, discoveredRuntimes)).rejects.toThrow('test permission withdrawn')
+    expect((await service.get(serverId, discoveredRuntimes)).maxMemoryMb).toBe(1536)
+  })
+
+  it('accepts only typed, separate runtime groups for delegated updates', () => {
+    expect(delegatedLaunchPatch.safeParse({ memory: { min: 512, max: 1024 } }).success).toBe(true)
+    expect(delegatedLaunchPatch.safeParse({ java: { mode: 'auto' }, confirmCompatibilityOverride: true }).success).toBe(false)
+    expect(delegatedLaunchPatch.safeParse({ memory: { min: 2048, max: 1024 } }).success).toBe(false)
+    expect(delegatedLaunchPatch.safeParse({}).success).toBe(false)
+    expect(delegatedRamLimit(2 * 1024 ** 3)).toBe(2048)
   })
 
   it('starts native loaders through the verified JVM argument file with JVM options and nogui', () => {

@@ -15,6 +15,7 @@ export type AppDatabase = ReturnType<typeof drizzle<typeof schema>>
 export async function openDatabase(options: {
   path?: string
   migrationsFolder?: string
+  role?: 'panel' | 'agent'
 } = {}): Promise<{ native: Database.Database; db: AppDatabase; path: string }> {
   const databasePath = options.path ?? join(getDataDirectory(), 'mmsmanager.sqlite')
   const existed = databasePath !== ':memory:' && existsSync(databasePath)
@@ -29,23 +30,35 @@ export async function openDatabase(options: {
   native.pragma('busy_timeout = 5000')
   native.pragma('journal_mode = WAL')
   try {
+    // Recovery intents must reach durable storage before a filesystem rename
+    // or unlink is allowed to outlive the corresponding database transaction.
+    native.pragma('synchronous = FULL')
     const db = drizzle({ client: native, schema })
     const migrationsFolder = options.migrationsFolder ?? fileURLToPath(new URL('../../drizzle/', import.meta.url))
-    const newest = readMigrationFiles({ migrationsFolder }).at(-1)?.folderMillis
-    if (existed && newest !== undefined) {
-      const hasLedger = native.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'").get()
-      const applied = hasLedger ? (native.prepare('SELECT MAX(created_at) AS newest FROM __drizzle_migrations').get() as { newest: number | null }).newest : null
-      if (applied === null || Number(applied) < newest) {
-        const backupPath = join(dirname(databasePath), `${basename(databasePath)}.pre-migration-${newest}-${randomUUID()}.backup`)
-        await native.backup(backupPath)
-        await chmod(backupPath, 0o600)
-        const verification = new Database(backupPath, { readonly: true, fileMustExist: true })
-        try {
-          if (verification.pragma('integrity_check', { simple: true }) !== 'ok') throw new Error('The pre-migration SQLite backup failed its integrity check.')
-        } finally { verification.close() }
-      }
+    const migrations = [{migrationsFolder, migrationsTable: '__drizzle_migrations'}]
+    // A statistics migration must not change the signed registry contract for deployed agents.
+    // Custom migration sets are explicit fixtures; never silently augment those.
+    if (!options.migrationsFolder && options.role !== 'agent') {
+      migrations.push({migrationsFolder: join(migrationsFolder, 'panel'), migrationsTable: '__mms_panel_migrations'})
     }
-    await migrate(db, { migrationsFolder })
+    const pending = existed && migrations.find(m => {
+      const newest = readMigrationFiles(m).at(-1)?.folderMillis
+      if (newest===undefined) return false
+      if (!native.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(m.migrationsTable)) return true
+      const applied=native.prepare('SELECT max(created_at) AS newest FROM '+m.migrationsTable).get() as {newest:number|null}
+      return applied.newest===null || Number(applied.newest)<newest
+    })
+    if (pending) {
+      const newest=readMigrationFiles(pending).at(-1)!.folderMillis
+      const backupPath = join(dirname(databasePath), `${basename(databasePath)}.pre-migration-${newest}-${randomUUID()}.backup`)
+      await native.backup(backupPath)
+      await chmod(backupPath, 0o600)
+      const verification = new Database(backupPath, { readonly: true, fileMustExist: true })
+      try {
+        if (verification.pragma('integrity_check', { simple: true }) !== 'ok') throw new Error('The pre-migration SQLite backup failed its integrity check.')
+      } finally { verification.close() }
+    }
+    for (const migration of migrations) await migrate(db, migration)
     if (databasePath !== ':memory:') await chmod(databasePath, 0o600)
     return { native, db, path: databasePath }
   } catch (error) {

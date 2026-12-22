@@ -11,7 +11,6 @@ import { AuthService } from './auth/service.js'
 import { AvatarStore } from './auth/avatar-store.js'
 import { ServerRegistry } from './servers/registry.js'
 import { JavaRuntimeRegistry } from './servers/java.js'
-import { ServerProcessManager } from './servers/processes.js'
 import { AppConfigStore } from './app-config.js'
 
 async function main(): Promise<void> {
@@ -32,7 +31,6 @@ async function main(): Promise<void> {
   const servers = new ServerRegistry(database.db, dataDirectory)
   await servers.prepare()
   const javaRuntimes = new JavaRuntimeRegistry()
-  const processes = new ServerProcessManager(database.db, servers, Date.now, {}, javaRuntimes)
   const reader = new SystemInformationReader(monitoringSettings.diskRefreshMs)
   reader.configureStoragePaths(rolePathDefaults(os.homedir(), dataDirectory, servers.managedRoot))
   const collector = new MachineCollector(database.db, reader, timeZone, monitoringSettings.fastSampleMs, Date.now, monitoringSettings.historySaveMs)
@@ -44,7 +42,6 @@ async function main(): Promise<void> {
     avatars,
     servers,
     javaRuntimes,
-    processes,
     webOrigin: getWebOrigin(),
     apiPort,
     secureCookies: secureCookiesEnabled(),
@@ -66,8 +63,6 @@ async function main(): Promise<void> {
     if (closing) return
     closing = true
     await app.close()
-    await processes.shutdown()
-    servers.stopPortMonitor()
     await collector.stop()
     database.native.close()
   }

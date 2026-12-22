@@ -1,6 +1,8 @@
 import { constants } from 'node:fs'
-import { open, lstat, opendir, realpath } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
+import {open,lstat,opendir,remoteFileScope} from './scoped-filesystem.js'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { parseJavaProperties } from './java-properties.js'
 import { eq } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
 import { localServers } from '../db/schema.js'
@@ -29,17 +31,6 @@ function safeWorldPath(value: string): string | null {
   const parts = path.split('/')
   if (parts.some((part) => !part || part === '.' || part === '..' || part.length > 255 || /[. ]$/.test(part) || Array.from(part).some((char) => char.charCodeAt(0) <= 31 || char.charCodeAt(0) === 127))) return null
   return parts.join('/')
-}
-function parseProperties(text: string): Map<string, string> {
-  const result = new Map<string, string>()
-  for (const rawLine of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line || line.startsWith('#') || line.startsWith('!')) continue
-    const separator = line.indexOf('=')
-    if (separator < 1) continue
-    result.set(line.slice(0, separator).trim(), line.slice(separator + 1).trim())
-  }
-  return result
 }
 function configuredWorldFolders(value: string): string[] {
   try {
@@ -74,7 +65,10 @@ export class ServerWorldService {
       || await realpath(directory).catch(() => '') !== directory) {
       throw new ServerWorldsError('SERVER_DIRECTORY_UNSAFE', 'The managed server directory changed during world inspection.')
     }
-    const values = parseProperties(properties.text)
+    let values: Map<string, string>
+    try { values = parseJavaProperties(properties.text) } catch {
+      return { serverId, status: 'unavailable', levelName: null, levelNameSource: 'unavailable', entries: [], reason: 'Invalid server.properties; the configured world cannot be verified.' }
+    }
     const configured = values.get('level-name')
     const levelName = configured === undefined || configured === '' ? 'world' : safeWorldPath(configured)
     if (levelName === null) return { serverId, status: 'unavailable', levelName: null, levelNameSource: 'unavailable', entries: [], reason: 'The configured level-name is not a safe server-relative path.' }
@@ -89,8 +83,46 @@ export class ServerWorldService {
       if (!candidates.has(path)) candidates.set(path, 'custom')
     }
     if (candidates.size > MAX_WORLDS) throw new ServerWorldsError('WORLD_LIMIT', 'The registered world folder list exceeds the safe inventory limit.')
+    // Embedded Vanilla/modded dimensions share their parent world's lifecycle. Include real
+    // directories only, as informational rows with a slash; never register a new world.
+    if(remoteFileScope()){
+      let visited=0
+      const checkedDir=async(path:string)=>{
+        const st=await lstat(join(directory,path)).catch(()=>null)
+        return !!st?.isDirectory() && !st.isSymbolicLink() && st.dev===serverStat.dev && await realpath(join(directory,path)).catch(()=>null)===join(directory,path)
+      }
+      const subdirs=async(path:string)=>{
+        if(!await checkedDir(path))return []
+        const h=await opendir(join(directory,path)), found:string[]=[]
+        try{for await(const ent of h){
+          if(++visited>600)break
+          if(ent.isDirectory() && /^[a-z0-9][a-z0-9_.-]{0,62}$/.test(ent.name))found.push(ent.name)
+        }}finally{await h.close().catch(()=>{})}
+        return found.sort()
+      }
+      const worlds=[...candidates.entries()].filter(([path,dim])=>!path.includes('/') && (dim==='overworld'||dim==='custom'))
+      for(const [world] of worlds){
+        if(candidates.size>=MAX_WORLDS||!await checkedDir(world))continue
+        for(const [part,dim] of [['DIM-1','nether'],['DIM1','end']] as const){
+          const path=world+'/'+part
+          if(candidates.size<MAX_WORLDS && await checkedDir(path))candidates.set(path,dim)
+        }
+        for(const ns of await subdirs(world+'/dimensions')){
+          for(const dim of await subdirs(world+'/dimensions/'+ns)){
+            if(candidates.size>=MAX_WORLDS)break
+            const path=world+'/dimensions/'+ns+'/'+dim
+            if(await checkedDir(path))candidates.set(path,ns==='minecraft'&&dim==='the_nether'?'nether':ns==='minecraft'&&dim==='the_end'?'end':'custom')
+          }
+        }
+      }
+    }
     const entries: ServerWorldEntry[] = []
-    for (const [path, dimension] of candidates) entries.push(await this.inspectWorld(serverId, directory, serverStat.dev, path, dimension))
+    for (const [path, dimension] of candidates) {
+      const entry=await this.inspectWorld(serverId,directory,serverStat.dev,path,dimension)
+      const parent=path.split('/')[0]
+      if(remoteFileScope() && path.includes('/') && parent && entries.some(e=>e.path===parent && e.backupAvailable))entry.backupAvailable=true
+      entries.push(entry)
+    }
     return { serverId, status: 'available', levelName, levelNameSource, entries, reason: null }
   }
 

@@ -18,5 +18,6 @@ MMSManager does not vendor third-party package source. The workspace manifests a
 | systeminformation | MIT |
 | yauzl | MIT |
 | Zod | MIT |
+| `@noble/hashes` (browser SHA-256, Paul Miller) | MIT |
 
 The locked dependency graph also contains packages under Apache-2.0, BSD, BlueOak-1.0.0, CC-BY-4.0, ISC, LGPL-3.0-or-later, MIT and Python-2.0. Their installed distributions retain the corresponding license texts and notices. Keep those notices when redistributing dependency packages or built artifacts.

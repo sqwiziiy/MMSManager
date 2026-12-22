@@ -1,6 +1,6 @@
 {
   "name": "minepanel",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "private": true,
   "license": "GPL-3.0-only",
   "engines": {
@@ -9,10 +9,10 @@
   },
   "scripts": {
     "dev": "pnpm --filter @mmsmanager/shared build && pnpm --parallel --filter @minepanel/api --filter @minepanel/web dev",
-    "build": "pnpm --filter @mmsmanager/shared build && pnpm --parallel --filter @minepanel/api --filter @minepanel/web build",
-    "lint": "pnpm --filter @minepanel/api lint && pnpm --filter @minepanel/web lint",
-    "typecheck": "pnpm --filter @mmsmanager/shared build && pnpm --filter @minepanel/api typecheck && pnpm --filter @minepanel/web typecheck",
-    "test": "pnpm --filter @minepanel/api test && pnpm --filter @minepanel/web test",
+    "build": "pnpm --filter @mmsmanager/shared build && pnpm --parallel --filter @minepanel/api --filter @minepanel/web --filter @mmsmanager/agent build",
+    "lint": "pnpm --filter @minepanel/api lint && pnpm --filter @minepanel/web lint && pnpm --filter @mmsmanager/agent lint",
+    "typecheck": "pnpm --filter @mmsmanager/shared build && pnpm --filter @minepanel/api typecheck && pnpm --filter @minepanel/web typecheck && pnpm --filter @mmsmanager/agent typecheck",
+    "test": "pnpm --filter @mmsmanager/shared build && pnpm --filter @minepanel/api test && pnpm --filter @minepanel/web test && pnpm --filter @mmsmanager/agent test",
     "e2e": "pnpm --filter @minepanel/web e2e"
   }
 }

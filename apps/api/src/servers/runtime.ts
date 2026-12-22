@@ -7,7 +7,7 @@ import { jvmOptionsSchema } from '@mmsmanager/shared'
 import type { JvmOptions, ServerRuntimeSettings, ServerRuntimeSettingsUpdate } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
 import { localServerEvents, localServerRuntime, localServers } from '../db/schema.js'
-import type { JavaRuntimeRegistry } from './java.js'
+import type { JavaRuntime, JavaRuntimeRegistry } from './java.js'
 import type { ServerProcessManager } from './processes.js'
 import type { ServerRegistry } from './registry.js'
 import { classifyJavaMinimum, manualJavaOverrideFingerprint, selectAutomaticJavaRuntime } from './java-selection.js'
@@ -95,6 +95,8 @@ export async function updateGeneratedStartScript(
   }
 }
 
+export type RuntimeSettingsResolver = (current: ServerRuntimeSettingsUpdate) => ServerRuntimeSettingsUpdate
+
 export class ServerRuntimeSettingsService {
   constructor(
     private readonly db: AppDatabase,
@@ -104,7 +106,9 @@ export class ServerRuntimeSettingsService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async get(serverId: string): Promise<ServerRuntimeSettings> {
+  // A node supplies a fresh, trusted inventory. Never probe an old saved
+  // executable merely because the panel is opening the remote Runtime page.
+  async get(serverId: string, checkedInventory?: readonly JavaRuntime[]): Promise<ServerRuntimeSettings> {
     const server = this.serverRow(serverId)
     this.requireManaged(server)
     const runtime = this.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, serverId)).get()
@@ -115,7 +119,7 @@ export class ServerRuntimeSettingsService {
     let javaCompatibilityOverrideConfirmed = false
     if (server.javaSelectionMode === 'auto') {
       try {
-        const result = selectAutomaticJavaRuntime(server.requiredJavaMajor, await this.javaRuntimes.scan())
+        const result = selectAutomaticJavaRuntime(server.requiredJavaMajor, checkedInventory ? [...checkedInventory] : await this.javaRuntimes.scan())
         javaPath = result.runtime?.path ?? null
         javaMajor = result.runtime?.major ?? null
         javaSelectionReason = result.reason
@@ -126,9 +130,9 @@ export class ServerRuntimeSettingsService {
       }
     } else if (server.javaPath) {
       try {
-        const checked = await this.javaRuntimes.probe(server.javaPath)
-        javaMajor = checked.major
-        if (server.javaCompatibilityOverrideHash !== null && classifyJavaMinimum(server.requiredJavaMajor, checked.major) !== 'meets-minimum') {
+        const checked = checkedInventory ? checkedInventory.find(java => java.path === server.javaPath) : await this.javaRuntimes.probe(server.javaPath)
+        javaMajor = checked?.major ?? null
+        if (!checkedInventory && checked && server.javaCompatibilityOverrideHash !== null && classifyJavaMinimum(server.requiredJavaMajor, checked.major) !== 'meets-minimum') {
           javaCompatibilityOverrideConfirmed = server.javaCompatibilityOverrideHash === manualJavaOverrideFingerprint({
             serverId: server.id, software: server.loader ?? server.software, serverVersion: server.version,
             declaredMinimumMajor: server.requiredJavaMajor, runtime: checked,
@@ -157,22 +161,35 @@ export class ServerRuntimeSettingsService {
     }
   }
 
-  async update(serverId: string, actorUserId: string, input: ServerRuntimeSettingsUpdate): Promise<ServerRuntimeSettings> {
+  async update(serverId: string, actorUserId: string, update: ServerRuntimeSettingsUpdate | RuntimeSettingsResolver, checkedInventory?: readonly JavaRuntime[]): Promise<ServerRuntimeSettings> {
     return this.processes.withServerFileMutation(serverId, async (running) => {
       const server = this.serverRow(serverId)
       this.requireManaged(server)
+      // Scoped partial updates resolve untouched fields inside the existing file mutation fence.
+      const input = typeof update === 'function' ? update({
+        javaSelectionMode: server.javaSelectionMode,
+        javaPath: server.javaSelectionMode === 'manual' ? server.javaPath : null,
+        confirmCompatibilityOverride: false,
+        minMemoryMb: server.minMemoryMb,
+        maxMemoryMb: server.maxMemoryMb,
+        jvmOptions: readOptions(server.jvmOptionsJson),
+      }) : update
+      if (checkedInventory && (input.confirmCompatibilityOverride || server.requiredJavaMajor === null)) {
+        throw new ServerRuntimeSettingsError('JAVA_COMPATIBILITY_UNKNOWN', 'Remote launch settings require a verified Java compatibility minimum.')
+      }
       let selectedRuntime = null as Awaited<ReturnType<JavaRuntimeRegistry['probe']>> | null
       let selectionReason: ServerRuntimeSettings['javaSelectionReason'] = 'manual-selection'
       let overrideHash: string | null = null
       if (input.javaSelectionMode === 'auto') {
         try {
-          const result = selectAutomaticJavaRuntime(server.requiredJavaMajor, await this.javaRuntimes.scan())
+          const result = selectAutomaticJavaRuntime(server.requiredJavaMajor, checkedInventory ? [...checkedInventory] : await this.javaRuntimes.scan())
           selectedRuntime = result.runtime
           selectionReason = result.reason
         } catch { selectionReason = 'automatic-scan-unavailable' }
       } else {
         if (!input.javaPath) throw new ServerRuntimeSettingsError('JAVA_RUNTIME_REQUIRED', 'Select a checked installed Java runtime for Manual mode.')
-        selectedRuntime = await this.javaRuntimes.probe(input.javaPath)
+        selectedRuntime = checkedInventory ? checkedInventory.find(java => java.path === input.javaPath) ?? null : await this.javaRuntimes.probe(input.javaPath)
+        if (!selectedRuntime) throw new ServerRuntimeSettingsError('NO_COMPATIBLE_JAVA', 'The selected Java runtime is not in the checked node inventory.')
         const compatibility = classifyJavaMinimum(server.requiredJavaMajor, selectedRuntime.major)
         if (compatibility !== 'meets-minimum') {
           if (!input.confirmCompatibilityOverride) {
@@ -185,6 +202,9 @@ export class ServerRuntimeSettingsService {
             declaredMinimumMajor: server.requiredJavaMajor, runtime: selectedRuntime,
           })
         }
+      }
+      if (checkedInventory && !selectedRuntime) {
+        throw new ServerRuntimeSettingsError('NO_COMPATIBLE_JAVA', 'No checked Java installation meets the declared minimum on this node.')
       }
       if (input.jvmOptions.collector === 'zgc' && (selectedRuntime?.major ?? 0) < 17) {
         throw new ServerRuntimeSettingsError('JVM_OPTION_INCOMPATIBLE', 'ZGC requires Java 17 or newer.')
@@ -219,7 +239,7 @@ export class ServerRuntimeSettingsService {
           detail: JSON.stringify({ javaSelectionMode: input.javaSelectionMode, javaMajor: selectedMajor, selectionReason, minMemoryMb: input.minMemoryMb, maxMemoryMb: input.maxMemoryMb, options: input.jvmOptions, overrideConfirmed: overrideHash !== null, changed, restartRequired: running && changed, startScript: script.state }),
         }).run()
       })
-      return this.get(serverId)
+      return this.get(serverId, checkedInventory)
     })
   }
 

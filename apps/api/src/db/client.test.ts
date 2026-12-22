@@ -36,6 +36,8 @@ describe('SQLite migration recovery', () => {
         expect(serverColumns).toContain('required_java_major')
         expect(serverColumns).toContain('jvm_options_json')
         expect(serverColumns).toContain('start_script_sha256')
+        expect(opened.native.pragma('journal_mode', { simple: true })).toBe('wal')
+        expect(opened.native.pragma('synchronous', { simple: true })).toBe(2)
         expect(opened.native.pragma('integrity_check', { simple: true })).toBe('ok')
       } finally { opened.native.close() }
     } finally {

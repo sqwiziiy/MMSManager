@@ -37,12 +37,12 @@ export function PreviewFlag({ children = 'Demo data' }: PropsWithChildren) {
   return <span className="preview-flag"><span className="preview-flag-dot" />{children}</span>
 }
 
-export function PageHeading({ title, description, eyebrow, actions }: { title: string; description?: string; eyebrow?: ReactNode; actions?: ReactNode }) {
+export function PageHeading({ title, description, eyebrow, actions, tourTarget }: { tourTarget?: string; title: string; description?: string; eyebrow?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="page-heading">
       <div>
         {eyebrow && <p className="eyebrow">{eyebrow}</p>}
-        <h1>{title}</h1>
+        <h1 data-guide-target={tourTarget}>{title}</h1>
         {description && <p className="page-description">{description}</p>}
       </div>
       {actions && <div className="page-actions">{actions}</div>}

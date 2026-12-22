@@ -1,6 +1,10 @@
-# Single-host reverse-proxy deployment preview
+# Publish the loopback panel behind an HTTPS reverse proxy
 
 This mode runs the web build and API on one Linux host. The browser and reverse proxy use one HTTPS origin; the MMSManager API still binds to `127.0.0.1`. This preview has fixture coverage, but it is not a production security audit and has not been deployed to a VPS.
+
+## Install or build
+
+For an operator-managed service, use the [panel installer](panel/README.md). On a separate game host use the [agent installer](agent/README.md) instead. Neither installer provisions a public endpoint.
 
 ## Build and run
 
@@ -23,9 +27,11 @@ MMSMANAGER_API_PORT=4174
 
 `MMSMANAGER_WEB_ORIGIN` is one exact origin with no path. Non-loopback origins must use HTTPS. The API binds to loopback and serves `apps/web/dist` from the same origin. Browser API calls stay relative to the current page. Do not run Vite as the public web server.
 
-The reverse proxy must preserve the original `Host` and `Origin` values and proxy the entire origin to `127.0.0.1:4174`. The API checks both against the configured origin, uses exact-origin CORS, and does not trust forwarded headers. `MMSMANAGER_COOKIE_SECURE=true` marks session and CSRF cookies Secure and enables HSTS on responses. Terminate TLS at a maintained reverse proxy and configure its certificate and host firewall separately. Do not expose port 4174 directly or open a firewall as part of this preview.
+The reverse proxy must preserve the original `Host` and `Origin` values and proxy the entire origin to `127.0.0.1:4174`. The API checks both against the configured origin, uses exact-origin CORS, and does not trust forwarded headers. An HTTPS browser origin always marks the session and CSRF cookies Secure and enables HSTS. `MMSMANAGER_COOKIE_SECURE=true` remains accepted; disabling or omitting it cannot weaken an HTTPS deployment. Terminate TLS at a maintained reverse proxy and configure its certificate and host firewall separately. Do not expose port 4174 directly or open a firewall as part of this preview.
 
-An example service unit is in [`mmsmanager.service.example`](./mmsmanager.service.example). Create a dedicated unprivileged OS account and state directory yourself, review the paths and systemd protections, then install the unit using your normal change process. The example does not create accounts, directories, DNS, certificates, firewall rules or game-port access.
+For remote nodes, pass WebSocket upgrades on `/api/v1/agent/runtime` **and** `/api/v1/agent/files`, including the authenticated agent negotiation headers. Do not log request bodies, authorization headers or registration keys. Follow the [node connectivity instructions](../apps/agent/README.md#install-on-a-trusted-node).
+
+For manual source deployments only, an example service unit is in [`mmsmanager.service.example`](./mmsmanager.service.example). Create a dedicated unprivileged OS account and state directory yourself, review the paths and systemd protections, then install the unit using your normal change process. The example does not create accounts, directories, DNS, certificates, firewall rules or game-port access.
 
 ## Operational configuration
 
@@ -35,4 +41,4 @@ The existing deployment environment variables remain authoritative for their est
 
 ## Boundaries
 
-The managed Minecraft game bind remains loopback by default. WebUI HTTPS and game-port reachability are separate settings. This preview does not configure public game access, install a systemd unit, change a firewall, deploy to a VPS, or add SSH, RCON or multiple-host support. Test import, first-run setup, login, CSRF, Member authorization, backups, and server lifecycle on an isolated deployment copy before any real host is considered.
+The managed Minecraft game bind remains loopback by default. WebUI HTTPS and game-port reachability are separate settings. The proxy guidance does not configure public game access, change a firewall, deploy to a VPS, or add SSH/RCON. For optional multi-host management see the [outbound agent and separate runtime units](../apps/agent/README.md). Test import, first-run setup, login, CSRF, Member authorization, backups, and server lifecycle on an isolated deployment copy before any real host is considered.

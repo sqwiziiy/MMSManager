@@ -4,3 +4,8 @@ packages:
 allowBuilds:
   better-sqlite3: true
   esbuild: true
+
+# archiver 8 targets Node 18. MMSManager requires >=22.14 and can use the
+# upstream Node 20+ readdir-glob release with fixed minimatch.
+overrides:
+  "archiver@8.0.0>readdir-glob": 4.0.0

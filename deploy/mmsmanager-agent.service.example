@@ -1,0 +1,37 @@
+[Unit]
+Description=MMSManager outbound node transport
+After=network-online.target
+Wants=network-online.target mmsmanager-agent-runtime.service
+
+[Service]
+Type=simple
+User=mmsmanager-agent
+Group=mmsmanager-agent
+WorkingDirectory=/opt/mmsmanager
+Environment=MMS_AGENT_PANEL=https://panel.example.com
+Environment=MMS_AGENT_EXTERNAL_SUPERVISOR=1
+Environment=MMS_AGENT_STATE_DIR=/var/lib/mmsmanager-agent
+Environment=MMS_AGENT_ENROLLMENT_FILE=/var/lib/mmsmanager-agent/enroll.json
+# Optional: an operator-managed, sanitized projection, never the main panel database.
+# Environment=MMS_AGENT_REGISTRY_DB=/var/lib/mms-inventory/registry.sqlite
+# Environment=MMS_AGENT_CA_FILE=/etc/mmsmanager-agent/ca.pem
+StateDirectory=mmsmanager-agent
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/node /opt/mmsmanager/apps/agent/dist/main.js
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,62 @@
+.remote-telemetry-facts,
+.remote-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: .75rem 1rem;
+}
+.remote-telemetry-heading,
+.remote-telemetry-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+.remote-telemetry-heading > strong {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  overflow-wrap: anywhere;
+}
+.remote-telemetry-host,
+.remote-process-telemetry {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+.node-card .remote-telemetry-host {
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+}
+.remote-telemetry-facts > div {
+  display: grid;
+  gap: .25rem;
+  align-content: start;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.remote-telemetry-facts small,
+.remote-telemetry-foot small {
+  color: var(--text-secondary);
+}
+.remote-telemetry-facts strong {
+  font-variant-numeric: tabular-nums;
+}
+.remote-telemetry-disks {
+  display: grid;
+  gap: .5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.remote-telemetry-disks li {
+  display: grid;
+  gap: .2rem;
+  font-size: .82rem;
+}
+.remote-telemetry-switcher {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .7rem;
+}

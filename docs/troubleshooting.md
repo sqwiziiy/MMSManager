@@ -1,0 +1,17 @@
+# Troubleshooting
+
+| Symptom | First check |
+| --- | --- |
+| Browser cannot reach the panel | For the [built local command](installation.md#build-and-run-locally), open `http://127.0.0.1:4174`; for `pnpm dev`, use port 5173. Look at terminal/service startup output; verify ports are unused. |
+| Installed panel service does not start | Use `systemctl status mmsmanager-panel.service` and `journalctl -u mmsmanager-panel.service -b` locally. Compare the Node version, artifact target and loopback port with [requirements](../deploy/panel/README.md#requirements); do not remove the state or share unredacted logs. |
+| Local Java or a server import is not visible | Check which host is running the game and which directories the unprivileged service can access. Use a supported system Java and a private copy under the managed/import root. Do not point the panel at a home directory, make an entire tree world-writable or relax the service protections. |
+| Upgrade is refused or fails | Stop games and background operations before stopping the service. Check the trusted package digest, free space and permissions. Preserve SQLite, WAL, rollback records and the offline snapshot. Follow [updates and recovery](updating.md); do not blindly restart old binaries against a new schema. |
+| Login or requests rejected after proxying | Use the configured exact origin, including scheme and port. Preserve Host/Origin and same-origin cookies; HTTPS for non-loopback hosts. Do not weaken CSRF or TLS. |
+| First setup requires a key | Read the file named in the API startup output locally as its service account. A fresh key is short-lived; there is no default password. Do not paste credentials into tickets or public logs. |
+| Node remains Offline or Incompatible | Check the node services, trusted panel CA/hostname, clocks, protocol and recent heartbeat. Both runtime and file WebSocket upgrades must traverse the proxy. The game may still be running. Do not start a second copy simply because a panel cannot see it. |
+| `REMOTE_FILES_OFFLINE` | The file channel is unavailable. Reconnect and request a fresh **read**. This can be normal during an outage. |
+| `FILE_OPERATION_UNCONFIRMED` or `SESSION_INTERRUPTED` | Transport did not establish the outcome. Inspect the original operation, receipts, game state and logs after reconnecting. A new read can show current state; do not replay a console command, restore or other mutation merely because the response was lost. |
+| A tab or tour step isn't available | Check the signed-in account's grants, registration state and node capabilities. An older or offline agent need not expose the same actions as a local managed game. |
+| Restore/recovery refused or startup blocked | Verify available space, mount identity, filesystem support and the service user's access; retain backups, staging and journals. Follow [world recovery](backup-recovery.md#interrupted-operations-and-operator-recovery). Never delete a journal to force a start. |
+
+For a packaged node, the [installer guide](../deploy/agent/README.md#install--enroll) explains `mms-agentctl status`, `doctor`, `logs` and `logs --runtime`; these are local operator commands. For Linux runtime diagnosis inspect the [bounded read-only sampler](../tools/runtime-diagnostics.py) (`python3 tools/runtime-diagnostics.py --help` from the checkout). Report version, provider, approximate time, non-secret operation ID and sanitized error code. Do not share real identities, setup tickets, private keys or game data.

@@ -54,6 +54,9 @@ const EVENT_TITLES: Record<string, string> = {
 }
 
 const AUDIT_TITLES: Record<string, string> = {
+  'history.storage-quota': 'Historical statistics storage is under quota pressure',
+  'history.retention-updated': 'Historical statistics retention changed',
+  'history.cleaned': 'Historical statistics cleanup completed',
   'bootstrap.completed': 'Administrator setup completed',
   'bootstrap.failed': 'Administrator setup attempt failed',
   'admin.recovered': 'Administrator recovery completed',

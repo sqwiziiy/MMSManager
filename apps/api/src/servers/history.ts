@@ -1,3 +1,4 @@
+import { activeHistory } from '../machine/history-v2.js'
 import { and, asc, avg, count, countDistinct, desc, eq, gte, inArray, isNotNull, isNull, lt, max, min, or, sql } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
 import { localServerResourceSamples, localServers, localServerSessions, localServerStructuredEvents } from '../db/schema.js'
@@ -88,7 +89,10 @@ export function startServerSession(db: AppDatabase, serverId: string, startedAt:
   const active = db.select({ id: localServerSessions.id }).from(localServerSessions)
     .where(and(eq(localServerSessions.serverId, serverId), isNull(localServerSessions.endedAt))).get()
   if (active) return active.id
-  db.insert(localServerSessions).values({ id, serverId, startedAt, endedAt: null, outcome: 'running', uptimeSeconds: null }).run()
+  db.transaction(tx => {
+    tx.insert(localServerSessions).values({ id, serverId, startedAt, endedAt: null, outcome: 'running', uptimeSeconds: null }).run()
+    activeHistory(db)?.event('local',serverId,Date.parse(startedAt),'server_started')
+  })
   return id
 }
 
@@ -97,7 +101,11 @@ export function finishServerSession(db: AppDatabase, serverId: string, endedAt: 
     .where(and(eq(localServerSessions.serverId, serverId), isNull(localServerSessions.endedAt))).get()
   if (!active) return
   const uptimeSeconds = Math.max(0, Math.floor((Date.parse(endedAt) - Date.parse(active.startedAt)) / 1000))
-  db.update(localServerSessions).set({ endedAt, outcome, uptimeSeconds }).where(eq(localServerSessions.id, active.id)).run()
+  db.transaction(tx => {
+    tx.update(localServerSessions).set({ endedAt, outcome, uptimeSeconds }).where(eq(localServerSessions.id, active.id)).run()
+    const history=activeHistory(db)
+    history?.event('local',serverId,Date.parse(endedAt),'server_'+outcome)
+  })
   const cutoff = new Date(Date.parse(endedAt) - SESSION_RETENTION_MS).toISOString()
   db.delete(localServerSessions).where(and(eq(localServerSessions.serverId, serverId), isNotNull(localServerSessions.endedAt), lt(localServerSessions.endedAt, cutoff))).run()
   const oldest = db.select({ endedAt: localServerSessions.endedAt }).from(localServerSessions)
@@ -124,7 +132,9 @@ export function recordServerResourceSample(db: AppDatabase, serverId: string, sa
     ...(values.uptimeSeconds == null ? {} : { uptimeSeconds: Math.max(0, Math.floor(values.uptimeSeconds)) }),
   }
   if (Object.keys(fields).length === 0) return
-  db.insert(localServerResourceSamples).values({
+  db.transaction(tx=>{
+    activeHistory(db)?.localServer(serverId, Date.parse(sampledAt), values)
+    tx.insert(localServerResourceSamples).values({
     serverId, minuteStart, sampledAt,
     cpuPercent: fields.cpuPercent ?? null,
     memoryRssBytes: fields.memoryRssBytes ?? null,
@@ -134,7 +144,8 @@ export function recordServerResourceSample(db: AppDatabase, serverId: string, sa
   }).onConflictDoUpdate({
     target: [localServerResourceSamples.serverId, localServerResourceSamples.minuteStart],
     set: { sampledAt, ...fields },
-  }).run()
+    }).run()
+  })
   const cutoff = new Date(now() - RESOURCE_SAMPLE_RETENTION_MS).toISOString()
   db.delete(localServerResourceSamples).where(and(eq(localServerResourceSamples.serverId, serverId), lt(localServerResourceSamples.minuteStart, cutoff))).run()
   const oldest = db.select({ id: localServerResourceSamples.id }).from(localServerResourceSamples)

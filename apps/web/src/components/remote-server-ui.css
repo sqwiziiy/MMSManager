@@ -1,0 +1,10 @@
+.remote-server-section .local-server-card-header { min-width: 0; }
+.remote-server-section .local-server-card-header > div, .remote-detail .local-detail-facts > div { min-width: 0; overflow-wrap: anywhere; }
+.remote-receipt { display: grid; gap: .3rem; padding: .65rem .85rem; border: 1px solid var(--line); border-radius: .6rem; overflow-wrap: anywhere; }
+.remote-detail .remote-actions, .remote-detail .remote-console-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .6rem; }
+.remote-detail .remote-console-form .field { flex: 1 1 14rem; min-width: 0; }
+.remote-detail .remote-console-form { margin-top: .75rem; }
+.remote-detail .remote-console-output { max-height: 28rem; overflow: auto; }
+.remote-detail .remote-console-output .console-line { overflow-wrap: anywhere; white-space: pre-wrap; }
+.remote-import-dialog form { display: grid; gap: .75rem; }
+.remote-import-dialog select, .remote-install-target select { max-width: 100%; }

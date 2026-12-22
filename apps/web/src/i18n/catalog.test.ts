@@ -1,13 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { englishCatalog, isCatalogText, isLocalizedText, pluralCount, russianCatalog, supplementalPhrasePairs, translateText } from './catalog'
+import { englishCatalog, isCatalogText, isLocalizedText, russianCatalog, supplementalPhrasePairs, translateText } from './catalog-ru'
+import { pluralCount } from './catalog'
 
 describe('English and Russian interface catalog', () => {
   it('keeps matching keys and translates accessible interface messages', () => {
     expect(Object.keys(russianCatalog)).toEqual(Object.keys(englishCatalog))
     expect(translateText('  Dashboard\n', 'ru')).toBe('  Обзор\n')
     expect(translateText('Dashboard', 'en')).toBe('Dashboard')
+    expect(translateText('Observed', 'ru')).toBe('Данные есть')
     expect(translateText('my-world/seed_123', 'ru')).toBe('my-world/seed_123')
     expect(isCatalogText('Language & appearance')).toBe(true)
+  })
+
+  it('localizes trash actions, durable states and storage warnings without translating world folders',()=>{
+    for (const phrase of ['World trash','Move to trash','Restore world','Delete permanently','Retry recovery','Finalizing move','Finalizing restore',
+      'A world already exists at the requested location. No files were overwritten.','The world was restored. Private copy cleanup is pending. Server start is blocked; retry recovery.']) {
+      expect(translateText(phrase,'ru')).not.toBe(phrase)
+      expect(translateText(phrase,'en')).toBe(phrase)
+    }
+    expect(translateText('world-extra','ru')).toBe('world-extra')
   })
 
   it('uses locale plural rules and number formatting', () => {

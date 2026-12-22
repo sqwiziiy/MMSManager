@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
+import { Readable } from 'node:stream'
 import process from 'node:process'
 import { eq } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
@@ -228,6 +229,17 @@ describe('authenticated local API', () => {
     return { cookieHeader, csrfToken, headers: { ...requestHeaders, cookie: cookieHeader, 'x-mms-csrf': csrfToken, 'content-type': 'application/json' } }
   }
 
+  it('returns a client error for an empty JSON transfer cancellation', async () => {
+    const admin = await bootstrapAdmin()
+    const response = await app.inject({
+      method: 'DELETE', url: `/api/v1/admin/nodes/${randomUUID()}/servers/${randomUUID()}/transfers/${randomUUID()}`,
+      headers: { ...requestHeaders, cookie: admin.cookieHeader, 'x-mms-csrf': admin.csrfToken, 'content-type': 'application/json' },
+      payload: '',
+    })
+    expect(response.statusCode).toBe(400)
+    expect(response.json()).toEqual({ error: { code: 'BAD_REQUEST', message: 'The request payload is invalid.' } })
+  })
+
   it('restricts temporary-password sessions until a changed password establishes a new session', async () => {
     const owner = await bootstrapAdmin()
     const ownerToken = /mmsmanager_session=([^;]+)/.exec(owner.cookieHeader)?.[1]
@@ -313,6 +325,65 @@ describe('authenticated local API', () => {
     expect((await app.inject({ method: 'GET', url: '/api/v1/auth/me', headers: { ...requestHeaders, cookie: adminHeader } })).statusCode).toBe(401)
   })
 
+  it('keeps node administration behind session, member and CSRF gates and local HTTP disabled for agents', async () => {
+    const path = '/api/v1/admin/nodes'
+    const admin = await bootstrapAdmin()
+    const headers = { ...requestHeaders, cookie: admin.cookieHeader, 'content-type': 'application/json' }
+    expect((await app.inject({ method:'GET', url:path, headers:requestHeaders })).statusCode).toBe(401)
+    expect((await app.inject({ method:'GET', url:path, headers })).json()).toEqual({nodes:[]})
+    const missingCsrf = await app.inject({ method:'POST', url:path, headers, payload:{name:'Node'} })
+    expect(missingCsrf.statusCode).toBe(403)
+    expect(missingCsrf.json().error.code).toBe('CSRF_REJECTED')
+    const noHttps = await app.inject({ method:'POST', url:path, headers:{...headers,'x-mms-csrf':admin.csrfToken}, payload:{name:'Node'} })
+    expect(noHttps.statusCode).toBe(409)
+    expect(noHttps.json().error.code).toBe('AGENT_HTTPS_REQUIRED')
+    const principal = auth.authenticate(admin.cookieHeader.match(/mmsmanager_session=([^;]+)/)?.[1] ?? '')!
+    const password = 'synthetic ordinary member 8R!c2Vn4'
+    await auth.createUser(principal,{username:'node-reader',displayName:'Member',password,role:'member'})
+    const member = await signInCreatedAccount('node-reader',password)
+    expect((await app.inject({method:'GET',url:path,headers:member.headers})).statusCode).toBe(403)
+    expect((await app.inject({method:'POST',url:path,headers:member.headers,payload:{name:'Node'}})).statusCode).toBe(403)
+    const release = await app.inject({method:'GET',url:path+'/agent-release',headers})
+    expect(release.statusCode).toBe(200)
+    expect(release.headers['cache-control']).toBe('private, no-store')
+    expect(release.json()).toMatchObject({panel:null, state:'unconfigured', release:null})
+    const id=randomUUID()
+    const statistics = path + '/telemetry'
+    for (const url of [path+'/agent-release', statistics, path+'/'+id+'/telemetry/history?date=2026-12-18', path+'/'+id+'/telemetry/calendar?month=2026-12']) {
+      expect((await app.inject({method:'GET',url,headers:requestHeaders})).statusCode, url).toBe(401)
+    }
+    expect((await app.inject({method:'GET',url:path+'/agent-release',headers:member.headers})).statusCode).toBe(403)
+    const scopedTelemetry = await app.inject({method:'GET',url:statistics,headers:member.headers})
+    expect(scopedTelemetry.statusCode).toBe(200)
+    expect(scopedTelemetry.json()).toEqual({nodes:[]})
+    for (const url of [path+'/'+id+'/telemetry/history?date=2026-12-18', path+'/'+id+'/telemetry/calendar?month=2026-12']) {
+      const hidden = await app.inject({method:'GET',url,headers:member.headers})
+      expect(hidden.statusCode, url).toBe(404)
+      expect(hidden.json().error.code).toBe('SERVER_NOT_FOUND')
+    }
+    // Remote file grants never inherit local Member capability grants. Even a
+    // valid admin cannot publish a file or JAR without a fresh CSRF check.
+    const files = `${path}/${id}/servers/${randomUUID()}`
+    for (const suffix of ['/files', '/files/read?path=notes.txt', '/files/download?path=data.bin', '/properties', '/mods', '/transfers/'+id]) {
+      expect((await app.inject({ method:'GET',url:files+suffix,headers:requestHeaders })).statusCode).toBe(401)
+      const hidden = await app.inject({ method:'GET',url:files+suffix,headers:member.headers })
+      expect(hidden.statusCode, suffix).toBe(404)
+      expect(hidden.json().error.code).toBe('REMOTE_SERVER_NOT_FOUND')
+    }
+    for (const suffix of ['/files/create','/files/copy','/transfers','/transfers/'+id+'/finish','/transfers/'+id+'/install']) {
+      const url=files+suffix
+      const hidden = await app.inject({method:'POST',url,headers:member.headers,payload:{}})
+      expect(hidden.statusCode, suffix).toBe(404)
+      expect(hidden.json().error.code).toBe('REMOTE_SERVER_NOT_FOUND')
+      expect((await app.inject({method:'POST',url,headers,payload:{}})).json().error.code).toBe('CSRF_REJECTED')
+    }
+    expect((await app.inject({method:'GET',url:files+'/files',headers})).json().error.code).toBe('REMOTE_FILES_OFFLINE')
+    expect((await app.inject({method:'GET',url:path+'/telemetry',headers})).json()).toEqual({nodes:[]})
+    const wire = await app.inject({method:'POST',url:'/api/v1/agent/challenge',headers:{...requestHeaders,'content-type':'application/json'},payload:{nodeId:randomUUID()}})
+    expect(wire.statusCode).toBe(403)
+    expect(wire.json().error.code).toBe('AGENT_TRANSPORT_REJECTED')
+  })
+
   it('applies server grants to reads, mutations, aggregates, and active-session revocation', async () => {
     const admin = await bootstrapAdmin()
     const adminHeaders = { ...requestHeaders, cookie: admin.cookieHeader, 'x-mms-csrf': admin.csrfToken, 'content-type': 'application/json' }
@@ -350,11 +421,30 @@ describe('authenticated local API', () => {
       userId: member.id, permissions: expect.objectContaining({ viewServer: false }),
     }))
     expect((await app.inject({ method: 'PUT', url: route, headers: { ...requestHeaders, cookie: admin.cookieHeader, 'content-type': 'application/json' }, payload: { userId: member.id, permissions: scoped() } })).statusCode).toBe(403)
+    const describe = (id: string, headers = memberHeaders) => app.inject({ method: 'GET', url: `/api/v1/servers/${id}/provider`, headers })
+    expect((await describe(serverId)).statusCode).toBe(404)
+    expect((await app.inject({ method: 'GET', url: `/api/v1/servers/${serverId}/provider`, headers: requestHeaders })).statusCode).toBe(401)
     const first = await saveGrant(scoped())
     expect(first.statusCode, first.body).toBe(200)
     expect((await app.inject({ method: 'GET', url: '/api/v1/servers', headers: { ...requestHeaders, cookie: memberCookie } })).json().servers).toMatchObject([{ id: serverId }])
+    const descriptor = await describe(serverId)
+    expect(descriptor.statusCode).toBe(200)
+    expect(descriptor.json().provider).toMatchObject({ id: 'local', capabilities: expect.arrayContaining(['worldTrash', 'files', 'mods', 'lifecycle', 'backups']) })
+    expect((await describe(hiddenId)).statusCode).toBe(404)
+    const missingWorld = await app.inject({ method: 'GET', url: `/api/v1/admin/servers/${randomUUID()}/worlds/trash`, headers: adminHeaders })
+    expect(missingWorld.statusCode).toBe(409)
+    expect(missingWorld.json().error.code).toBe('WORLD_NOT_STOPPED')
     expect((await app.inject({ method: 'GET', url: `/api/v1/servers/${serverId}/console`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(403)
     expect((await app.inject({ method: 'GET', url: `/api/v1/servers/${hiddenId}/access`, headers: { ...requestHeaders, cookie: memberCookie } })).statusCode).toBe(404)
+
+    const missingId = randomUUID()
+    const invalidRename = await app.inject({ method: 'POST', url: `/api/v1/admin/servers/${missingId}/worlds/rename`, headers: adminHeaders,
+      payload: { source: 'world-extra', destination: 'world-other', confirmation: 'wrong' } })
+    expect(invalidRename.statusCode).toBe(409)
+    expect(invalidRename.json().error.code).toBe('WORLD_CONFIRMATION_REQUIRED')
+    const invalidDelete = await app.inject({ method: 'POST', url: `/api/v1/admin/servers/${missingId}/backups/${randomUUID()}/delete`, headers: adminHeaders, payload: { confirmation: 'wrong' } })
+    expect(invalidDelete.statusCode).toBe(409)
+    expect(invalidDelete.json().error.code).toBe('BACKUP_DELETE_CONFIRMATION_FAILED')
 
     const readOnly = await saveGrant(scoped({ viewLogs: true, viewPlayers: true, viewFiles: true, viewSettings: true, viewBackups: true }))
     expect(readOnly.statusCode).toBe(200)
@@ -443,13 +533,13 @@ describe('authenticated local API', () => {
     expect(missingApi.body).not.toContain('fixture app')
   })
 
-  it('keeps HTTPS deployment checks exact and ignores forwarded-host spoofing', async () => {
+  it.each([true, false])('keeps HTTPS cookies secure and origin checks exact irrespective of the optional cookie flag (%s)', async (secureCookies) => {
     await bootstrapAdmin()
     const origin = 'https://panel.example.test'
     const productionApp = await createApiApp({
       db: opened.db, collector, timeZone: 'Europe/Paris', auth, avatars, servers, javaRuntimes,
       monitoringConfig, staticWebDirectory: join(dataDirectory, 'web-dist'), webOrigin: origin,
-      apiPort: 4174, secureCookies: true, now: () => Date.parse('2026-11-23T12:00:00.000Z'),
+      apiPort: 4174, secureCookies, now: () => Date.parse('2026-11-23T12:00:00.000Z'),
     })
     try {
       const login = await productionApp.inject({
@@ -751,7 +841,7 @@ describe('authenticated local API', () => {
       payload: { path: serverDirectory, name: 'Legacy Preview', minMemoryMb: 1024, maxMemoryMb: 4096 },
     })
     expect(registered.statusCode).toBe(201)
-    expect(registered.json().server).toMatchObject({ name: 'Legacy Preview', source: 'imported', managed: false })
+    expect(registered.json().server).toMatchObject({ name: 'Legacy Preview', providerId: 'local', source: 'imported', managed: false })
     const inventory = await app.inject({ method: 'GET', url: '/api/v1/admin/servers', headers: adminHeaders })
     expect(inventory.statusCode).toBe(200)
     expect(inventory.json().servers).toHaveLength(1)
@@ -888,6 +978,56 @@ describe('authenticated local API', () => {
     expect(JSON.parse(events[0]!.detail)).toMatchObject({ fileName, sha256 })
     expect(JSON.parse(events[3]!.detail)).toMatchObject({ fileName, sha256 })
   })
+
+  it('reviews and commits exactly one JAR in the new endpoints with administrator and CSRF checks', async () => {
+    const admin = await bootstrapAdmin()
+    const administrator = auth.authenticate(/mmsmanager_session=([^;]+)/.exec(admin.cookieHeader)?.[1] ?? '')!
+    const password = 'synthetic ordinary route credential 7!'
+    const member = await auth.createUser(administrator, { username: 'jar-member', displayName: 'Jar Member', password, role: 'member' })
+    const memberAuth = await signInCreatedAccount(member.username, password)
+    const serverId = randomUUID()
+    const directory = join(dataDirectory, 'servers', 'jar-upload-route-fixture')
+    await mkdir(join(directory, 'mods'), { recursive: true })
+    const at = new Date().toISOString()
+    await opened.db.insert(localServers).values({
+      id: serverId, name: 'JAR upload route fixture', directory, source: 'created', software: 'fabric', version: '1.20.1',
+      jarName: 'server.jar', javaPath: null, javaMajor: null, minMemoryMb: 512, maxMemoryMb: 1024,
+      port: null, eula: 'accepted', managed: true, worldFolders: '[]', createdAt: at, updatedAt: at,
+    }).run()
+    const name = 'upload+fixture.JAR'
+    const bytes = storedZip([{ path: 'fabric.mod.json', bytes: Buffer.from(JSON.stringify({ id: 'checked_jar', name: 'Checked JAR', version: '1' })) }])
+    const boundary = 'mmsmanager-reviewed-fixture'
+    const base = `/api/v1/admin/servers/${serverId}/mods`
+    const part = (fileName: string) => Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: application/java-archive\r\n\r\n`)
+    const end = Buffer.from(`\r\n--${boundary}--\r\n`)
+    const one = Buffer.concat([part(name), bytes, end])
+    const contentType = { 'content-type': `multipart/form-data; boundary=${boundary}` }
+    const adminHeaders = { ...requestHeaders, ...contentType, cookie: admin.cookieHeader, 'x-mms-csrf': admin.csrfToken }
+    const upload = (phase: string, headers = adminHeaders, payload: Buffer | Readable = one) => app.inject({ method: 'POST', url: `${base}/${phase}`, headers, payload })
+    expect((await upload('preview', { ...adminHeaders, 'x-mms-csrf': '' })).statusCode).toBe(403)
+    expect((await upload('preview', { ...memberAuth.headers, ...contentType })).statusCode).toBe(403)
+    const invalidName = await upload('preview', adminHeaders, Buffer.concat([part('nested/path.jar'), bytes, end]))
+    expect(invalidName.json()).toMatchObject({ error: { code: 'INVALID_FILENAME' } })
+    const review = await upload('preview')
+    expect(review.statusCode, review.body).toBe(200)
+    expect(review.json()).toMatchObject({ token: expect.stringMatching(/^[a-f0-9]{64}$/), conflict: null, modId: 'checked_jar', modIdConflicts: [] })
+    expect(await readdir(join(directory, 'mods'))).toEqual([])
+    const commit = `install?decision=add&token=${review.json().token as string}`
+    expect((await upload(commit, { ...memberAuth.headers, ...contentType })).statusCode).toBe(403)
+    const multiple = Buffer.concat([part(name), bytes, Buffer.from('\r\n'), part('second.jar'), bytes, end])
+    const rejected = await upload(commit, adminHeaders, multiple)
+    expect(rejected.statusCode, rejected.body).toBeGreaterThanOrEqual(400)
+    expect(await readdir(join(directory, 'mods'))).toEqual([])
+    const result = await upload(commit)
+    expect(result.statusCode, result.body).toBe(201)
+    expect(result.json()).toEqual({ installed: true, restartRequired: false })
+    expect(await readFile(join(directory, 'mods', name))).toEqual(bytes)
+    const chunk = Buffer.alloc(1024 * 1024)
+    const oversized = Readable.from([part('much-too-big.jar'), ...Array<Buffer>(129).fill(chunk), end])
+    const overLimit = await upload('preview', adminHeaders, oversized)
+    expect(overLimit.statusCode, overLimit.body).toBe(413)
+    expect(await readdir(join(directory, 'mods'))).toEqual([name])
+  }, 20_000)
 
   it('enforces administrator and CSRF checks for lifecycle controls and managed properties', async () => {
     const admin = await bootstrapAdmin()
@@ -1321,6 +1461,16 @@ describe('authenticated local API', () => {
     const adminSecurityId = adminNotificationsResponse.json().items.find((item: { event: { title: string } }) => item.event.title === 'Sign-in attempt failed').eventId
     const deniedRead = await app.inject({ method: 'PATCH', url: `/api/v1/notifications/${encodeURIComponent(adminSecurityId)}/read`, headers: { ...requestHeaders, cookie: memberCookieHeader, 'x-mms-csrf': memberCsrf, 'content-type': 'application/json' }, payload: {} })
     expect(deniedRead.statusCode).toBe(404)
+    const readAllUrl = '/api/v1/notifications/read-all'
+    expect((await app.inject({ method: 'PATCH', url: readAllUrl, headers: requestHeaders, payload: {} })).statusCode).toBe(401)
+    const cookieHeaders = { ...requestHeaders, cookie: memberCookieHeader, 'content-type': 'application/json' }
+    expect((await app.inject({ method: 'PATCH', url: readAllUrl, headers: cookieHeaders, payload: {} })).statusCode).toBe(403)
+    const bulkRead = await app.inject({ method: 'PATCH', url: readAllUrl, headers: { ...cookieHeaders, 'x-mms-csrf': memberCsrf }, payload: {} })
+    expect(bulkRead.statusCode).toBe(200)
+    expect(bulkRead.json().unreadCount).toBe(0)
+    expect(JSON.stringify(bulkRead.json())).not.toContain(adminSecurityId)
+    expect((await app.inject({ method: 'GET', url: '/api/v1/notifications', headers: adminHeaders })).json().unreadCount).toBe(adminNotificationsResponse.json().unreadCount)
+
     const memberMutation = await app.inject({ method: 'POST', url: '/api/v1/admin/templates', headers: { ...requestHeaders, cookie: memberCookieHeader, 'x-mms-csrf': memberCsrf, 'content-type': 'application/json' }, payload: {
       name: 'Unauthorized copy', software: 'vanilla', version: '1.21.4', minMemoryMb: 1024, maxMemoryMb: 2048,
     } })
@@ -1341,7 +1491,7 @@ describe('authenticated local API', () => {
       "  const lines = pending.split('\\n')",
       "  pending = lines.pop() ?? ''",
       "  for (const line of lines) {",
-      "    if (line === 'list') console.log('There are 2 of a max of 20 players online: Alex_123, MiraWoods')",
+      "    if (line === 'list') console.log('[09:15:56 INFO]: There are 2 of a max of 20 players online: Alex_123, MiraWoods')",
       "    else if (line === 'stop') { console.log('Stopping server'); setTimeout(() => process.exit(0), 20) }",
       "    else if (line.startsWith('say ')) console.log('[Server] ' + line.slice(4))",
       "  }",

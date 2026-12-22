@@ -1,3 +1,5 @@
+import { explicitState, projectLegacy, bumpDelegation } from './delegation.js'
+import { NodeError } from '../nodes/store.js'
 import { and, eq, isNull } from 'drizzle-orm'
 import { serverAccessPermissionsSchema, serverAccessUpdateSchema, type ServerAccessPermissions } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
@@ -34,7 +36,8 @@ export class ServerAccessService {
     const row = this.db.select().from(serverAccessGrants).where(and(
       eq(serverAccessGrants.serverId, serverId), eq(serverAccessGrants.userId, userId),
     )).get()
-    return permissionsFromRow(row)
+    const state=explicitState(this.db,'local',serverId,userId)
+    return state?projectLegacy(permissionsFromRow(row),state):permissionsFromRow(row)
   }
 
   authorize(principal: SessionPrincipal, serverId: string, capability: ServerCapability): ServerAccessDecision {
@@ -52,17 +55,8 @@ export class ServerAccessService {
   serverIds(principal: SessionPrincipal, capability: ServerCapability): string[] {
     const account = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, principal.userId)).get()
     if (!account?.enabled) return []
-    if (account.role !== 'administrator' && (capability === 'manageFiles' || capability === 'manageMods')) return []
-    if (account.role === 'administrator') {
-      return this.db.select({ id: localServers.id }).from(localServers).where(isNull(localServers.removedAt)).all().map((row) => row.id)
-    }
-    const rows = this.db.select({ serverId: serverAccessGrants.serverId }).from(serverAccessGrants)
-      .innerJoin(users, eq(users.id, serverAccessGrants.userId)).where(and(
-        eq(serverAccessGrants.userId, principal.userId), eq(users.enabled, true), eq(users.role, 'member'),
-        eq(serverAccessGrants.viewServer, true), eq(serverAccessGrants[capability], true),
-      )).all()
-    const activeIds = new Set(this.db.select({ id: localServers.id }).from(localServers).where(isNull(localServers.removedAt)).all().map((row) => row.id))
-    return rows.map((row) => row.serverId).filter((serverId) => activeIds.has(serverId))
+    const candidates=this.db.select({id:localServers.id}).from(localServers).where(isNull(localServers.removedAt)).all()
+    return candidates.filter(({id})=>{if(account.role==='administrator')return true;const p=this.permissions(id,principal.userId);return p.viewServer&&p[capability]}).map(v=>v.id)
   }
 
   listForAdmin(serverId: string) {
@@ -72,15 +66,17 @@ export class ServerAccessService {
     const usersInWorkspace = this.db.select({
       userId: users.id, username: users.username, displayName: users.displayName, role: users.role, enabled: users.enabled,
     }).from(users).orderBy(users.usernameKey).limit(500).all()
+    /* Grant summaries always reflect the effective V2 row when present. */
     const grants = new Map(this.db.select().from(serverAccessGrants).where(eq(serverAccessGrants.serverId, serverId)).all()
       .map((row) => [row.userId, row]))
     return usersInWorkspace.map((user) => ({
       ...user,
-      permissions: user.role === 'administrator' ? fullPermissions() : permissionsFromRow(grants.get(user.userId)),
+      permissions: user.role === 'administrator' ? fullPermissions() : (explicitState(this.db,'local',serverId,user.userId)?this.permissions(serverId,user.userId):permissionsFromRow(grants.get(user.userId))),
     }))
   }
 
   update(principal: SessionPrincipal, serverId: string, userId: string, input: ServerAccessPermissions): void {
+    if(explicitState(this.db,'local',serverId,userId))throw new NodeError(409,'DELEGATION_EDITOR_REQUIRED')
     const permissions = serverAccessUpdateSchema.parse({ userId, permissions: input }).permissions
     const at = new Date(this.now()).toISOString()
     this.db.transaction((tx) => {
@@ -94,6 +90,7 @@ export class ServerAccessService {
       const previous = permissionsFromRow(oldRow)
       const changed = permissionFields.filter((field) => previous[field] !== permissions[field])
       if (changed.length === 0) return
+      bumpDelegation(this.db,'local',serverId)
       tx.insert(serverAccessGrants).values({
         serverId, userId, ...permissions, createdAt: oldRow?.createdAt ?? at, updatedAt: at, updatedBy: principal.userId,
       }).onConflictDoUpdate({

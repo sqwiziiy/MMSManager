@@ -1,15 +1,17 @@
+import { explicitState } from '../auth/delegation.js'
+import {memberTextPath} from '@mmsmanager/shared/file-link'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { createRequire } from 'node:module'
-import { chmod, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises'
+import { constants, type Dirent } from 'node:fs'
+import { readFile, realpath } from 'node:fs/promises'
+import { remoteFileScope, chmod, link, lstat, mkdir, open, opendir, rename, rm, rmdir, unlink } from './scoped-filesystem.js'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
-import type { Archiver, ArchiverOptions } from 'archiver'
+import { ZipArchive } from 'archiver'
 import { desc, eq, isNull, and, sql } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
 import { localServerAutomationJobs, localServerEvents, localServerFileRecoveries, localServerFileTrash, localServerRuntime, localServers, serverInstallOperations, users } from '../db/schema.js'
 import { ServerAccessService } from '../auth/server-access.js'
-import { decideScopedFileAccess, ServerFileAccessService, type FileAccessContext } from '../auth/file-access.js'
+import { fileOperationId, decideScopedFileAccess, ServerFileAccessService, type FileAccessContext } from '../auth/file-access.js'
 import { classifyFilePath, decideFileOperation, type FileActor, type FileOperation } from './file-policy.js'
 import type { ServerFileEntry, ServerFileList, ServerFileRead, ServerFileRecovery, ServerFileTrash } from '@mmsmanager/shared'
 import type { ServerRegistry } from './registry.js'
@@ -17,9 +19,6 @@ import type { ServerProcessManager } from './processes.js'
 import { longestMountForPath, parseLinuxMountInfo } from '../machine/storage-volumes.js'
 import { FILE_LIMIT_HARD_CAPS, type FileLimits } from '@mmsmanager/shared'
 import { FileLimitsService } from './file-limits.js'
-
-const require = createRequire(import.meta.url)
-const createArchive = require('archiver') as (format: 'zip', options: ArchiverOptions) => Archiver
 
 export const MAX_SERVER_FILE_UPLOAD_BYTES = 64 * 1024 * 1024
 export const MAX_SERVER_FILE_UPLOAD_BATCH_BYTES = 256 * 1024 * 1024
@@ -42,6 +41,17 @@ export type ServerFileUploadPart = { relativePath: string; stream: AsyncIterable
 
 export class ServerFilesError extends Error {
   constructor(readonly code: string, message: string) { super(message) }
+}
+
+// Scan every sibling before admitting names: a truncated list cannot prove that
+// an unseen name does not collide. Bound work before materializing any complete directory.
+export async function* boundedFileEntries(path: string, maximum = 20_000): AsyncGenerator<Dirent> {
+  const directory = await opendir(path)
+  let visited = 0
+  for await (const entry of directory) {
+    if (++visited > maximum) throw new ServerFilesError('FILE_TREE_LIMIT', 'This directory exceeds the file manager scan limit.')
+    yield entry
+  }
 }
 
 function fsError(error: unknown): error is NodeJS.ErrnoException { return error instanceof Error && 'code' in error }
@@ -109,7 +119,7 @@ type SafeFile = { absolute: string; stat: Awaited<ReturnType<typeof lstat>>; byt
 type ServerExportEntry = { relativePath: string; absolutePath: string; stat: Awaited<ReturnType<typeof lstat>>; directory: boolean }
 
 export type ServerExportStream = {
-  stream: Archiver
+  stream: ZipArchive
   fileName: string
   cancel: () => void
 }
@@ -141,16 +151,18 @@ export class ServerFileService {
     const limits = this.limits.get()
     this.check(serverId, parts, 'list', actorUserId)
     const directory = await this.resolveExisting(root, parts, 'directory')
-    const handles = await readdir(directory.absolute, { withFileTypes: true })
+    const handles: Dirent[] = []
+    for await (const item of boundedFileEntries(directory.absolute)) handles.push(item)
     const nameCounts = new Map<string, number>()
     for (const entry of handles) nameCounts.set(portableName(entry.name), (nameCounts.get(portableName(entry.name)) ?? 0) + 1)
+    let policyTruncated = false
     const visible = handles.filter((entry) => {
       try {
         if (nameCounts.get(portableName(entry.name)) !== 1) return false
         const child = safeParts([...parts, entry.name].join('/'))
         return decideScopedFileAccess(context, child, 'list').allowed
           && (entry.isDirectory() || actor === 'administrator' || decideScopedFileAccess(context, child, 'read').allowed || decideScopedFileAccess(context, child, 'download').allowed)
-      } catch { return false }
+      } catch (e) { if ((e as NodeJS.ErrnoException).code==='FILE_TREE_LIMIT') policyTruncated=true; return false }
     })
     const items: ServerFileEntry[] = []
     const entryStats = new Map<string, Awaited<ReturnType<typeof lstat>>>()
@@ -161,7 +173,7 @@ export class ServerFileService {
       if (items.length >= MAX_DIRECTORY_ENTRIES) break
       let stat: Awaited<ReturnType<typeof lstat>>
       try { stat = await lstat(join(directory.absolute, entry.name)) } catch { continue }
-      if (actor === 'member' && (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())
+      if ((actor === 'member' || remoteFileScope()) && (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())
         || (stat.isFile() && stat.nlink !== 1) || stat.dev !== directory.stat.dev
         || longestMountForPath(join(directory.absolute, entry.name), mounts)?.mountPoint !== rootMount.mountPoint)) continue
       if (actor === 'member' && stat.isFile() && !await this.memberFileSafe(join(directory.absolute, entry.name), stat, entry.name)) continue
@@ -199,7 +211,7 @@ export class ServerFileService {
     }).map((entry) => ({ ...entry, ...entryState(entry.path.split('/'), entryStats.get(entry.path)!, entry.kind === 'folder', context, currentLimits) }))
     const create = decideScopedFileAccess(context, [...parts, 'new-item'], 'create')
     const upload = decideScopedFileAccess(context, [...parts, 'new-item'], 'upload')
-    return { serverId, path: parts.join('/'), breadcrumbs, entries: filtered, truncated: visible.length > MAX_DIRECTORY_ENTRIES,
+    return { serverId, path: parts.join('/'), breadcrumbs, entries: filtered, truncated: policyTruncated || visible.length > MAX_DIRECTORY_ENTRIES,
       trashCount: context.actor === 'administrator' ? trashCount : 0, canCreate: create.allowed, canUpload: upload.allowed, mutationReason: create.reason ?? upload.reason, limits: currentLimits }
   }
 
@@ -342,77 +354,115 @@ export class ServerFileService {
       const entries: ServerExportEntry[] = []
       let totalBytes = 0
       let excludedEntries = 0
+      let visited = 0
       const rootStat = await lstat(root)
 
-      const scan = async (directory: string, prefix: string, depth: number): Promise<void> => {
-        if (depth > MAX_SERVER_EXPORT_DEPTH) throw new ServerFilesError('SERVER_EXPORT_LIMIT', 'The server folder exceeds the maximum archive depth.')
-        const children = await readdir(directory, { withFileTypes: true })
-        for (const child of children) {
-          const relativePath = prefix ? `${prefix}/${child.name}` : child.name
-          let parts: string[]
-          try { parts = safeParts(relativePath) } catch (error) {
-            if (error instanceof ServerFilesError && error.code === 'FILE_PATH_PROTECTED') { excludedEntries += 1; continue }
-            throw new ServerFilesError('SERVER_EXPORT_UNSAFE_PATH', 'A server folder item has a path that cannot be safely archived.')
+      const worlds = this.worldFolders(serverId)
+      // openat-style traversal via Linux procfs: names come from a pinned verified
+      // directory, and the next directory is opened relative to the same descriptor.
+      const scan = async (directory: string, openPath: string, prefix: string, depth: number, expected: ServerExportEntry['stat']): Promise<void> => {
+        const handle = await open(openPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        try {
+          const pinned = '/proc/self/fd/' + handle.fd
+          const verify = async () => {
+            const st = await handle.stat()
+            if (!st.isDirectory() || st.dev !== expected.dev || st.ino !== expected.ino || st.ctimeMs !== expected.ctimeMs)
+              throw new ServerFilesError('SERVER_EXPORT_CHANGED', 'The server folder changed during the scan.')
           }
-          if (!decideFileOperation(parts, 'read', 'administrator', this.worldFolders(serverId)).allowed) { excludedEntries += 1; continue }
-          const absolutePath = join(directory, child.name)
-          const stat = await lstat(absolutePath).catch(() => null)
-          if (!stat) throw new ServerFilesError('SERVER_EXPORT_CHANGED', 'The server folder changed while its archive was being prepared.')
-          const mount = longestMountForPath(absolutePath, mounts)
-          if (!mount || mount.mountPoint !== rootMount.mountPoint || stat.dev !== rootStat.dev || stat.isSymbolicLink()) { excludedEntries += 1; continue }
-          const isDirectory = stat.isDirectory()
-          const isRegularFile = stat.isFile() && stat.nlink === 1
-          if (!isDirectory && !isRegularFile) { excludedEntries += 1; continue }
-          if (entries.length >= MAX_SERVER_EXPORT_ENTRIES) throw new ServerFilesError('SERVER_EXPORT_LIMIT', 'The server folder contains too many archive entries.')
-          entries.push({ relativePath: parts.join('/'), absolutePath, stat, directory: isDirectory })
-          if (isRegularFile) {
-            totalBytes += stat.size
-            if (!Number.isSafeInteger(totalBytes) || totalBytes > MAX_SERVER_EXPORT_BYTES) throw new ServerFilesError('SERVER_EXPORT_TOO_LARGE', 'The server folder exceeds the 256 GiB archive limit.')
-          } else {
-            if (depth >= MAX_SERVER_EXPORT_DEPTH) {
-              const grandchildren = await readdir(absolutePath)
-              if (grandchildren.length) throw new ServerFilesError('SERVER_EXPORT_LIMIT', 'The server folder exceeds the maximum archive depth.')
-            } else await scan(absolutePath, parts.join('/'), depth + 1)
+          await verify()
+          const children = await opendir(pinned)
+          for await (const child of children) {
+            if (depth > MAX_SERVER_EXPORT_DEPTH) throw new ServerFilesError('SERVER_EXPORT_LIMIT', 'The server folder exceeds the maximum archive depth.')
+            if (++visited > MAX_SERVER_EXPORT_ENTRIES) throw new ServerFilesError('SERVER_EXPORT_LIMIT', 'The server folder exceeds the archive traversal limit.')
+            const relativePath = prefix ? `${prefix}/${child.name}` : child.name
+            let parts: string[]
+            try { parts = safeParts(relativePath) } catch (error) {
+              if (error instanceof ServerFilesError && error.code === 'FILE_PATH_PROTECTED') { excludedEntries += 1; continue }
+              throw new ServerFilesError('SERVER_EXPORT_UNSAFE_PATH', 'A server folder item has a path that cannot be safely archived.')
+            }
+            if (!decideFileOperation(parts, 'read', 'administrator', worlds).allowed) { excludedEntries += 1; continue }
+            const absolutePath = join(directory, child.name)
+            const childPath = join(pinned, child.name)
+            const stat = await lstat(childPath).catch(() => null)
+            if (!stat) throw new ServerFilesError('SERVER_EXPORT_CHANGED', 'The server folder changed while its archive was being prepared.')
+            const mount = longestMountForPath(absolutePath, mounts)
+            if (!mount || mount.mountPoint !== rootMount.mountPoint || stat.dev !== rootStat.dev || stat.isSymbolicLink()) { excludedEntries += 1; continue }
+            const isDirectory = stat.isDirectory()
+            const isRegularFile = stat.isFile() && stat.nlink === 1
+            if (!isDirectory && !isRegularFile) { excludedEntries += 1; continue }
+            entries.push({ relativePath: parts.join('/'), absolutePath, stat, directory: isDirectory })
+            if (isRegularFile) {
+              totalBytes += stat.size
+              if (!Number.isSafeInteger(totalBytes) || totalBytes > MAX_SERVER_EXPORT_BYTES) throw new ServerFilesError('SERVER_EXPORT_TOO_LARGE', 'The server folder exceeds the 256 GiB archive limit.')
+            } else await scan(absolutePath, childPath, parts.join('/'), depth + 1, stat)
           }
-        }
+          await verify()
+        } finally { await handle.close() }
       }
-      await scan(root, '', 1)
+      await scan(root, root, '', 1, rootStat)
 
-      const archive = createArchive('zip', { forceZip64: true, zlib: { level: 0 } })
+      const archive = new ZipArchive({ forceZip64: true, zlib: { level: 0 } })
       const safeName = server.name.normalize('NFKC').replace(/[^\p{L}\p{N}._ -]+/gu, '-').replace(/^\.+|\.+$/g, '').trim().slice(0, 48) || 'server'
       const fileName = `${safeName}-${serverId.slice(0, 8)}.zip`
-      archive.on('error', () => archive.destroy())
-      archive.on('close', finish)
+      let next = 0
+      let stopped = false
+      let activeSource: Readable | undefined
+      const stop = (error?: Error) => {
+        if (stopped) return
+        stopped = true
+        activeSource?.destroy()
+        archive.abort()
+        archive.destroy(error)
+      }
+      archive.on('error', () => stop())
+      archive.on('close', () => { stopped = true; activeSource?.destroy(); finish() })
       archive.on('end', finish)
-
-      for (const entry of entries) {
+      const changed = () => new ServerFilesError('SERVER_EXPORT_CHANGED', 'A server file changed while its archive was being read.')
+      // Archiver immediately pipes appended streams. Append only after the previous entry
+      // completes, otherwise all files start reading even if the HTTP client is paused.
+      const appendNext = () => {
+        if (stopped) return
+        activeSource = undefined
+        const entry = entries[next++]
+        if (!entry) {
+          void archive.finalize().catch(() => stop(new ServerFilesError('SERVER_EXPORT_FAILED', 'The server archive could not be completed.')))
+          return
+        }
         if (entry.directory) {
           archive.append(Buffer.alloc(0), { name: `${entry.relativePath}/`, type: 'directory', date: entry.stat.mtime, mode: Number(entry.stat.mode) })
-          continue
+          return
         }
         const source = Readable.from((async function* () {
           const canonical = await realpath(entry.absolutePath).catch(() => '')
-          if (!canonical || !within(root, canonical) || canonical !== entry.absolutePath) throw new ServerFilesError('SERVER_EXPORT_CHANGED', 'A server file changed while its archive was being read.')
-          const handle = await open(entry.absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+          if (!canonical || !within(root, canonical) || canonical !== entry.absolutePath) throw changed()
+          const handle = await open(entry.absolutePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
           try {
-            const current = await handle.stat()
-            if (!current.isFile() || current.dev !== entry.stat.dev || current.ino !== entry.stat.ino || current.nlink !== 1 || current.size !== entry.stat.size) {
-              throw new ServerFilesError('SERVER_EXPORT_CHANGED', 'A server file changed while its archive was being read.')
+            const check = async () => {
+              const st = await handle.stat()
+              if (!st.isFile() || st.dev !== entry.stat.dev || st.ino !== entry.stat.ino || st.nlink !== 1 || st.size !== entry.stat.size
+                || st.mtimeMs !== entry.stat.mtimeMs || st.ctimeMs !== entry.stat.ctimeMs) throw changed()
             }
-            const input = handle.createReadStream({ autoClose: false })
-            try { for await (const chunk of input) yield chunk as Buffer } finally { input.destroy() }
+            await check()
+            const size = Number(entry.stat.size) // already bounded by the export preflight
+            for (let pos = 0; pos < size;) {
+              const bytes = Buffer.allocUnsafe(Math.min(64 * 1024, size - pos))
+              const { bytesRead } = await handle.read(bytes, 0, bytes.length, pos)
+              if (!bytesRead) throw changed()
+              pos += bytesRead
+              yield bytes.subarray(0, bytesRead)
+            }
+            await check()
           } finally { await handle.close().catch(() => undefined) }
-        })())
+        })(), { objectMode: false, highWaterMark: 64 * 1024 })
+        activeSource = source
+        source.once('error', () => stop(changed()))
         archive.append(source, { name: entry.relativePath, date: entry.stat.mtime, mode: Number(entry.stat.mode), store: true })
       }
+      archive.on('entry', appendNext)
 
       this.audit(serverId, actorUserId, 'server-export-created', { fileCount: entries.filter((entry) => !entry.directory).length, entryCount: entries.length, excludedCount: excludedEntries, totalBytes })
-      const cancel = () => {
-        if (finished) return
-        archive.abort()
-        archive.destroy()
-      }
-      void archive.finalize().catch(() => { archive.destroy() })
+      const cancel = () => stop()
+      setImmediate(appendNext)
       return { stream: archive, fileName, cancel }
     } catch (error) {
       finish()
@@ -422,6 +472,18 @@ export class ServerFileService {
       }
       throw new ServerFilesError('SERVER_EXPORT_FAILED', 'The server archive could not be prepared.')
     }
+  }
+
+  /** Admission before remote staging. Publication repeats authorization, identity, quota
+   * and no-overwrite checks inside the shared mutation lock. */
+  async checkUpload(serverId: string, actorUserId: string, path: string, size: number): Promise<void> {
+    const parts = safeParts(path)
+    this.fileActor(serverId, actorUserId, 'upload')
+    this.check(serverId, parts, 'upload', actorUserId)
+    if (!Number.isSafeInteger(size) || size < 0 || size > this.limits.get().uploadBytes) throw new ServerFilesError('FILE_TOO_LARGE', 'This file exceeds the configured upload limit.')
+    const parent = await this.resolveExisting(await this.serverRoot(serverId), parts.slice(0, -1), 'directory')
+    await this.assertNoPortableAlias(parent.absolute, parts.at(-1)!)
+    if (await pathExists(join(parent.absolute, parts.at(-1)!))) throw new ServerFilesError('FILE_ALREADY_EXISTS', 'The destination already exists.')
   }
 
   async upload(serverId: string, actorUserId: string, directoryPath: string, name: string, stream: AsyncIterable<Buffer | string>, truncated: () => boolean): Promise<ServerFileList> {
@@ -858,9 +920,9 @@ export class ServerFileService {
     })
   }
 
-  async writeText(serverId: string, actorUserId: string, path: string, text: string, expectedSha256: string): Promise<ServerFileRead> {
+  async writeText(serverId: string, actorUserId: string, path: string, text: string, expectedSha256: string, scope?:'member-text'): Promise<ServerFileRead> {
     if (Buffer.byteLength(text, 'utf8') > this.limits.get().textBytes) throw new ServerFilesError('FILE_TOO_LARGE', 'Text editing is limited by the configured text limit.')
-    return this.withMutation(serverId, () => this.replaceText(serverId, actorUserId, path, Buffer.from(text, 'utf8'), expectedSha256), true)
+    return this.withMutation(serverId, () => this.replaceText(serverId, actorUserId, path, Buffer.from(text, 'utf8'), expectedSha256,scope), true)
   }
 
   async listRecoveries(serverId: string, path: string, actorUserId: string): Promise<ServerFileRecovery[]> {
@@ -888,7 +950,7 @@ export class ServerFileService {
     }, true)
   }
 
-  private async replaceText(serverId: string, actorUserId: string, path: string, nextBytes: Buffer, expectedSha256: string): Promise<ServerFileRead> {
+  private async replaceText(serverId: string, actorUserId: string, path: string, nextBytes: Buffer, expectedSha256: string,scope?:'member-text'): Promise<ServerFileRead> {
     const root = await this.serverRoot(serverId)
     const parts = safeParts(path)
     this.fileActor(serverId, actorUserId, 'edit')
@@ -897,6 +959,7 @@ export class ServerFileService {
     const maxBytes = this.limits.get().textBytes
     if (nextBytes.byteLength > maxBytes || nextText === null || textEditReason(nextText)) throw new ServerFilesError('FILE_CONTENT_REJECTED', 'Only valid UTF-8 text within the configured limit can be saved.')
     const current = await this.openRegular(root, parts, maxBytes)
+    if(scope==='member-text'&&(!memberTextPath.safeParse(parts.join('/')).success||(Number(current.stat.mode)&0o7111)!==0))throw new ServerFilesError('FILE_ACCESS_FORBIDDEN','Only existing non-executable shared text files can be edited.')
     if (current.stat.size > maxBytes) throw new ServerFilesError('FILE_TOO_LARGE', 'Text editing is limited by the configured text limit.')
     await this.assertMutableFile(current.absolute, current.stat)
     const oldBytes = current.bytes!
@@ -945,14 +1008,14 @@ export class ServerFileService {
     if (existing.stat.nlink > 1) throw new ServerFilesError('FILE_UNSAFE', 'Hard-linked files are never replaced.')
     if (existing.stat.dev !== expectedStat.dev || existing.stat.ino !== expectedStat.ino) throw new ServerFilesError('FILE_CONFLICT', 'The file identity changed before it could be saved.')
     const latest = await this.openRegular(root, parts, FILE_LIMIT_HARD_CAPS.textBytes)
-    if (latest.stat.dev !== expectedStat.dev || latest.stat.ino !== expectedStat.ino || sha256(latest.bytes!) !== expectedHash) throw new ServerFilesError('FILE_CONFLICT', 'The file changed before it could be saved.')
+    if (latest.stat.dev !== expectedStat.dev || latest.stat.ino !== expectedStat.ino || latest.stat.mode!==expectedStat.mode || sha256(latest.bytes!) !== expectedHash) throw new ServerFilesError('FILE_CONFLICT', 'The file changed before it could be saved.')
     const parentParts = parts.slice(0, -1)
     const parent = await this.resolveExisting(root, parentParts, 'directory')
     const temporary = join(parent.absolute, `.mms-file-${randomUUID()}.tmp`)
     const staged = await writeExclusiveFile(temporary, bytes, (mode & 0o666) || 0o600)
     try {
       const finalRead = await this.openRegular(root, parts, FILE_LIMIT_HARD_CAPS.textBytes)
-      if (!finalRead.bytes || finalRead.stat.dev !== expectedStat.dev || finalRead.stat.ino !== expectedStat.ino || sha256(finalRead.bytes) !== expectedHash) throw new ServerFilesError('FILE_CONFLICT', 'The file changed while the replacement was staged.')
+      if (!finalRead.bytes || finalRead.stat.dev !== expectedStat.dev || finalRead.stat.ino !== expectedStat.ino || finalRead.stat.mode !== expectedStat.mode || sha256(finalRead.bytes) !== expectedHash) throw new ServerFilesError('FILE_CONFLICT', 'The file changed while the replacement was staged.')
       const before = await lstat(existing.absolute)
       if (!before.isFile() || before.isSymbolicLink() || before.dev !== existing.stat.dev || before.ino !== existing.stat.ino) throw new ServerFilesError('FILE_CONFLICT', 'The file identity changed before it could be saved.')
       await this.assertSameDirectory(root, parentParts, parent.stat)
@@ -1097,9 +1160,16 @@ export class ServerFileService {
   }
 
   private fileActor(serverId: string, userId: string, operation: FileOperation): FileActor {
+    if(remoteFileScope() && userId==='runtime-service') return this.fileAccess.context(serverId,userId).actor
     const account = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, userId)).get()
     if (!account?.enabled) throw new ServerFilesError('FILE_PROTECTED', 'File access is unavailable.')
     const permissions = new ServerAccessService(this.db).permissions(serverId, userId)
+    const v2=account.role==='member'?explicitState(this.db,'local',serverId,userId):undefined
+    if(v2){
+      const op=fileOperationId[operation]
+      if(!op||!v2.permissions.includes('server.view')||!v2.permissions.includes(op))throw new ServerFilesError('FILE_PROTECTED','This file operation is not granted.')
+      return 'member'
+    }
     const viewing = ['list', 'read', 'download'].includes(operation)
     if (!permissions.viewServer || !permissions.viewFiles || (!viewing && !permissions.manageFiles)) {
       throw new ServerFilesError('FILE_PROTECTED', 'This file operation is not granted.')
@@ -1114,9 +1184,9 @@ export class ServerFileService {
 
   private async assertNoPortableAlias(parent: string, name: string): Promise<void> {
     const requested = portableName(name)
-    const names = await readdir(parent)
-    if (names.some((existing) => existing !== name && portableName(existing) === requested)) {
-      throw new ServerFilesError('FILE_NAME_COLLISION', 'A file or folder with a case- or Unicode-equivalent name already exists.')
+    for await (const entry of boundedFileEntries(parent)) {
+      if (entry.name !== name && portableName(entry.name) === requested)
+        throw new ServerFilesError('FILE_NAME_COLLISION', 'A file or folder with a case- or Unicode-equivalent name already exists.')
     }
   }
 
@@ -1173,7 +1243,7 @@ export class ServerFileService {
     if (!rootMount) throw new ServerFilesError('FILE_MOUNT_CHECK_UNAVAILABLE', 'Filesystem boundaries could not be verified.')
     const visit = async (current: string, pathParts: string[], depth: number): Promise<void> => {
       if (depth > 32) throw new ServerFilesError('FILE_TREE_LIMIT', 'Folder operations are limited to 32 nested levels.')
-      for (const entry of await readdir(current, { withFileTypes: true })) {
+      for await (const entry of boundedFileEntries(current)) {
         if (++inspected > 20_000) throw new ServerFilesError('FILE_TREE_LIMIT', 'Folder operations are limited to 20,000 entries.')
         const childParts = safeParts([...pathParts, entry.name].join('/'))
         this.check(serverId, childParts, operation, actorUserId)
@@ -1195,7 +1265,7 @@ export class ServerFileService {
     if (this.mutations.has(serverId)) throw new ServerFilesError('SERVER_FILE_BUSY', 'Another file operation is already in progress.')
     this.mutations.add(serverId)
     try {
-      return allowRunning
+      return allowRunning && !remoteFileScope()
         ? await this.processes.withServerFileMutation(serverId, operation)
         : await this.processes.withStoppedServerOperation(serverId, operation)
     }

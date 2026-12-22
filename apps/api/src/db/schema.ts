@@ -250,6 +250,7 @@ export const auditEvents = sqliteTable('security_audit_events', {
 ])
 
 export const localServers = sqliteTable('local_servers', {
+  providerId: text('provider_id').notNull().default('local'),
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   directory: text('directory').notNull(),
@@ -279,6 +280,7 @@ export const localServers = sqliteTable('local_servers', {
 }, (table) => [
   uniqueIndex('local_servers_directory_unique').on(table.directory).where(sql`${table.removedAt} IS NULL`),
   index('local_servers_created_at_idx').on(table.createdAt),
+  check('local_servers_provider_check', sql`${table.providerId} = 'local'`),
   check('local_servers_source_check', sql`${table.source} IN ('created', 'imported')`),
   check('local_servers_software_check', sql`${table.software} IN ('vanilla', 'fabric', 'paper', 'unknown')`),
   check('local_servers_java_selection_mode_check', sql`${table.javaSelectionMode} IN ('auto', 'manual')`),
@@ -465,6 +467,7 @@ export const localServerRuntime = sqliteTable('local_server_runtime', {
   startedAt: text('started_at'),
   updatedAt: text('updated_at').notNull(),
   lastExitCode: integer('last_exit_code'),
+  exitCodeUnavailable: integer('exit_code_unavailable', { mode: 'boolean' }).notNull().default(false),
   errorMessage: text('error_message'),
   restartRequired: integer('restart_required', { mode: 'boolean' }).notNull().default(false),
 }, (table) => [
@@ -614,6 +617,9 @@ export const localServerBackupRestores = sqliteTable('local_server_backup_restor
   startedAt: text('started_at').notNull(),
   completedAt: text('completed_at'),
   status: text('status', { enum: ['prepared', 'completed', 'rolled-back', 'recovery-required'] }).notNull(),
+  rootIdentity: text('root_identity'),
+  originalIdentity: text('original_identity'),
+  stagedIdentity: text('staged_identity'),
   stagingName: text('staging_name').notNull(),
   rollbackName: text('rollback_name').notNull(),
   errorCode: text('error_code'),
@@ -756,3 +762,34 @@ export const serverBackupPolicies = sqliteTable('server_backup_policies', {
   skipUnchanged: integer('skip_unchanged', { mode: 'boolean' }).notNull().default(true),
   exclusionsJson: text('exclusions_json').notNull().default('[]'),
 })
+
+// Stable rows are also the retained receipts for the immutable safety backups.
+export const worldTrash = sqliteTable('world_trash', {
+  id: text('id').primaryKey(),
+  serverId: text('server_id').notNull().references(() => localServers.id, { onDelete: 'restrict' }),
+  safetyBackupId: text('safety_backup_id').notNull().references(() => localServerBackups.id, { onDelete: 'restrict' }),
+  actorId: text('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  name: text('name').notNull(), destination: text('destination').notNull(),
+  sizeBytes: integer('size_bytes').notNull(), createdAt: text('created_at').notNull(),
+  canRename: integer('can_rename', { mode: 'boolean' }).notNull(),
+  digest: text('digest').notNull(), serverIdentity: text('server_identity').notNull(),
+  sourceIdentity: text('source_identity').notNull(), storageIdentity: text('storage_identity').notNull(),
+  stageIdentity: text('stage_identity').notNull(), holdingIdentity: text('holding_identity').notNull(), copyIdentity: text('copy_identity').notNull(),
+  phase: text('phase').notNull(), pending: integer('pending', { mode: 'boolean' }).notNull(),
+}, (table) => [
+  uniqueIndex('world_trash_one_pending').on(table.serverId).where(sql`${table.pending} = 1`),
+  check('world_trash_phase_pending', sql`(${table.pending} = 0 AND ${table.phase} IN ('available','restored','purged')) OR (${table.pending} = 1 AND ${table.phase} IN ('move-copy','move-park','move-clean','restore-copy','restore-publish','restore-clean','purging'))`),
+  index('world_trash_listing').on(table.serverId, table.createdAt),
+])
+
+/** Agent observations never participate in local filesystem, ACL or process ownership. */
+export const agentNodes = sqliteTable('agent_nodes', {
+  id: text('id').primaryKey(), name: text('name').notNull(), ticketHash: text('ticket_hash'), ticketUntil: integer('ticket_until'),
+  publicKey: text('public_key').unique(), enrolledAt: integer('enrolled_at'), nonce: text('nonce'), lastSeen: integer('last_seen'), reportedProtocol: integer('reported_protocol'),
+  hostJson: text('host_json'), serversJson: text('servers_json').notNull().default('[]'),
+  inventoryState: text('inventory_state', { enum: ['ready','unconfigured','unavailable'] }).notNull().default('unconfigured'),
+  revoked: integer('revoked', { mode: 'boolean' }).notNull().default(false),
+}, (t) => [
+  check('agent_nodes_revoked_check', sql`${t.revoked} IN (0,1)`),
+  check('agent_nodes_inventory_state_check', sql`${t.inventoryState} IN ('ready','unconfigured','unavailable')`),
+])

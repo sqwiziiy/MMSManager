@@ -1,3 +1,4 @@
+import { loadRussianCatalog } from '../i18n/catalog'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiRequest, apiRequestHeaders, ApiRequestError } from './client'
 
@@ -79,6 +80,7 @@ describe('central API request handling', () => {
 
   it('translates structured API failures in Russian and hides unknown server wording', async () => {
     const documentFixture = document as unknown as { documentElement: { lang: string } }
+    await loadRussianCatalog()
     documentFixture.documentElement.lang = 'ru'
     fetchMock.mockResolvedValueOnce(reply(500, { error: { code: 'INTERNAL_ERROR', message: 'The local data request failed.' } }))
       .mockResolvedValueOnce(reply(500, { error: { code: 'UNRECOGNIZED_INTERNAL', message: 'private stack detail' } }))
@@ -88,6 +90,7 @@ describe('central API request handling', () => {
 
   it('shows specific Russian reasons for structured backup-limit failures', async () => {
     const documentFixture = document as unknown as { documentElement: { lang: string } }
+    await loadRussianCatalog()
     documentFixture.documentElement.lang = 'ru'
     fetchMock.mockResolvedValueOnce(reply(413, { error: { code: 'BACKUP_ARCHIVE_LIMIT', message: 'This server snapshot exceeds the configured maximum archive size.' } }))
       .mockResolvedValueOnce(reply(409, { error: { code: 'BACKUP_QUOTA_EXCEEDED', message: 'The configured private backup storage quota would be exceeded.' } }))

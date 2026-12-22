@@ -1,3 +1,4 @@
+import { activeHistory } from './history-v2.js'
 import { lt, sql } from 'drizzle-orm'
 import type { SQL, SQLWrapper } from 'drizzle-orm'
 import { machines, machineDayRollups, machineEvents, machineMinuteRollups, machineSamples, machineStorageSamples } from '../db/schema.js'
@@ -123,6 +124,12 @@ function recordSampleAndRollups(
     const inserted = transaction.insert(machineSamples).values(sampleInsert(snapshot, timestamp, timeZone))
       .onConflictDoNothing().returning({ id: machineSamples.id }).all()
     if (!inserted.length) return false
+    const historyV2 = activeHistory(db)
+    if (historyV2 && host.id === 'local') for (const entry of window) {
+      const reading = entry.snapshot.sample
+      historyV2.local('host', Date.parse(entry.timestamp), { cpu: reading.cpuPercent, ram: reading.memory.usedBytes,
+        disk: reading.storage?.usedBytes ?? null, rx: reading.network.rxTransferredBytes, tx: reading.network.txTransferredBytes })
+    }
 
     for (const volume of snapshot.storageVolumes ?? []) {
       transaction.insert(machineStorageSamples).values({

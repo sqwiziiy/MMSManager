@@ -1,6 +1,8 @@
+import { allowsLocalActor } from '../auth/delegation.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { chmod, lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
+import { remoteFileScope, chmod, lstat, mkdir, open, rename, rm } from './scoped-filesystem.js'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { and, desc, eq } from 'drizzle-orm'
@@ -9,7 +11,7 @@ import { localServerPropertiesBackups, localServerRuntime, localServerEvents, lo
 import { ServerAccessService } from '../auth/server-access.js'
 import type { ServerProcessManager } from './processes.js'
 import type { ServerPropertiesResponse, ServerPropertiesRestorePreview, ServerPropertiesUpdate, ServerPropertySettings } from '@mmsmanager/shared'
-import { serverPropertySettingsSchema } from '@mmsmanager/shared'
+import { serverPropertySettingsSchema, serverPropertyViewDistanceWriteSchema } from '@mmsmanager/shared'
 import { serverPropertiesCatalog, serverPropertyAvailable } from '@mmsmanager/shared'
 import type { ServerPropertyCatalogEntry } from '@mmsmanager/shared'
 import type { ServerRegistry } from './registry.js'
@@ -274,7 +276,13 @@ export class ServerPropertiesManager {
     return this.processes.withServerFileMutation(serverId, () => this.updateLocked(serverId, actorUserId, update, options))
   }
 
+  /** Caller holds the same process manager's exclusive stopped-server lock. */
+  async switchLevelLocked(server:string,actor:string,destination:string,expectedSha256:string,beforePublish:(old:string,next:string)=>void){
+    return this.updateLocked(server,actor,{}, {expectedSha256,advancedProperties:{'level-name':destination},confirmLevelNameChange:true,beforePublish})
+  }
+
   private async updateLocked(serverId: string, actorUserId: string, update: ServerPropertiesUpdate, options: {
+    beforePublish?:(old:string,next:string)=>void
     expectedSha256: string
     advancedProperties?: Record<string, string>
     confirmOnlineModeChange?: boolean
@@ -295,6 +303,8 @@ export class ServerPropertiesManager {
     const parsed = parseSettings(lines)
     const originalSha256 = createHash('sha256').update(original.bytes).digest('hex')
     if (originalSha256 !== options.expectedSha256) throw new ServerPropertiesError('PROPERTY_SAVE_CONFLICT', 'server.properties changed after this page was loaded. Reload before saving your changes.')
+    if (update.viewDistance !== undefined && !serverPropertyViewDistanceWriteSchema.safeParse(update.viewDistance).success)
+      throw new ServerPropertiesError('PROPERTY_VALUE_INVALID', 'Set a new view distance between 3 and 32 chunks.')
     const settings = serverPropertySettingsSchema.parse({ ...parsed.settings, ...update })
     const onlineModeChanged = settings.onlineMode !== parsed.settings.onlineMode
     if (onlineModeChanged && !options.confirmOnlineModeChange) {
@@ -331,9 +341,10 @@ export class ServerPropertiesManager {
     if (!changed) return this.get(serverId)
 
     const authorize = () => {
+      if(remoteFileScope() && actorUserId==='runtime-service') return
       const actor = this.db.select({ role: users.role, enabled: users.enabled }).from(users).where(eq(users.id, actorUserId)).get()
       const access = new ServerAccessService(this.db).permissions(serverId, actorUserId)
-      if (!actor?.enabled || !access.viewServer || !access.manageSettings || (Object.keys(changedAdvanced).length && actor.role !== 'administrator')) {
+      if (!actor?.enabled || !access.viewServer || !access.manageSettings || (Object.keys(changedAdvanced).length && !allowsLocalActor(this.db,serverId,actorUserId,'properties.advanced'))) {
         throw new ServerPropertiesError('PROPERTY_ACCESS_FORBIDDEN', 'Advanced properties require an Administrator. Server settings access must remain granted.')
       }
     }
@@ -360,6 +371,28 @@ export class ServerPropertiesManager {
     } finally { await backupHandle.close() }
 
     authorize()
+    // Keep an old primary discoverable and its file ACLs protected after the
+    // operator explicitly selects another level. Register before publishing the
+    // config; a failed write only leaves a conservative extra reservation.
+    if (levelNameChanged) {
+      const previous = parseJavaProperties(original.text).get('level-name') || 'world'
+      if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(previous)) {
+        const folders: unknown = JSON.parse(server.worldFolders)
+        if (!Array.isArray(folders) || folders.some(v => typeof v !== 'string')) throw new ServerPropertiesError('WORLD_PATH_UNSAFE', 'Registered world paths are invalid.')
+        const nextFolders = new Set<string>(folders)
+        for (const candidate of [previous, previous+'_nether', previous+'_the_end']) {
+          const info = await lstat(join(server.directory,candidate)).catch(error => {
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null
+            throw error
+          })
+          if (info?.isDirectory() && !info.isSymbolicLink()) nextFolders.add(candidate)
+        }
+        if (nextFolders.size > 97) throw new ServerPropertiesError('WORLD_LIMIT','The registered world folder list exceeds the safe inventory limit.')
+        authorize()
+        this.db.update(localServers).set({worldFolders:JSON.stringify([...nextFolders])}).where(eq(localServers.id,serverId)).run()
+      }
+    }
+    options.beforePublish?.(originalSha256,createHash('sha256').update(nextText).digest('hex'))
     await this.atomicReplaceProperties(propertiesPath, Buffer.from(nextText, 'utf8'), original.bytes, original.stat, originalSha256, authorize)
 
     this.db.insert(localServerPropertiesBackups).values({ id, serverId, actorUserId, fileName: backupFile, sha256, createdAt }).run()

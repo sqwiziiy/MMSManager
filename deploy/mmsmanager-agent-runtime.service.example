@@ -1,0 +1,34 @@
+[Unit]
+Description=MMSManager Minecraft runtime supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmsmanager-agent
+Group=mmsmanager-agent
+WorkingDirectory=/opt/mmsmanager
+Environment=MMS_AGENT_STATE_DIR=/var/lib/mmsmanager-agent
+Environment=MMSMANAGER_DATA_DIR=/var/lib/mmsmanager-agent/runtime
+StateDirectory=mmsmanager-agent
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/node /opt/mmsmanager/apps/api/dist/nodes/runtime-supervisor.js
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

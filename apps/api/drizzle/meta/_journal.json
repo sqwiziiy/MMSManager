@@ -232,6 +232,55 @@
       "when": 1797440339843,
       "tag": "0032_world_operations",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797535954192,
+      "tag": "0033_process_exit_availability",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1797541536361,
+      "tag": "0034_world_trash",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1797541536362,
+      "tag": "0035_server_provider_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1797578729528,
+      "tag": "0036_agent_nodes",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1797578729529,
+      "tag": "0037_remote_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1797578729530,
+      "tag": "0038_remote_telemetry",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1797578729531,
+      "tag": "0039_backup_restore_identity",
+      "breakpoints": true
     }
   ]
 }

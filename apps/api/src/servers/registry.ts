@@ -3,6 +3,8 @@ import { lstat, open, realpath, readdir, mkdir, chmod } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { and, eq, isNull } from 'drizzle-orm'
+import { assertLocalBindings } from '../providers/bindings.js'
+import type { ServerSoftware } from '@mmsmanager/shared'
 import type { AppDatabase } from '../db/client.js'
 import { localServerEvents, localServerRuntime, localServers } from '../db/schema.js'
 import { parseServerPort, type ServerPortConfiguration } from './java-properties.js'
@@ -124,6 +126,7 @@ export class ServerRegistry {
   }
 
   async prepare(): Promise<void> {
+    assertLocalBindings(this.db)
     await mkdir(this.managedRoot, { recursive: true, mode: 0o700 })
     const stat = await lstat(this.managedRoot)
     if (!stat.isDirectory() || stat.isSymbolicLink()) {
@@ -185,6 +188,7 @@ export class ServerRegistry {
       const portConfiguration = this.portCache.get(row.id) ?? { port: null, status: 'missing' as const, errorCode: 'PORT_FILE_MISSING' as const }
       return {
         id: row.id,
+        providerId: row.providerId,
         name: row.name,
         directory: row.directory,
         source: row.source,
@@ -208,8 +212,8 @@ export class ServerRegistry {
 
   async listPublic() {
     const rows = await this.list()
-    return rows.map(({ id, name, source, software, version, jarName, javaMajor, minMemoryMb, maxMemoryMb, port, portStatus, portErrorCode, eula, managed, worldFolders, createdAt }) => ({
-      id, name, source, software, version, jarName, javaMajor, minMemoryMb, maxMemoryMb, port, portStatus, portErrorCode, eula, managed, worldFolders, createdAt,
+    return rows.map(({ id, providerId, name, source, software, version, jarName, javaMajor, minMemoryMb, maxMemoryMb, port, portStatus, portErrorCode, eula, managed, worldFolders, createdAt }) => ({
+      id, providerId, name, source, software, version, jarName, javaMajor, minMemoryMb, maxMemoryMb, port, portStatus, portErrorCode, eula, managed, worldFolders, createdAt,
     }))
   }
 
@@ -337,7 +341,7 @@ export class ServerRegistry {
   }
 
   async inspectManagedNativeLoader(serverId: string): Promise<{
-    serverId: string; name: string; currentSoftware: string; detection: NativeLoaderDetection
+    serverId: string; name: string; currentSoftware: ServerSoftware; detection: NativeLoaderDetection
   }> {
     const server = this.db.select().from(localServers).where(and(eq(localServers.id, serverId), isNull(localServers.removedAt))).get()
     if (!server) throw new ServerInventoryError('not-found', 'The registered server was not found.')

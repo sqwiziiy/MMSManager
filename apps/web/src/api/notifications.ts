@@ -11,3 +11,9 @@ export function markNotificationRead(eventId: string): Promise<NotificationsResp
     method: 'PATCH', body: JSON.stringify({}),
   })
 }
+
+export function markAllNotificationsRead(): Promise<NotificationsResponse> {
+  return apiRequest('/api/v1/notifications/read-all', notificationsResponseSchema, {
+    method: 'PATCH', body: JSON.stringify({}),
+  })
+}

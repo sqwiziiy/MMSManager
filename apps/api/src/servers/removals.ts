@@ -1,5 +1,10 @@
+import { fsop } from './world-fs.js'
+import type { ServerBackupService } from './backups.js'
+import {nodeDataActor} from '../nodes/data-ledger.js'
+import { delegationAvailable, retainedPermit, allowsLocalActor } from '../auth/delegation.js'
+import { NodeError } from '../nodes/store.js'
 import { lstat, mkdir, readdir, realpath, rename, rmdir, unlink, chmod } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename,dirname,isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { and, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import type { AppDatabase } from '../db/client.js'
@@ -33,6 +38,7 @@ export class ServerRemovalService {
     private readonly servers: ServerRegistry,
     private readonly processes: ServerProcessManager,
     private readonly now: () => number = Date.now,
+    private readonly deletionBackups?: Pick<ServerBackupService,'createWorldSafetyLocked'|'verifiedServerRemovalManifest'>,
   ) {
     this.quarantineRoot = join(servers.managedRoot, '.mmsmanager-quarantine')
   }
@@ -127,7 +133,7 @@ export class ServerRemovalService {
     })
   }
 
-  async restoreUnregistered(serverId: string, actorUserId: string): Promise<{ ok: true; serverId: string }> {
+  async restoreUnregistered(serverId: string, actorUserId: string, onRestore?: () => void): Promise<{ ok: true; serverId: string }> {
     return this.processes.withUnregisteredServerRestore(serverId, async (server) => {
       const permanentRemoval = this.db.select({ id: localServerRemovalOperations.id }).from(localServerRemovalOperations)
         .where(and(eq(localServerRemovalOperations.serverId, serverId), eq(localServerRemovalOperations.mode, 'permanent'))).limit(1).get()
@@ -161,6 +167,10 @@ export class ServerRemovalService {
         if (activeDirectory === canonical) throw new ServerRemovalError('SERVER_RESTORE_CONFLICT', 'Another registered server already uses the original folder.')
       }
       const latestFolder = await lstat(directory).catch(() => null)
+      if(!nodeDataActor(serverId,actorUserId)&&delegationAvailable(this.db)&&this.db.get(sql`SELECT 1 FROM users WHERE id=${actorUserId} AND role='member'`)){
+        const snap=await lstat(directory,{bigint:true}),permit=retainedPermit(this.db,'local',serverId,actorUserId)
+        if(!permit||permit.epoch!==priorRemoval.id||permit.identity!==[snap.dev,snap.ino,snap.birthtimeNs].join(':'))throw new NodeError(409,'RETAINED_INSTANCE_CHANGED')
+      }
       if (!latestFolder?.isDirectory() || latestFolder.isSymbolicLink() || latestFolder.dev !== folder.dev || latestFolder.ino !== folder.ino || await realpath(directory).catch(() => '') !== canonical) {
         throw new ServerRemovalError('SERVER_RESTORE_FOLDER_UNSAFE', 'The original server folder changed while its registration was being checked.')
       }
@@ -173,6 +183,7 @@ export class ServerRemovalService {
           serverId, actorUserId, action: 'server-unregistered-restored', outcome: 'success', occurredAt: at,
           detail: JSON.stringify({ removalId: priorRemoval.id, folderKept: true, serverStarted: false }),
         }).run()
+        onRestore?.()
       })
       await this.servers.refreshPortConfigurations(true)
       return { ok: true, serverId }
@@ -206,9 +217,7 @@ export class ServerRemovalService {
     return this.publicOperation(this.getOperation(operationId)!)
   }
 
-  async remove(serverId: string, mode: RemovalMode, confirmation: string, actorUserId: string) {
-    return this.processes.withServerRemoval(serverId, mode, async (server) => {
-      if (server.name !== confirmation) throw new ServerRemovalError('SERVER_NAME_CONFIRMATION_MISMATCH', 'Type the exact server name to confirm this action.')
+  requireClearForRemoval(serverId:string){
       const unresolvedRestore = this.db.select({ id: localServerBackupRestores.id }).from(localServerBackupRestores)
         .where(and(eq(localServerBackupRestores.serverId, serverId), sql`${localServerBackupRestores.status} IN ('prepared', 'recovery-required')`)).get()
       if (unresolvedRestore) throw new ServerRemovalError('SERVER_RESTORE_RECOVERY_REQUIRED', 'Resolve the pending restore before removing this server.')
@@ -219,10 +228,21 @@ export class ServerRemovalService {
         .where(and(eq(serverInstallOperations.serverId, serverId), sql`${serverInstallOperations.status} IN ('pending', 'downloading', 'validating')`)).get()
       if (activeInstall) throw new ServerRemovalError('SERVER_OPERATION_BUSY', 'Wait for the installation operation to finish before removing this server.')
 
+  }
+
+  async remove(serverId: string, mode: RemovalMode, confirmation: string, actorUserId: string, onUnregister?:()=>void) {
+    return this.processes.withServerRemoval(serverId, mode, async (server) => {
+      if (server.name !== confirmation) throw new ServerRemovalError('SERVER_NAME_CONFIRMATION_MISMATCH', 'Type the exact server name to confirm this action.')
+      this.requireClearForRemoval(serverId)
+
       const at = new Date(this.now()).toISOString()
       const operationId = randomUUID()
       if (mode === 'unregister') {
+        const window=delegationAvailable(this.db)
+        const identity=window?await lstat(server.directory,{bigint:true}).then(f=>f.isDirectory()&&!f.isSymbolicLink()?[f.dev,f.ino,f.birthtimeNs].join(':'):null).catch(()=>null):null
         this.db.transaction((tx) => {
+          onUnregister?.()
+          if(identity){tx.run(sql`DELETE FROM retained_delegation WHERE node='local' AND server=${serverId}`);tx.run(sql`INSERT INTO retained_delegation SELECT node,server,user,${operationId},${identity} FROM server_delegation WHERE node='local' AND server=${serverId} AND trusted=1 AND EXISTS(SELECT 1 FROM json_each(permissions) WHERE value='registration.restore')`)}
           tx.insert(localServerRemovalOperations).values({
             id: operationId, serverId, mode, state: 'unregistered', actorUserId, serverName: server.name,
             directory: server.directory, source: server.source, errorCode: null, errorMessage: null, createdAt: at, updatedAt: at,
@@ -236,6 +256,19 @@ export class ServerRemovalService {
         return this.publicOperation(this.getOperation(operationId)!)
       }
 
+      type Guard={id:string;backup:string;identity:string;root:string;quarantine:string}
+      let guard:Guard|undefined
+      if(!nodeDataActor(serverId,actorUserId)&&delegationAvailable(this.db)&&this.db.get(sql`SELECT 1 FROM users WHERE id=${actorUserId} AND role='member'`)){
+        if(!this.deletionBackups||!allowsLocalActor(this.db,serverId,actorUserId,'server.delete'))throw new NodeError(403,'SERVER_PERMISSION_REQUIRED')
+        if(!this.db.get(sql`SELECT 1 FROM local_server_runtime WHERE server_id=${serverId} AND status='stopped'`))throw new NodeError(409,'MANAGED_STOPPED_REQUIRED')
+        const root=await fsop('identity',{dir:dirname(this.servers.managedRoot),name:basename(this.servers.managedRoot)}),identity=await fsop('identity',{dir:this.servers.managedRoot,rootIdentity:root,name:basename(server.directory)}),quarantine=await fsop('identity',{dir:this.servers.managedRoot,rootIdentity:root,name:basename(this.quarantineRoot)})
+        if(!root||!identity||!quarantine)throw new NodeError(409,'INSTANCE_CHANGED')
+        const backup=await this.deletionBackups.createWorldSafetyLocked(serverId,actorUserId)
+        const m=await this.deletionBackups.verifiedServerRemovalManifest(serverId,backup)
+        await fsop('lifecycle-check',{dir:this.servers.managedRoot,anchorDir:this.servers.managedRoot,rootIdentity:root,name:basename(server.directory),identity,entries:[{path:'',kind:'directory',sizeBytes:0,sha256:null},...m.entries.filter(e=>e.path!=='.mmsmanager'&&!e.path.startsWith('.mmsmanager/'))]})
+        if(!allowsLocalActor(this.db,serverId,actorUserId,'server.delete'))throw new NodeError(403,'ACCESS_REVOKED')
+        guard={id:operationId,backup,identity,root,quarantine}
+      }
       await this.assertSafeManagedTarget(server.directory)
       const quarantinePath = join(this.quarantineRoot, operationId)
       const quarantineExists = await lstat(quarantinePath).then(() => true, (error: unknown) => {
@@ -244,6 +277,7 @@ export class ServerRemovalService {
       })
       if (quarantineExists) throw new ServerRemovalError('REMOVAL_QUARANTINE_COLLISION', 'A private quarantine entry already uses this removal identifier.')
       this.db.transaction((tx) => {
+        if(guard)tx.insert(localServerEvents).values({serverId,actorUserId,action:'server-delegated-delete-intent',outcome:'success',occurredAt:at,detail:JSON.stringify(guard)}).run()
         tx.insert(localServerRemovalOperations).values({
           id: operationId, serverId, mode, state: 'prepared', actorUserId, serverName: server.name,
           directory: server.directory, source: server.source, errorCode: null, errorMessage: null, createdAt: at, updatedAt: at,
@@ -254,7 +288,8 @@ export class ServerRemovalService {
         }).run()
       })
       try {
-        await rename(server.directory, quarantinePath)
+        if(guard)await fsop('move',{dir:this.servers.managedRoot,anchorDir:this.servers.managedRoot,rootIdentity:guard.root,name:basename(server.directory),identity:guard.identity,toDir:this.quarantineRoot,toRootIdentity:guard.quarantine,toName:operationId})
+        else await rename(server.directory, quarantinePath)
         await this.assertSafeManagedTarget(quarantinePath, true)
         const quarantinedAt = new Date(this.now()).toISOString()
         this.db.transaction((tx) => {
@@ -346,7 +381,16 @@ export class ServerRemovalService {
       }
       await rmdir(directory)
     }
-    await remove(target)
+    const intent=this.db.get<{detail:string}>(sql`SELECT detail FROM local_server_events WHERE server_id=${operation.serverId} AND action='server-delegated-delete-intent' AND json_extract(detail,'$.id')=${operation.id}`)
+    if(intent){
+      if(!this.deletionBackups)throw new NodeError(409,'DELETION_MANIFEST_REQUIRED')
+      const g=JSON.parse(intent.detail) as {backup:string;identity:string;quarantine:string}
+      const m=await this.deletionBackups.verifiedServerRemovalManifest(operation.serverId,g.backup)
+      const where={dir:this.quarantineRoot,anchorDir:this.servers.managedRoot,rootIdentity:g.quarantine,name:operation.id,identity:g.identity,private:true,entries:[{path:'',kind:'directory',sizeBytes:0,sha256:null},...m.entries.filter(e=>e.path!=='.mmsmanager'&&!e.path.startsWith('.mmsmanager/'))]}
+      // Recovery never falls back to a recursive path walker. Changed or partial trees remain quarantined for review.
+      await fsop('lifecycle-check',where)
+      await fsop('lifecycle-clean',where)
+    }else await remove(target)
     const completedAt = new Date(this.now()).toISOString()
     this.db.transaction((tx) => {
       tx.update(localServerRemovalOperations).set({ state: 'purged', errorCode: null, errorMessage: null, updatedAt: completedAt }).where(eq(localServerRemovalOperations.id, operationId)).run()

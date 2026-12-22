@@ -48,7 +48,7 @@ export function ServerDetailPage() {
   if (!isLocalId) {
     return <div className="page-stack"><PageHeading title="Server not found" description="Only servers registered on this computer have detail pages." /><Link className="text-link" to="/servers">Return to servers <ArrowRight size={14} /></Link></div>
   }
-  if (loading || (!server && !error)) {
+  if (loading) {
     return <div className="page-stack"><PageHeading title="Loading local server" description="Reading the authenticated local registry." /><div className="local-server-empty"><span className="loading-pulse" /><span>Loading registered server details…</span></div></div>
   }
   if (error) {

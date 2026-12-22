@@ -1,0 +1,10 @@
+.history-v2-card { min-width: 0; display: grid; gap: 12px; }
+.history-v2-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.history-v2-controls .field { min-width: 0; max-width: 100%; }
+.history-v2-controls input, .history-v2-controls select { max-width: 100%; }
+.history-v2-grid { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
+.history-v2-grid div, .history-v2-cleanup { padding: 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.history-v2-grid dt { color: var(--text-secondary); }
+.history-v2-grid dd { margin: 5px 0 0; font-weight: 600; }
+.history-v2-cleanup { background: var(--surface-subtle); }
+.history-v2-cleanup .field { margin-bottom: 10px; }

@@ -16,6 +16,7 @@ export function LiveResourceChart({
   bucketSeconds,
   coveragePercent,
   rangeLabel,
+  sampleLabel,
 }: {
   points: MachineResourcePoint[]
   metric: MetricKey
@@ -24,6 +25,7 @@ export function LiveResourceChart({
   bucketSeconds?: number
   coveragePercent?: number
   rangeLabel?: string
+  sampleLabel?: string
 }) {
   const [hoveredAt, setHoveredAt] = useState<number | null>(null)
   const ordered = normalizeChartPoints(points, metric)
@@ -79,7 +81,7 @@ export function LiveResourceChart({
   return <div className="live-chart-wrap">
     <div className="timeline-summary">
       <strong>{Math.round(latest.value)}<span>%</span></strong>
-      <span className="live-chart-source">Latest sample</span>
+      <span className="live-chart-source">{sampleLabel ?? 'Latest sample'}</span>
       <span className="timeline-range">{localizedRange}{coverageLabel}</span>
     </div>
     <div className="timeline-chart live-timeline-chart">

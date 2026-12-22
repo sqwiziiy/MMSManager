@@ -69,7 +69,7 @@ export function SetupPage() {
         <form className="auth-form" onSubmit={(event) => void submit(event)}>
           <Field label="One-time setup key"><input aria-label="One-time setup key" name="bootstrap-token" type="password" autoComplete="off" required minLength={40} maxLength={80} value={token} onChange={(event) => setToken(event.target.value)} /></Field>
           <div className="auth-form-grid">
-            <Field label="Username"><input name="username" autoComplete="username" required minLength={3} maxLength={32} pattern="[A-Za-z0-9._-]+" value={username} onChange={(event) => setUsername(event.target.value)} /></Field>
+            <Field label="Username"><input name="username" autoComplete="username" required minLength={3} maxLength={32} pattern="[A-Za-z0-9._\-]+" value={username} onChange={(event) => setUsername(event.target.value)} /></Field>
             <Field label="Display name"><input name="displayName" autoComplete="name" required maxLength={60} value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></Field>
           </div>
           <Field label="Password" hint="Use at least 14 characters. Passwords are stored as Argon2id hashes."><input name="password" type="password" autoComplete="new-password" required minLength={14} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} /></Field>
