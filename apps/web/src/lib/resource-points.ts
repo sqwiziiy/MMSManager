@@ -20,13 +20,13 @@ export function chartGapThresholdMs(points: MachineResourcePoint[], bucketSecond
   return intervals[Math.floor((intervals.length - 1) / 2)]! * 1.75
 }
 
-export function normalizeChartPoints(points: MachineResourcePoint[], metric: keyof Pick<MachineResourcePoint, 'cpuPercent' | 'memoryPercent' | 'storagePercent'>) {
+export function normalizeChartPoints(points: MachineResourcePoint[], metric: keyof Pick<MachineResourcePoint, 'cpuPercent' | 'memoryPercent' | 'storagePercent' | 'memoryUsedBytes'>) {
   const byTimestamp = new Map<number, { point: MachineResourcePoint; timestamp: number; value: number | null }>()
   for (const point of points) {
     const timestamp = Date.parse(point.observedAt)
     if (!Number.isFinite(timestamp)) continue
     const raw = point[metric]
-    const value = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 100 ? raw : null
+    const value = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && (metric === 'memoryUsedBytes' || raw <= 100) ? raw : null
     byTimestamp.set(timestamp, { point, timestamp, value })
   }
   return [...byTimestamp.values()].sort((left, right) => left.timestamp - right.timestamp)

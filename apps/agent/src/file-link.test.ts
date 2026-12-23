@@ -81,6 +81,8 @@ describe('node file-channel supervisor binding', () => {
     link.tick(session)
     expect(opened).toHaveLength(1)
     expect(socket(0).options.headers['x-mms-worlds']).toBeUndefined()
+    expect(socket(0).options.headers['x-mms-port-preflight']).toBeUndefined()
+    db.exec("CREATE TABLE port_preflight_capability(generation TEXT PRIMARY KEY); INSERT INTO port_preflight_capability VALUES('second')")
     const first = socket(0)
 
     vi.setSystemTime(Date.now() + 2600)
@@ -97,6 +99,7 @@ describe('node file-channel supervisor binding', () => {
     expect(opened).toHaveLength(2)
     expect(socket(1).options.rejectUnauthorized).toBe(true)
     expect(socket(1).options.headers['x-mms-worlds']).toBe('1')
+    expect(socket(1).options.headers['x-mms-port-preflight']).toBe('1')
     expect(socket(1).options.headers['x-mms-runtime']).toBe(session)
     expect(socket(1).options.headers['x-mms-file-nonce']).not.toBe(first.options.headers['x-mms-file-nonce'])
   })

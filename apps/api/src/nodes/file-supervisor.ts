@@ -1,3 +1,4 @@
+import { nodeRootHints } from './root-directory-hints.js'
 import {readWorkspace} from './workspace.js'
 import type { NodeData } from './data-supervisor.js'
 import Database from 'better-sqlite3'
@@ -6,7 +7,7 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, unlink, realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { eq } from 'drizzle-orm'
-import { z,memberTextPath } from '@mmsmanager/shared/file-link'
+import { portPreflightInput, type PortPreflightResult, z,memberTextPath } from '@mmsmanager/shared/file-link'
 import { fileRequest, FILE_FRAME, transferStart, type FileRequest } from '@mmsmanager/shared/file-link'
 import {
   serverFileCreateSchema,
@@ -74,6 +75,7 @@ export async function serveFiles(
   provider: ServerProviderRegistry,
   lease: (s: string) => boolean,
   data?:NodeData,
+  preflightPort?: (port:number) => Promise<PortPreflightResult>,
 ) {
   if (process.platform !== 'linux') throw refused('FILE_PLATFORM_UNSUPPORTED')
   const spoolRoot = join(dir, 'file-transfers')
@@ -113,6 +115,12 @@ export async function serveFiles(
     CREATE TABLE IF NOT EXISTS frames(id TEXT PRIMARY KEY,generation TEXT NOT NULL,deadline INTEGER NOT NULL,phase INTEGER NOT NULL,body TEXT NOT NULL CHECK(length(body)<=2097152));
     CREATE TRIGGER IF NOT EXISTS bounded BEFORE INSERT ON frames WHEN (SELECT count(*) FROM frames)>=8 BEGIN SELECT RAISE(ABORT,'frame limit'); END;
     DELETE FROM frames;`)
+  ipc.exec('CREATE TABLE IF NOT EXISTS port_preflight_capability(generation TEXT PRIMARY KEY); DELETE FROM port_preflight_capability')
+  if (preflightPort) ipc.prepare('INSERT INTO port_preflight_capability VALUES(?)').run(generation)
+  ipc.exec('CREATE TABLE IF NOT EXISTS inventory_v2_capability(generation TEXT PRIMARY KEY); DELETE FROM inventory_v2_capability')
+  ipc.prepare('INSERT INTO inventory_v2_capability VALUES(?)').run(generation)
+  ipc.exec('CREATE TABLE IF NOT EXISTS root_hints_capability(generation TEXT PRIMARY KEY); DELETE FROM root_hints_capability')
+  ipc.prepare('INSERT INTO root_hints_capability VALUES(?)').run(generation)
   ipc.exec('DROP TABLE IF EXISTS workspace_capability; CREATE TABLE workspace_capability(version INTEGER NOT NULL); INSERT INTO workspace_capability VALUES(1)')
   ipc.exec('CREATE TABLE IF NOT EXISTS lifecycle_capability(generation TEXT PRIMARY KEY); DELETE FROM lifecycle_capability')
   if(data?.config?.lifecycle)ipc.prepare('INSERT INTO lifecycle_capability VALUES(?)').run(generation)
@@ -131,6 +139,12 @@ export async function serveFiles(
         throw refused('FILE_SESSION_EXPIRED')
     }
     fresh()
+    if (r.method === 'portPreflight') {
+      if (!preflightPort || r.server !== node) throw refused('NODE_PORT_CHECK_UNSUPPORTED')
+      const result = await preflightPort(portPreflightInput.parse(r.input).port)
+      fresh()
+      return result
+    }
     const server = db.select().from(localServers).where(eq(localServers.id, r.server)).get()
     const input=r.input as {kind?:string}|null
     const lifecycle=r.method==='dataGet'||r.method==='dataReserve'||r.method==='dataList'||
@@ -168,8 +182,15 @@ export async function serveFiles(
       async () => {
         switch (r.method) {
           case 'wsSessions': case 'wsLogs': case 'wsPlayers': case 'wsLists': return readWorkspace(provider,s,server.directory,r.method,a)
-          case 'list':
+          case 'list': {
+            const adminList=serverFilePathQuerySchema.extend({inventoryVersion:z.literal(2)}).strict().safeParse(a)
+            if(adminList.success) return provider.call(s,'files','list',adminList.data.path,actor,2)
+            if (z.object({path:z.literal(''),rootHints:z.literal(true)}).strict().safeParse(a).success) {
+              const list = await provider.call(s,'files','list','',actor)
+              return {...list,protectedRoots:await nodeRootHints(server.directory)}
+            }
             return provider.call(s, 'files', 'list', serverFilePathQuerySchema.parse(a).path, actor)
+          }
           case 'read':
             return provider.call(s, 'files', 'read', serverFileReadQuerySchema.parse(a).path, actor)
           case 'create': {

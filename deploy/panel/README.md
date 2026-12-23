@@ -1,12 +1,12 @@
 # Install the MMSManager panel on Linux
 
-This installs the **panel** (WebUI, API and Local Provider), not the game-node agent. On a single host use this service and compatible Java; no agent is needed. A panel that only manages remote games needs **no Java**: install the [separate game-node agent](../agent/README.md) on each game host. Neither installer configures a reverse proxy, TLS certificates, DNS or a firewall.
+This installs a **controller** (WebUI + API). It can start with zero nodes and needs **no Java**. All new games run on [separately enrolled game nodes](../agent/README.md); the agent and its supervisor can live on the same machine as the controller using separate service identities and private state. Neither installer configures a reverse proxy, TLS certificates, DNS or a firewall.
 
 ## Requirements
 
 - Use a native **Linux/glibc** build that matches the target's architecture and native-library ABI. **Debian 13 x86-64** is the native QA reference for the accepted panel candidate, including systemd and reboot. The installer also has an aarch64/ARM64 target, but native ARM64 and other distributions were not validated in that run. Do not copy an x86-64 package onto ARM, use a musl build, or assume native-library compatibility across distributions.
 - On the target: booted systemd, glibc ≥2.34, Node.js **24** at `/usr/bin/node`, Python 3.9+ at `/usr/bin/python3`, systemctl, useradd and nologin. Use the distribution's supported provisioning process. The installer does not install system packages or Java. A build host additionally needs pnpm ≥10.26, the frozen workspace dependencies, and any build tools those dependencies require. Use a disposable clean checkout and build for the same OS/ABI as the target.
-- For local games, a service-readable system Java installation (e.g. under `/usr/lib/jvm`) compatible with the selected software; see [world storage requirements](../../docs/backup-recovery.md#world-trash). Personal SDKs under a home directory are intentionally not exposed. Plan free space for games, archives, the staged application and an offline backup. Real systemd/reboot results apply to the accepted Debian candidate tested by its owner, not to an arbitrary rebuilt archive. Physical LAN/WAN was not validated.
+- On each game node, provision compatible Java and disk space for games and archives. See [world storage requirements](../../docs/backup-recovery.md#world-trash). The controller only needs space for panel state, the staged application and offline backups. Real systemd/reboot results apply to the accepted Debian candidate tested by its owner, not to an arbitrary rebuilt archive. Physical LAN/WAN was not validated.
 
 ## Build a local candidate
 
@@ -18,6 +18,16 @@ sha256sum panel.tar.gz
 ```
 
 Choose a **new output file**; it is not overwritten. The packer rebuilds generated output, runs the frozen pnpm install and production build, and assembles the compiled API/WebUI, migrations, production dependencies and notices. No pnpm, Git, compiler, or network download belongs in the root installation step. Record the SHA-256 from the trusted build and transmit it independently of the artifact. Recomputing a hash from an unverified download does not identify its publisher. The local artifact is not a signed public release.
+
+The optional, manually dispatched **Prepare controller artifacts (unsigned)** workflow builds only the controller on each configured native runner and uploads QA artifacts; it never creates a tag, release or change on a host. Game-node artifacts have a different workflow and trust procedure. Do not treat a checksum inside the same download as independent verification.
+
+For an isolated pre-install check, run as a **regular user** on the matching target, with the trusted digest from the builder:
+
+```sh
+python3 -I deploy/panel/test_release.py --artifact ./panel.tar.gz --sha256 "$SHA"
+```
+
+This boots the extracted controller on loopback with fresh private state and no Java in PATH, exercises first setup and authenticated deployment discovery, and shuts down its own child. It does not install an OS account or touch systemd.
 
 ## Install
 
@@ -32,7 +42,7 @@ sudo /usr/bin/python3 -I "$CTL" preflight
 sudo /usr/bin/python3 -I "$CTL" install --artifact "$ARTIFACT" --sha256 "$SHA" --confirm
 ```
 
-The service is `mmsmanager-panel.service`. It runs as `mmsmanager-panel`, **not** root or your login account. Application releases live under `/opt/mmsmanager-panel`, configuration in `/etc/mmsmanager-panel`, and private database, managed games, imports and game backups under `/var/lib/mmsmanager-panel`. Local games share the service account: install only trusted game software and extensions. An unrelated service or pre-existing installation is not an update candidate.
+The service is `mmsmanager-panel.service`. It runs as `mmsmanager-panel`, **not** root or your login account. Application releases live under `/opt/mmsmanager-panel`, configuration in `/etc/mmsmanager-panel`, private panel state in `/var/lib/mmsmanager-panel`. It does not create games/import directories. Java, world files, game backups and the supervisor remain on each node. A controller package excludes the executable supervisor, world filesystem helper and agent transport. Shared API modules remain in its dependency graph; the packaged entrypoint pins controller mode. An unrelated service or pre-existing installation is not an update candidate.
 
 The default endpoint is **http://127.0.0.1:4174**. To select a different local port at install time, add `--port 4180`. To publish behind a separately configured reverse proxy, provide the exact external origin such as `--origin https://panel.example.org`; the API remains on loopback. Preserve Host/Origin and both agent WebSocket upgrades as described in the [proxy guide](../README.md). Do not expose Vite, add a catch-all origin or disable TLS verification.
 
@@ -46,13 +56,20 @@ systemctl status mmsmanager-panel.service
 journalctl -u mmsmanager-panel.service -b
 ```
 
-On fresh state, the panel reports the **path** to its private setup key. At a private terminal on the control machine, read it as the service account, not over a chat, a pipe to a remote process, or via a shared log:
+On fresh state the startup journal reports the **actual path** to the private setup key, never the key. For the installer-managed service the following read-only command also prints the location, even after the one-time token has been consumed. For a manually configured service, use **its** startup journal or foreground terminal: its `MMSMANAGER_DATA_DIR`, XDG state directory, working directory and service user can differ. The anonymous browser does not need your filesystem layout. Read the file only in a private terminal:
 
 ```sh
-sudo -u mmsmanager-panel -- /usr/bin/cat /var/lib/mmsmanager-panel/bootstrap-token
+TOKEN_PATH=$(sudo /usr/bin/python3 -I "$CTL" bootstrap-location) &&
+  sudo -u mmsmanager-panel -- /usr/bin/cat -- "$TOKEN_PATH"
 ```
 
-Open `/setup` at the configured origin. Enter the short-lived, single-use key and create the first administrator; there is no default password. Do not include the key in screenshots, shell arguments, reports or artifacts. In the WebUI try a disposable game, or [pair a separate node](../agent/README.md#install--enroll). For directory import use the designated private imports area; never recursively change ownership of existing worlds or a user's home to make them accessible.
+Open `/setup` at the configured origin. Enter the short-lived, single-use key and create the first administrator; there is no default password. Do not include the key in screenshots, shell arguments, reports or artifacts. [Enroll a game node](../agent/README.md#install--enroll), wait for its Online heartbeat, then try a **disposable** game on that node. Import roots belong to the node, not to the WebUI. Never recursively change ownership of existing worlds or a user's home to make them accessible.
+
+## Moving from alpha.3
+
+An installation already using only registered agents keeps its node IDs, credentials, supervisor state, ports, worlds and backups. Do **not** reinstall or re-enroll a working node merely to change the panel. Keep a consistent private backup of the existing panel DB/config (including node identities and grants). For a managed package update use the reviewed new operator tool; it recognizes only the exact prior managed unit/configuration in addition to the current ones. It does not adopt a custom systemd unit or rewrite a signed Agent package.
+
+If the panel database has local games or unfinished local operations, the node-first preflight refuses activation. Do **not** delete rows, rename a live database or point an agent at the panel state. Preserve the old working installation and use the [offline migration](../../docs/node-migration.ru.md) on isolated copies. Where supported, a **source** panel can run the original, not handed-off DB in explicit `MMSMANAGER_PANEL_MODE=legacy-local`; the new **packaged controller** rejects that setting. Do not start both managers for an instance. A migration failure is not permission to skip installer ledger checks.
 
 ## Maintenance
 
@@ -74,7 +91,7 @@ For a port or origin change, stop the panel as above and use the explicit reconf
 sudo /usr/bin/python3 -I "$CTL" reconfigure --port 4180 --origin https://panel.example.org --confirm
 ```
 
-For an ordinary start/stop after a completed maintenance operation, use `sudo systemctl start mmsmanager-panel.service` / `sudo systemctl stop mmsmanager-panel.service`. Check the status, health, sign-in, a disposable Local game, backups and node heartbeat before resuming schedules. An identical verified `install` is a no-op, not an update or a restart. To remove an installation, first quiesce games and jobs and stop the unit, then:
+For an ordinary start/stop after a completed maintenance operation, use `sudo systemctl start mmsmanager-panel.service` / `sudo systemctl stop mmsmanager-panel.service`. Check the status, health, sign-in, a disposable node game, backups and node heartbeat before resuming schedules. An identical verified `install` is a no-op, not an update or a restart. To remove an installation, first quiesce games and jobs and stop the unit, then:
 
 ```sh
 sudo /usr/bin/python3 -I "$CTL" uninstall --confirm

@@ -1,3 +1,4 @@
+import { telemetryPollMs } from '../lib/telemetry-poll'
 import { observationDeadline } from '../lib/observation-deadline'
 import { ApiRequestError } from '../api/client'
 import { useEffect, useState } from 'react'
@@ -13,11 +14,13 @@ export function useRemoteTelemetry(active: boolean, nodeId?: string) {
     if (!active) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let nextPollMs = intervalMs
     const poll = async () => {
       try {
         if (document.visibilityState === 'visible') {
           const value = await getTelemetry(observationDeadline(controller.signal), nodeId)
           if (controller.signal.aborted) return
+          nextPollMs = telemetryPollMs(value, intervalMs)
           setNodes({ scope: nodeId, values: value })
           setFailed(false)
         }
@@ -27,7 +30,7 @@ export function useRemoteTelemetry(active: boolean, nodeId?: string) {
           setFailed(true)
         }
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(() => void poll(), intervalMs)
+        if (!controller.signal.aborted) timer = setTimeout(() => void poll(), nextPollMs)
       }
     }
     void poll()

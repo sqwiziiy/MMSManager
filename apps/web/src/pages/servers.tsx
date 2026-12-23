@@ -1,5 +1,5 @@
 import { ChooseServerNotice } from '../onboarding/invitation'
-import { currentLocale, translateText } from '../i18n/catalog'
+import { currentLocale, pluralCount, translateText } from '../i18n/catalog'
 import { serverPortIssueText } from '../lib/server-port'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
@@ -14,7 +14,9 @@ import { lazyChunk } from '../lib/load-chunk'
 import { ChunkBoundary } from '../components/chunk-boundary'
 import { SoftwareIdentity } from '../components/software-identity'
 import { apiErrorMessage } from '../api/client'
-import { RemoteServerSection } from '../components/remote-server-ui'
+import { useDeployment } from '../state/deployment'
+import { fleetInventory, inventoryCountText, registrationCountText, visibleNodeServers } from '../lib/fleet-inventory'
+import { RemoteImportDialog, RemoteServerSection } from '../components/remote-server-ui'
 import { useRuntimeNodes, useRemoteText } from '../lib/use-remote-servers'
 
 const ImportServerDialog = lazyChunk(() => import('../components/import-server-dialog').then((m) => ({ default: m.ImportServerDialog })))
@@ -34,6 +36,10 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<ServerFilter>('All servers')
   const [registry, setRegistry] = useState<RegistryState | null>(null)
+  const deployment = useDeployment()
+  const localEnabled = deployment.localRuntime
+  const [nodeImportOpen, setNodeImportOpen] = useState(false)
+  const [selectedNode, setSelectedNode] = useState('all')
   const [importOpen, setImportOpen] = useState(false)
   const [removalHistory, setRemovalHistory] = useState<ServerRemovalOperation[]>([])
   const [unregisteredServers, setUnregisteredServers] = useState<UnregisteredServer[]>([])
@@ -62,13 +68,19 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
   const unavailableLocal = currentRegistry?.status === 'unavailable'
   const t=useRemoteText()
   const remote = useRuntimeNodes(Boolean(snapshot))
-  const remoteTotal = remote.nodes.reduce((n, node) => n + node.servers.length, 0)
-  const remoteRunning = remote.failed ? 0 : remote.nodes.reduce((n, node) => n + (node.online ? node.servers.filter(s => s.state === 'running').length : 0), 0)
+  const visibleNodes = remote.nodes.filter(node => selectedNode === 'all' || selectedNode === node.id)
+  const onlineNodes = remote.failed ? [] : remote.nodes.filter(node => node.online)
+  const includeLocal = localEnabled && (selectedNode === 'all' || selectedNode === 'local')
+  const inventoryKnown = !remote.loading && !remote.failed && deployment.status === 'ready'
+  const counts = fleetInventory(visibleNodes, includeLocal ? localServers.map(s=>s.runtimeStatus) : [], {
+    inventoryKnown, localKnown: !includeLocal || (!loadingLocal && !unavailableLocal),
+  })
+  const anyOffline = visibleNodes.some(node => !node.online)
   const loadLocal = useCallback(async () => {
     const lifetime = activeRegistry.current
     // Delayed continuations from import/restore/cleanup must not become the latest
     // request after the page unmounts or its user/role changes.
-    if (!lifetime || lifetime.scope !== localScope || !localScope.userId) return
+    if (!localEnabled || !lifetime || lifetime.scope !== localScope || !localScope.userId) return
     const request = new AbortController()
     const previous = lifetime.request
     lifetime.request = request
@@ -98,7 +110,7 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
         error: message,
       }))
     }
-  }, [localScope])
+  }, [localScope, localEnabled])
   useLayoutEffect(() => {
     const lifetime: NonNullable<typeof activeRegistry.current> = { scope: localScope }
     activeRegistry.current = lifetime
@@ -120,17 +132,17 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
   }, [])
   useEffect(() => { void loadLocal() }, [loadLocal])
   useEffect(() => {
-    if (!isAdmin) { setRemovalHistory([]); return }
+    if (!isAdmin || !localEnabled) { setRemovalHistory([]); return }
     const controller = new AbortController()
     void getServerRemovalHistory(controller.signal).then(setRemovalHistory).catch(() => undefined)
     return () => controller.abort()
-  }, [isAdmin])
+  }, [isAdmin, localEnabled])
   useEffect(() => {
-    if (!snapshot) { setUnregisteredServers([]); setUnregisteredError(null); return }
+    if (!snapshot || !localEnabled) { setUnregisteredServers([]); setUnregisteredError(null); return }
     const controller = new AbortController()
     void loadUnregistered(controller.signal)
     return () => controller.abort()
-  }, [snapshot, loadUnregistered])
+  }, [snapshot, loadUnregistered, localEnabled])
 
   const restoreRegistration = async (server: UnregisteredServer) => {
     if (!isAdmin && !window.confirm(t('Restore this registration without restoring previous access grants?', 'Восстановить эту регистрацию без возврата прежних прав доступа?'))) return
@@ -176,28 +188,34 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
     return matchesStatus && `${server.name} ${server.software} ${server.version ?? ''} ${server.port ?? ''}`.toLowerCase().includes(query.toLowerCase())
   }), [localServers, filter, query])
   return <div className="page-stack"><ChooseServerNotice />
-    <PageHeading tourTarget="page-servers" title="Servers" actions={isAdmin ? <div className="servers-page-actions"><Button icon={Plus} onClick={onCreate}>Create server</Button><Button kind="primary" icon={FolderSearch} onClick={() => setImportOpen(true)}>Import from ZIP</Button></div> : undefined} />
-    {unavailableLocal && <div className="monitor-offline-banner" role="status"><span><Wifi size={16} /><strong>Local server inventory unavailable</strong><small>{localError}</small></span><Button icon={RefreshCw} onClick={() => void loadLocal()}>Retry</Button></div>}
-    <div className="list-toolbar"><div className="filter-tabs" role="tablist" aria-label="Filter servers">{(['All servers', 'Running', 'Other'] as const).map((item) => <button key={item} role="tab" aria-selected={filter === item} className={filter === item ? 'selected' : ''} onClick={() => setFilter(item)}>{item}<span>{item === 'All servers' ? localServers.length + remoteTotal : item === 'Running' ? localServers.filter((server) => server.runtimeStatus === 'running').length + remoteRunning : localServers.filter((server) => server.runtimeStatus !== 'running').length + remoteTotal - remoteRunning}</span></button>)}</div>
+    <PageHeading tourTarget="page-servers" title="Servers" actions={isAdmin ? <div className="servers-page-actions"><Button icon={Plus} onClick={onCreate}>Create server</Button>{localEnabled && <Button icon={FolderSearch} onClick={() => setImportOpen(true)}>Import from ZIP</Button>}<Button kind="primary" icon={FolderSearch} disabled={!onlineNodes.length || deployment.status !== 'ready'} onClick={() => setNodeImportOpen(true)}>{t('Import from node','Импорт с узла')}</Button></div> : undefined} />
+    {includeLocal && unavailableLocal && <div className="monitor-offline-banner" role="status"><span><Wifi size={16} /><strong>Local server inventory unavailable</strong><small>{localError}</small></span><Button icon={RefreshCw} onClick={() => void loadLocal()}>Retry</Button></div>}
+
+    {(remote.nodes.length > 0 || selectedNode !== 'all') && <label className="history-filter-row" data-no-translate>{t('Node','Узел')} <select aria-label={t('Filter by node','Фильтр по узлу')} value={selectedNode} onChange={event=>setSelectedNode(event.target.value)}><option value="all">{t('All nodes','Все узлы')}</option>{localEnabled && <option value="local">{t('Legacy local runtime','Прежняя локальная установка')}</option>}{remote.nodes.map(node=><option value={node.id} key={node.id}>{node.name}</option>)}</select></label>}
+    <div className="list-toolbar"><div className="filter-tabs" role="tablist" aria-label="Filter servers">{(['All servers', 'Running', 'Other'] as const).map((item) => <button key={item} role="tab" aria-selected={filter === item} className={filter === item ? 'selected' : ''} onClick={() => setFilter(item)}>{item}<span>{item === 'All servers' ? registrationCountText(counts.total) : inventoryCountText(item === 'Running' ? counts.running : counts.other)}</span></button>)}</div>
       <label className="inline-search"><Search size={15} /><input aria-label="Search servers" placeholder="Search servers" value={query} onChange={(event) => setQuery(event.target.value)} /></label></div>
     <section className="local-server-section" aria-labelledby="local-servers-title">
-      <div className="section-heading"><div><h2 id="local-servers-title">Registered servers</h2></div><Badge tone={unavailableLocal ? 'warn' : localServers.length ? 'good' : 'neutral'}>{loadingLocal ? 'Loading' : unavailableLocal ? 'Unavailable' : `${localServers.length} registered`}</Badge></div>
-      {loadingLocal && !localServers.length ? <div className="local-server-empty"><span className="loading-pulse" /><span>Reading the local registry…</span></div> : unavailableLocal && !localServers.length ? null : localFiltered.length ? <div className="local-server-grid">{localFiltered.map((server) => {
+      <div className="section-heading"><div><h2 id="local-servers-title">Registered servers</h2></div><Badge tone={counts.total.complete ? counts.total.value ? 'good' : 'neutral' : 'warn'}>{(includeLocal && loadingLocal) || remote.loading || deployment.status === 'loading' ? 'Loading' : (includeLocal && unavailableLocal || remote.failed || deployment.status !== 'ready') && !counts.total.value ? 'Unavailable' : counts.total.complete ? pluralCount(counts.total.value, currentLocale(), {en:['registered','registered'], ru:['зарегистрирован','зарегистрировано','зарегистрировано']}) : t(`Last known: ${counts.total.value || '—'}`, `Последние данные: ${counts.total.value || '—'}`)}</Badge></div>
+      {(remote.failed || anyOffline) && <p role="status">{t('Some node inventories cannot be refreshed. Offline servers show their last known registration, not a live process state.', 'Данные части узлов недоступны. Регистрации отключённых узлов показаны по последним сведениям, без текущего состояния процессов.')}</p>}
+      {includeLocal && (loadingLocal && !localServers.length ? <div className="local-server-empty"><span className="loading-pulse" /><span>Reading the local registry…</span></div> : unavailableLocal && !localServers.length ? null : localFiltered.length ? <div className="local-server-grid">{localFiltered.map((server) => {
         const runtimeStatus = server.runtimeStatus ?? 'stopped'
         const tone = runtimeStatus === 'running' ? 'good' : runtimeStatus === 'crashed' || runtimeStatus === 'error' ? 'danger' : runtimeStatus === 'external/unmanaged' ? 'warn' : 'neutral'
         const portText = server.portStatus === 'valid' ? String(server.port) : translateText(serverPortIssueText(server.portErrorCode) ?? 'Not detected', currentLocale())
         return <Link className="local-server-card-link" to={`/servers/${server.id}/overview`} key={server.id}><Card className="local-server-card"><div className="local-server-card-header"><span className="local-server-icon"><Server size={17} /></span><div><strong data-no-translate>{server.name}</strong><small>{server.source === 'imported' ? 'Imported folder' : 'Created by MMSManager'}</small></div><Badge tone={tone}>{runtimeStatus === 'external/unmanaged' ? 'Unmanaged' : runtimeStatus[0]!.toUpperCase() + runtimeStatus.slice(1)}</Badge></div><div className="local-server-facts"><div><span>Software</span><strong>{server.software === 'unknown' ? translateText('Unknown', currentLocale()) : <SoftwareIdentity software={server.software} version={server.version} />}</strong></div><div><span>Game port</span><strong>{portText}</strong></div><div><span>Memory</span><strong><span data-no-translate>{server.minMemoryMb}–{server.maxMemoryMb}</span> MB</strong></div><div><span>EULA</span><strong>{server.eula === 'accepted' ? 'Accepted' : server.eula === 'not-accepted' ? 'Not accepted' : 'Not found'}</strong></div></div>{server.worldFolders.length > 0 && <div className="local-server-worlds" data-no-translate>Detected folders {server.worldFolders.join(' · ')}</div>}<div className="local-server-card-footer"><span>{server.managed ? 'Process controls available' : 'Imported · read only'}</span><span>Open details <ChevronRight size={13} /></span></div></Card></Link>
-      })}</div> : <Card className="local-server-empty-card"><div className="empty-list"><FolderSearch size={20} /><strong>{localServers.length ? 'No servers match this filter' : 'No local servers registered'}</strong><span>{localServers.length ? 'Try another name or state.' : isAdmin ? 'Create a managed server or import a folder inside an allowed root.' : 'An administrator has not added a local server yet.'}</span></div></Card>}
+      })}</div> : null)}
+      <RemoteServerSection nodes={visibleNodes} failed={remote.failed} query={query} filter={filter} />
+       {counts.total.value > 0 && !visibleNodeServers(visibleNodes, remote.failed, query, filter).length && (!includeLocal || !localFiltered.length) && <p className="local-server-empty">{t('No servers match this filter','Нет серверов, соответствующих фильтру')}</p>}
+      {counts.total.complete && !counts.total.value && <Card className="local-server-empty-card"><div className="empty-list"><FolderSearch size={20}/><strong>{localEnabled && !remote.nodes.length ? 'No local servers registered' : t('No registered servers','Нет зарегистрированных серверов')}</strong><span>{isAdmin ? t('Connect an online game node to create or import a server.', 'Подключите игровой узел, чтобы создать или импортировать сервер.') : t('No servers have been assigned to your account.', 'Вашей учётной записи не назначены серверы.')}</span></div></Card>}
     </section>
-    {(isAdmin || remote.nodes.length > 0) && <RemoteServerSection {...remote} query={query} filter={filter} />}
-    {remote.nodes.some(node=>node.retained?.length)&&<Card>
-      <div className="section-heading"><h2>{t('Remote registrations and recovery','Удалённые регистрации и восстановление')}</h2></div>
-      {remote.nodes.flatMap(node=>(node.retained??[]).map(server=><div className="local-runtime-controls" key={node.id+':'+server.id}>
+    {isAdmin && nodeImportOpen && <RemoteImportDialog nodes={onlineNodes} close={()=>setNodeImportOpen(false)}/>}
+    {visibleNodes.some(node=>node.retained?.length)&&<Card>
+      <div className="section-heading"><h2>{t('Node registrations and recovery','Регистрации узлов и восстановление')}</h2></div>
+      {visibleNodes.flatMap(node=>(node.retained??[]).map(server=><div className="local-runtime-controls" key={node.id+':'+server.id}>
         <Archive size={16}/><strong data-no-translate>{server.name}</strong><span data-no-translate>{node.name}</span>
         <Link className="button button-secondary" to={'/servers/nodes/'+node.id+'/'+server.id+'/danger-zone'}>{server.lifecycleState==='retained'?t('Restore registration','Восстановить регистрацию'):t('View recovery status','Состояние восстановления')}</Link>
       </div>))}
     </Card>}
-    {(isAdmin || unregisteredServers.length > 0) && <section className="unregistered-servers-section" aria-labelledby="unregistered-servers-title">
+    {includeLocal && (isAdmin || unregisteredServers.length > 0) && <section className="unregistered-servers-section" aria-labelledby="unregistered-servers-title">
       <div className="section-heading"><div><h2 id="unregistered-servers-title">{translateText('Unregistered servers', currentLocale())}</h2><p>{translateText('Server folders kept when their registration was removed.', currentLocale())}</p></div><Badge>{unregisteredServers.length}</Badge></div>
       {(restoreError || discardError) && <div className="local-backup-message is-error" role="alert"><AlertTriangle size={15} /><span>{restoreError ?? discardError}</span></div>}
       {unregisteredError && <div className="local-backup-message is-error" role="alert"><AlertTriangle size={15} /><span>{unregisteredError}</span><Button icon={RefreshCw} onClick={() => void loadUnregistered()}>{translateText('Retry', currentLocale())}</Button></div>}
@@ -208,7 +226,7 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
           {isAdmin && <Button kind="danger" icon={Trash2} disabled={Boolean(restoringServerId || discardingRegistration)} onClick={() => { setDiscardingRegistration(server); setDiscardConfirmation(''); setDiscardError(null) }}>{translateText('Delete registration', currentLocale())}</Button>}</div>
       </Card>)}</div>)}
     </section>}
-    {isAdmin && removalHistory.length > 0 && <section className="server-removal-history" aria-labelledby="server-removal-history-title">
+    {includeLocal && isAdmin && removalHistory.length > 0 && <section className="server-removal-history" aria-labelledby="server-removal-history-title">
       <details><summary id="server-removal-history-title">{translateText('Removed server history', currentLocale())}<Badge>{removalHistory.length}</Badge></summary>
         <div className="server-removal-history-list">{removalHistory.map((item) => <article className="server-removal-history-row" key={item.id}>
           <div><strong data-no-translate>{item.serverName}</strong><span>{translateText(item.mode === 'unregister' ? 'Unregistered · files kept' : item.state === 'purged' ? 'Permanent deletion completed' : item.state === 'recovery-required' ? 'Recovery needed' : item.state === 'failed' ? 'Removal failed' : 'Permanent deletion pending', currentLocale())}</span>
@@ -217,7 +235,7 @@ export function ServersPage({ onCreate }: { onCreate: () => void }) {
         </article>)}</div>
       </details>
     </section>}
-    {isAdmin && importOpen && inventory && <ChunkBoundary onDismiss={() => setImportOpen(false)}><ImportServerDialog roots={inventory.importRoots} onClose={() => setImportOpen(false)} onImported={() => loadLocal()} /></ChunkBoundary>}
+    {localEnabled && isAdmin && importOpen && inventory && <ChunkBoundary onDismiss={() => setImportOpen(false)}><ImportServerDialog roots={inventory.importRoots} onClose={() => setImportOpen(false)} onImported={() => loadLocal()} /></ChunkBoundary>}
     {retryingRemoval && <div className="overlay-scrim"><section className="local-file-dialog server-removal-dialog" role="dialog" aria-modal="true" aria-labelledby="server-removal-retry-title">
       <div className="local-file-dialog-heading"><span className="server-removal-dialog-icon"><AlertTriangle size={17} /></span><div><h3 id="server-removal-retry-title">{translateText('Retry permanent cleanup', currentLocale())}</h3>
         <p>{retryingRemoval.errorMessage ? translateText(retryingRemoval.errorMessage, currentLocale()) : translateText('A previous deletion stopped before cleanup completed.', currentLocale())}</p></div></div>

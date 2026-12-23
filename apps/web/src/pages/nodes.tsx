@@ -164,6 +164,11 @@ export function NodesPage() {
                   'Configure an HTTPS panel origin before registering a node.',
                   'Перед регистрацией укажите HTTPS-адрес панели.',
                 )
+              : error === 'NODE_ARCHIVE_REFERENCE'
+                ? t(
+                    'Archived server history references this node. Revoke its credentials to disconnect it; keep the node record.',
+                    'Архив истории серверов связан с этим узлом. Для отключения отзовите его ключи; запись об узле нужно сохранить.',
+                  )
               : error === 'NODE_LIMIT_REACHED'
                 ? t(
                     'Node limit reached. Remove an unused revoked node.',
@@ -238,8 +243,8 @@ export function NodesPage() {
             icon={Network}
             title={t('No nodes registered', 'Узлов пока нет')}
             detail={t(
-              'Your local servers work independently. Register a machine above when you are ready.',
-              'Локальным серверам агент не нужен. Когда понадобится, зарегистрируйте машину выше.',
+              'Register a game host to create or manage servers, including an agent on this machine.',
+              'Зарегистрируйте игровой узел, чтобы создавать серверы и управлять ими. Агент может работать и на этой машине.',
             )}
           />
         </Card>

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useState } from 'react'
+import { RuntimeNodesContext } from '../state/runtime-nodes-context'
 import { observationDeadline } from './observation-deadline'
 import { ApiRequestError } from '../api/client'
 import { useUiPreferences } from '../i18n/locale-context'
 import { getRemoteCommand, getRuntimeNodes, type RemoteCommand, type RuntimeNode } from '../api/remote-servers'
 
-export function useRuntimeNodes(active = true) {
+export function useRuntimeNodePolling(active = true) {
   const [nodes, setNodes] = useState<RuntimeNode[]>([])
   const [failed, setFailed] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -29,7 +30,15 @@ export function useRuntimeNodes(active = true) {
     void poll()
     return () => { controller.abort(); clearTimeout(timer) }
   }, [active, revision])
-  return { nodes: active ? nodes : [], failed: active && failed, loading: active && loading, refresh: () => setRevision(n => n + 1) }
+  const refresh = useCallback(() => setRevision(n => n + 1), [])
+  return { nodes: active ? nodes : [], failed: active && failed, loading: active && loading, refresh }
+}
+
+export function useRuntimeNodes(active = true) {
+  const shared = useContext(RuntimeNodesContext)
+  const standalone = useRuntimeNodePolling(active && shared === null)
+  if (!active || shared === null) return standalone
+  return shared
 }
 
 export const pendingRemote = (job: RemoteCommand | null) => job?.status === 'queued' || job?.status === 'received' || job?.status === 'unconfirmed'
@@ -71,5 +80,5 @@ export function useRemoteReceipt(nodeId: string, receipt: RemoteCommand | null, 
 
 export function useRemoteText() {
   const { language } = useUiPreferences()
-  return (en: string, ru: string) => language === 'ru' ? ru : en
+  return useCallback((en: string, ru: string) => language === 'ru' ? ru : en,[language])
 }

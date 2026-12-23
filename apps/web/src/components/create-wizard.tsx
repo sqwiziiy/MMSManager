@@ -1,9 +1,13 @@
+import {ApiRequestError} from '../api/client'
+import {installPortText,portFailure,type PortCheck} from '../lib/install-port'
+import {useInstallPort} from '../lib/use-install-port'
 import { TourInvitation } from '../onboarding/invitation'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Check, ChevronLeft, ChevronRight, CircleAlert, Cpu, Download, Folder, HardDrive, Layers3, LoaderCircle, MemoryStick, Server, ShieldCheck, X } from 'lucide-react'
 import type { InstallOperation, InstallSoftware, JavaRuntime, ServerInstallRequest, ServerTemplate } from '@mmsmanager/shared'
 import { cancelServerInstall, createServerInstall, getServerInstall, getJavaRuntimes, scanJavaRuntimes } from '../api/servers'
+import { useDeployment } from '../state/deployment'
 import { useAuth } from '../state/use-auth'
 import { Button, IconButton } from './ui'
 import { javaRuntimeLabel } from '../lib/java-runtime'
@@ -30,6 +34,7 @@ const softwareOptions: { id: InstallSoftware; title: string; description: string
 
 export function CreateServerWizard({ onClose, preset }: { onClose: () => void; preset?: ServerTemplate }) {
   const auth = useAuth()
+  const deployment = useDeployment()
   const navigate = useNavigate()
   const isAdmin = auth.snapshot?.user.role === 'administrator'
   const t = useRemoteText()
@@ -41,7 +46,7 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
   const onlineNodes = remoteFailed ? [] : remoteNodes.filter(node => node.online)
   const remoteAvailable = onlineNodes.some(node => node.id === target)
   const [step, setStep] = useState<WizardStep>('details')
-  const [name, setName] = useState(preset?.name ?? 'Local community server')
+  const [name, setName] = useState(preset?.name ?? (deployment.localRuntime ? 'Local community server' : t('Community server','Игровой сервер')))
   const [directoryName, setDirectoryName] = useState(() => {
     const safe = (preset?.name ?? 'community-server').toLowerCase().replace(/[^a-z0-9._ -]+/g, '-').replace(/^[^a-z0-9]+/, '').trim().replace(/\s+/g, '-').slice(0, 64)
     return safe && safe !== '.' && safe !== '..' ? safe : 'server-from-template'
@@ -55,7 +60,12 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
   const [javaError, setJavaError] = useState('')
   const [minMemoryMb, setMinMemoryMb] = useState(preset?.minMemoryMb ?? 1024)
   const [maxMemoryMb, setMaxMemoryMb] = useState(preset?.maxMemoryMb ?? 4096)
-  const [port, setPort] = useState(25565)
+  const [portText,setPortText]=useState('25565')
+  const [portRevision,setPortRevision]=useState(0)
+  const [preservedTarget,setPreservedTarget]=useState<{target:string;directory:string}|null>(null)
+  const blockedDirectory=preservedTarget?.target===target&&preservedTarget.directory===directoryName.trim()
+  const [rejectedPort,setRejectedPort]=useState<PortCheck|null>(null)
+  const clearPortResult=()=>{setRejectedPort(null);setPortRevision(v=>v+1)}
   const [eulaAccepted, setEulaAccepted] = useState(false)
   const [operation, setOperation] = useState<InstallOperation | null>(null)
   const [cancelling, setCancelling] = useState(false)
@@ -70,17 +80,25 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
   const presetNotice = preset && preset.software === software && versionSelection.catalog && !versionSelection.catalog.versions.includes(preset.version)
     ? `The saved ${preset.software} ${preset.version} version is no longer listed. Choose an available version below.` : ''
   const javaCompatible = Boolean(selectedRuntime && requiredJavaMajor && selectedRuntime.major >= requiredJavaMajor)
-  const canContinue = step === 'software' ? versionSelection.ready : step === 'resources' ? (target ? remoteAvailable : javaCompatible) : true
+  const targetReady = deployment.status === 'ready' && (target ? remoteAvailable : deployment.localRuntime)
+  const selectedNode=onlineNodes.find(n=>n.id===target)
+  const visibleConflict=!!selectedNode?.servers.some(s=>s.port===Number(portText))
+  const {port,state:observedPort}=useInstallPort(portText,target,portRevision,isAdmin&&(step==='resources'||step==='review')&&!operation&&!remoteReceipt&&!rejectedPort,
+    targetReady,!target||selectedNode?.portPreflightOnline===true,visibleConflict)
+  const portState=rejectedPort??observedPort
+  const portReady=portState==='available'&&port!==null
+  const validMemory=[minMemoryMb,maxMemoryMb].every(n=>Number.isSafeInteger(n)&&n>=512&&n<=131072)&&minMemoryMb<=maxMemoryMb
+  const canContinue = targetReady && (step === 'software' ? versionSelection.ready : step === 'resources' ? (target ? remoteAvailable : javaCompatible) && portReady && validMemory : true)
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && !operation && onClose()
+    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && !submitting && !operation && !remoteReceipt && onClose()
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, operation])
+  }, [onClose, operation, remoteReceipt, submitting])
 
 
   useEffect(() => {
-    if (!isAdmin || target) return
+    if (!isAdmin || !deployment.localRuntime || target) return
     const controller = new AbortController()
     void getJavaRuntimes(controller.signal).then((found) => {
       if (controller.signal.aborted) return
@@ -88,7 +106,7 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
       setJavaPath((current) => current || found[0]?.path || '')
     }).catch((error: unknown) => { if (!controller.signal.aborted) setJavaError(message(error)) })
     return () => controller.abort()
-  }, [isAdmin, target])
+  }, [isAdmin, deployment.localRuntime, target])
 
   const operationId = operation?.id
   const operationStatus = operation?.status
@@ -114,6 +132,7 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
   const normalizedDirectory = useMemo(() => directoryName.trim(), [directoryName])
 
   const refreshJava = async () => {
+    if (!isAdmin || !deployment.localRuntime || target) return
     setJavaLoading(true)
     setJavaError('')
     try {
@@ -128,8 +147,18 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
     setSoftware(next)
   }
 
+  // A terminal rejection is different from loss of the acknowledgement. Only the
+  // former unlocks corrections; an uncertain receipt continues polling its own ID.
+  useEffect(()=>{
+    const remote=remoteReceipt?.status==='failed'?portFailure(remoteReceipt.error):undefined
+    const local=operation?.status==='failed'?portFailure(operation.error?.code):undefined
+    if(!remote&&!local)return
+    if(remoteReceipt?.error?.endsWith('_PARTIAL_PRESERVED')||operation?.partialDirectory)setPreservedTarget({target,directory:directoryName.trim()})
+    setRemoteReceipt(null);setOperation(null);setRejectedPort(remote??local!);setStep('resources')
+  },[remoteReceipt,operation,target,directoryName])
+
   const submit = async () => {
-    if (!isAdmin || !versionSelection.ready || submitting || (target ? !remoteAvailable || !eulaAccepted || remoteSubmitUnconfirmed : !javaPath || !javaCompatible)) return
+    if (!isAdmin || !targetReady || blockedDirectory || !versionSelection.ready || !portReady || port===null || !validMemory || submitting || (target ? !remoteAvailable || !eulaAccepted || remoteSubmitUnconfirmed : !javaPath || !javaCompatible)) return
     setSubmitting(true)
     setActionError('')
     const input: Omit<ServerInstallRequest, 'javaPath'> = {
@@ -147,7 +176,12 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
         setOperation(started)
       }
     } catch (error) {
-      if (target) setRemoteSubmitUnconfirmed(true)
+      const refused=error instanceof ApiRequestError?portFailure(error.code):undefined
+      if(refused){
+        if(error instanceof ApiRequestError&&error.code?.endsWith('_PARTIAL_PRESERVED'))setPreservedTarget({target,directory:directoryName.trim()})
+        setRejectedPort(refused);setStep('resources')
+      }
+      else if(target && !(error instanceof ApiRequestError && error.status>=400 && error.status<500))setRemoteSubmitUnconfirmed(true)
       else setActionError(message(error))
     } finally { setSubmitting(false) }
   }
@@ -165,9 +199,9 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
     finally { setCancelling(false) }
   }
 
-  return <div className="overlay-scrim wizard-scrim" onMouseDown={(event) => event.target === event.currentTarget && !operation && onClose()}>
+  return <div className="overlay-scrim wizard-scrim" onMouseDown={(event) => event.target === event.currentTarget && !submitting && !operation && !remoteReceipt && onClose()}>
     <section className="wizard-dialog install-wizard" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
-      <div className="wizard-header install-wizard-header"><div><div className="wizard-kicker"><span className="wizard-kicker-icon"><Server size={14} /></span> Server setup</div><h2 id="wizard-title">Create server</h2><p>Downloads from official providers into a new managed directory.</p></div><IconButton icon={X} label="Close server setup" onClick={onClose} disabled={installing || cancelling} /></div>
+      <div className="wizard-header install-wizard-header"><div><div className="wizard-kicker"><span className="wizard-kicker-icon"><Server size={14} /></span> Server setup</div><h2 id="wizard-title">Create server</h2><p>Downloads from official providers into a new managed directory.</p></div><IconButton icon={X} label="Close server setup" onClick={onClose} disabled={submitting || installing || cancelling} /></div>
       {!operation && !remoteReceipt && <TourInvitation id="wizard"/>}
       {!operation && !remoteReceipt && <div className="wizard-steps" aria-label="Creation steps">{steps.map((item, index) => <div data-guide-target={`wizard-${item.id}`} className={`wizard-step ${step === item.id ? 'active' : ''} ${index < currentIndex ? 'complete' : ''}`} key={item.id}><span>{index < currentIndex ? <Check size={13} /> : `0${index + 1}`}</span><small>{item.label}</small>{index < steps.length - 1 && <i />}</div>)}</div>}
 
@@ -176,6 +210,7 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
         <RemoteReceiptNotice command={remoteReceipt} lost={remoteLost}/>
         <div className="install-progress-actions">
           {remoteReceipt.status==='succeeded' && remoteReceipt.serverId && <Button kind="primary" onClick={()=>{onClose();navigate(`/servers/nodes/${target}/${remoteReceipt.serverId}/overview`)}}>{t('Open server','Открыть сервер')}</Button>}
+          {remoteReceipt.status==='failed' && <Button onClick={()=>{setActionError(remoteReceipt.error?translateApiError(remoteReceipt.error,remoteReceipt.error,currentLocale()):'');setRemoteReceipt(null);setStep('details')}}>{t('Edit configuration','Изменить параметры')}</Button>}
           <Button onClick={onClose}>{t('Close','Закрыть')}</Button>
         </div>
       </div> : operation ? <div className="install-progress-view" aria-live="polite">
@@ -205,13 +240,16 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
       </div> : <>
         {!isAdmin ? <div className="install-locked"><ShieldCheck size={26} /><strong>Administrator access required</strong><p>Members can view the local inventory but cannot install servers.</p></div> : <>
           <div className="wizard-body install-wizard-body">
+            {step==='details' && actionError && <p role="alert">{actionError}</p>}
+            {blockedDirectory && <div role="alert" data-no-translate className="install-error-inline"><span>{t('The unfinished installation folder was preserved. Choose a new folder name in Details; nothing will be overwritten or retried automatically.','Каталог незавершённой установки сохранён. Укажите другое имя папки на шаге «Сведения». Файлы не будут перезаписаны; автоматического повтора не будет.')} <bdi>{directoryName}</bdi></span>{step!=='details'&&<Button kind="secondary" onClick={()=>setStep('details')}>{t('Change folder','Изменить папку')}</Button>}</div>}
             {step === 'details' && <div className="wizard-step-content"><div className="wizard-step-intro"><span className="wizard-content-icon"><Folder size={18} /></span><div><h3>Choose a name and folder</h3><p>Every install uses a new, dedicated directory.</p></div></div>
-              {(onlineNodes.length>0 || target) && <div data-guide-target="wizard-target" className="remote-install-target" data-no-translate>
-                <FieldWizard label={t('Install on','Место установки')}><select value={target} onChange={(event)=>setTarget(event.target.value)}>
-                  <option value="">{t('Local machine','Локальная машина')}</option>
+              {(!deployment.localRuntime || onlineNodes.length>0 || target) && <div data-guide-target="wizard-target" className="remote-install-target" data-no-translate>
+                <FieldWizard label={t('Install on','Место установки')}><select value={target} onChange={(event)=>{clearPortResult();setTarget(event.target.value)}}>
+                  <option value="">{deployment.localRuntime ? t('Local machine','Локальная машина') : t('Select an online game node','Выберите игровой узел в сети')}</option>
                   {target&&!remoteAvailable&&<option value={target}>{t('Selected node is offline','Выбранный узел не в сети')}</option>}
                   {onlineNodes.map(node=><option key={node.id} value={node.id}>{node.name}</option>)}
                 </select></FieldWizard>
+                {!deployment.localRuntime && !onlineNodes.length && <small role="status">{t('An online node is required. The panel does not host game processes.', 'Требуется узел в сети. Сама панель не запускает игровые процессы.')}</small>}
               </div>}
               <FieldWizard label="Server name"><input autoFocus value={name} maxLength={60} onChange={(event) => setName(event.target.value)} placeholder="e.g. Alder community" /></FieldWizard>
               <FieldWizard label="New directory name" hint="Created in a new managed server folder."><input value={directoryName} maxLength={64} onChange={(event) => setDirectoryName(event.target.value)} placeholder="alder-community" /></FieldWizard>
@@ -226,13 +264,15 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
               {presetNotice && <div className="install-error-inline"><CircleAlert size={15} /><span>{presetNotice}</span></div>}
             </div>}
             {step === 'resources' && <div className="wizard-step-content"><div className="wizard-step-intro"><span className="wizard-content-icon"><MemoryStick size={18} /></span><div><h3>Assign Java and resources</h3><p>Java is selected for this server only.</p></div></div>
-              {!target ? <><div className="install-java-row"><FieldWizard label="Java runtime"><select aria-label="Java runtime" value={javaPath} onChange={(event) => setJavaPath(event.target.value)} disabled={!runtimes.length}>{runtimes.map((runtime) => <option key={runtime.path} value={runtime.path}>{javaRuntimeLabel(runtime, runtimes)}</option>)}</select></FieldWizard><Button kind="secondary" onClick={() => void refreshJava()} disabled={javaLoading}><LoaderCircle className={javaLoading ? 'spin' : ''} size={14} />{javaLoading ? 'Scanning…' : runtimes.length ? 'Rescan Java' : 'Scan Java'}</Button></div>
+              {!target && deployment.localRuntime ? <><div className="install-java-row"><FieldWizard label="Java runtime"><select aria-label="Java runtime" value={javaPath} onChange={(event) => setJavaPath(event.target.value)} disabled={!runtimes.length}>{runtimes.map((runtime) => <option key={runtime.path} value={runtime.path}>{javaRuntimeLabel(runtime, runtimes)}</option>)}</select></FieldWizard><Button kind="secondary" onClick={() => void refreshJava()} disabled={javaLoading}><LoaderCircle className={javaLoading ? 'spin' : ''} size={14} />{javaLoading ? 'Scanning…' : runtimes.length ? 'Rescan Java' : 'Scan Java'}</Button></div>
               {javaError && <div className="install-error-inline"><CircleAlert size={15} /><span>{javaError}</span></div>}
               {!runtimes.length && <div className="install-info-row"><Cpu size={15} /><span>Java is not scanned automatically. Scan or probe a runtime before installation.</span></div>}
               {requiredJavaMajor && selectedRuntime && selectedRuntime.major < requiredJavaMajor && <div className="install-error-inline"><CircleAlert size={15} /><span>Java {selectedRuntime.major} is too old for this release. Choose Java {requiredJavaMajor} or newer.</span></div>}
               </> : <div className="install-info-row" data-no-translate><Cpu size={15}/><span>{t('The node selects a compatible trusted Java runtime locally.','Узел сам выберет совместимую доверенную среду Java.')}</span></div>}
-              <div className="install-select-grid"><FieldWizard label="Minimum memory (MB)"><input type="number" min={512} max={131072} step={512} value={minMemoryMb} onChange={(event) => setMinMemoryMb(Number(event.target.value))} /></FieldWizard><FieldWizard label="Maximum memory (MB)"><input type="number" min={512} max={131072} step={512} value={maxMemoryMb} onChange={(event) => setMaxMemoryMb(Number(event.target.value))} /></FieldWizard><FieldWizard label="Server port"><input type="number" min={target?1024:1} max={65535} value={port} onChange={(event) => setPort(Number(event.target.value))} /></FieldWizard></div>
-              <div className="install-info-row"><ShieldCheck size={15} /><span>New servers bind to loopback initially. A local port check runs before download.</span></div>
+              <div className="install-select-grid"><FieldWizard label="Minimum memory (MB)"><input type="number" min={512} max={131072} step={512} value={minMemoryMb} onChange={(event) => setMinMemoryMb(Number(event.target.value))} /></FieldWizard><FieldWizard label="Maximum memory (MB)"><input type="number" min={512} max={131072} step={512} value={maxMemoryMb} onChange={(event) => setMaxMemoryMb(Number(event.target.value))} /></FieldWizard><FieldWizard label="Server port"><input id="wizard-server-port" type="text" inputMode="numeric" autoComplete="off" spellCheck={false} aria-invalid={['registered','in-use','invalid'].includes(portState)} aria-describedby="wizard-port-status" value={portText} onChange={(event)=>{clearPortResult();setPortText(event.target.value)}} /></FieldWizard></div>
+              <div id="wizard-port-status" role="status" data-no-translate className={['available','checking'].includes(portState)?'install-info-row':'install-error-inline'}><span>{installPortText(portState,portText,target,t)}</span></div>
+              {(['unavailable','registered','in-use'].includes(portState))&&<Button kind="secondary" onClick={clearPortResult}>{t('Check port again','Проверить порт ещё раз')}</Button>}
+              {!validMemory&&<p role="alert" data-no-translate>{t('Use 512–131072 MB and set the maximum at least as high as the minimum.','Укажите 512–131072 МБ. Максимум не может быть меньше минимума.')}</p>}
             </div>}
             {step === 'review' && <div className="wizard-step-content"><div className="wizard-step-intro"><span className="wizard-content-icon"><Check size={18} /></span><div><h3>Review installation</h3><p>Confirm the provider, directory and startup settings.</p></div></div>
               <div className="wizard-review-card"><div className="wizard-review-banner"><span className="wizard-review-mark"><Server size={18} /></span><div><strong>{name || 'Untitled server'}</strong><small>New server · stopped after install</small></div></div><div className="wizard-review-grid"><div><span>Software</span><strong>{softwareTitle} {version}{needsLoader && loaderVersion ? ` · ${loaderVersion}` : software === 'paper' && paperBuild ? ` · build ${paperBuild}` : ''}</strong></div>{software === 'fabric' && <div><span>Fabric installer</span><strong data-no-translate>{installerVersion}</strong></div>}<div><span>Java</span><strong>{target ? t('Selected on node','Выбирается на узле') : selectedRuntime ? `${selectedRuntime.vendor ?? 'Java'} ${selectedRuntime.major} · ${requiredJavaMajor}+` : 'Not selected'}</strong></div><div><span>Memory</span><strong>{minMemoryMb}–{maxMemoryMb} MB</strong></div><div><span>Port</span><strong>{port}</strong></div><div><span>Folder</span><strong>{normalizedDirectory || 'Not selected'}</strong></div><div><span>Network</span><strong>Loopback only</strong></div></div></div>
@@ -240,11 +280,12 @@ export function CreateServerWizard({ onClose, preset }: { onClose: () => void; p
               <label className="install-eula-check"><input type="checkbox" checked={eulaAccepted} onChange={(event) => setEulaAccepted(event.target.checked)} /><span>I have read and accept the <a href="https://www.minecraft.net/en-us/eula" target="_blank" rel="noreferrer">Minecraft EULA</a>.</span></label>
               <div className="install-info-row"><ShieldCheck size={15} /><span>The install records <code>eula=true</code> only if you check this box. Otherwise it writes <code>eula=false</code> and the server cannot start.</span></div>
               {target && <p data-no-translate>{t('Target node','Узел')}: {onlineNodes.find(node=>node.id===target)?.name??t('Offline','Не в сети')}</p>}
+              {!portReady && <p role="status" data-no-translate>{installPortText(portState,portText,target,t)}</p>}
               {remoteSubmitUnconfirmed && <p role="alert" data-no-translate>{t('The panel did not confirm submission. Check Servers before trying again.','Панель не подтвердила приём. Проверьте список серверов перед повтором.')}</p>}
               {actionError && <div className="install-error-inline"><CircleAlert size={15} /><span>{actionError}</span></div>}
             </div>}
           </div>
-          <div className="wizard-footer"><Button kind="quiet" icon={ChevronLeft} onClick={() => currentIndex === 0 ? onClose() : setStep(steps[currentIndex - 1]!.id)}>{currentIndex === 0 ? 'Cancel' : 'Back'}</Button><span className="wizard-footer-note">Step {currentIndex + 1} of {steps.length}</span>{step === 'review' ? <Button kind="primary" icon={Download} iconSide="right" onClick={() => void submit()} disabled={submitting || (target ? !remoteAvailable || !eulaAccepted || remoteSubmitUnconfirmed : !javaPath || !javaCompatible) || !versionSelection.ready || !name.trim() || !normalizedDirectory || !Number.isInteger(port) || port < (target?1024:1) || port > 65535 || maxMemoryMb < minMemoryMb}>{submitting ? 'Starting…' : 'Install server'}</Button> : <Button kind="primary" icon={ChevronRight} iconSide="right" onClick={next} disabled={!canContinue || step === 'details' && (!name.trim() || !/^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$/.test(normalizedDirectory) || normalizedDirectory === '.' || normalizedDirectory === '..')}>{currentIndex === steps.length - 1 ? 'Review' : 'Continue'}</Button>}</div>
+          <div className="wizard-footer"><Button kind="quiet" icon={ChevronLeft} disabled={submitting} onClick={() => currentIndex === 0 ? onClose() : setStep(steps[currentIndex - 1]!.id)}>{currentIndex === 0 ? 'Cancel' : 'Back'}</Button><span className="wizard-footer-note">Step {currentIndex + 1} of {steps.length}</span>{step === 'review' ? <Button kind="primary" icon={Download} iconSide="right" onClick={() => void submit()} disabled={submitting || !targetReady || blockedDirectory || (target ? !remoteAvailable || !eulaAccepted || remoteSubmitUnconfirmed : !javaPath || !javaCompatible) || !versionSelection.ready || !name.trim() || !normalizedDirectory || !portReady || !validMemory}>{submitting ? 'Starting…' : 'Install server'}</Button> : <Button kind="primary" icon={ChevronRight} iconSide="right" onClick={next} disabled={!canContinue || step === 'details' && (blockedDirectory || !name.trim() || !/^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$/.test(normalizedDirectory) || normalizedDirectory === '.' || normalizedDirectory === '..')}>{currentIndex === steps.length - 1 ? 'Review' : 'Continue'}</Button>}</div>
         </>}
       </>}
     </section>

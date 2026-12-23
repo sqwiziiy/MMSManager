@@ -157,6 +157,7 @@ describe('authenticated local API', () => {
     }]
     javaRuntimes = new JavaRuntimeRegistry(async () => availableJavaRuntimes)
     app = await createApiApp({
+      mode: 'legacy-local',
       db: opened.db,
       collector,
       timeZone: 'Europe/Paris',
@@ -228,6 +229,19 @@ describe('authenticated local API', () => {
     }
     return { cookieHeader, csrfToken, headers: { ...requestHeaders, cookie: cookieHeader, 'x-mms-csrf': csrfToken, 'content-type': 'application/json' } }
   }
+
+  it('offers the legacy installer a CSRF-protected one-port preflight without creating an operation',async()=>{
+    const admin=await bootstrapAdmin()
+    const headers={...requestHeaders,cookie:admin.cookieHeader,'x-mms-csrf':admin.csrfToken}
+    const url='/api/v1/admin/server-installs/port-preflight'
+    const wrong=await app.inject({method:'POST',url,headers,payload:{port:100000}})
+    expect(wrong.statusCode).toBe(400)
+    expect((await app.inject({method:'POST',url,headers:{...headers,'x-mms-csrf':''},payload:{port:25565}})).statusCode).toBe(403)
+    const result=await app.inject({method:'POST',url,headers,payload:{port:65535}})
+    expect(result.statusCode).toBe(200)
+    expect(result.json()).toMatchObject({port:65535,available:result.json().reason==='available'})
+    expect(opened.native.prepare('SELECT count(*) AS n FROM server_install_operations').get()).toEqual({n:0})
+  })
 
   it('returns a client error for an empty JSON transfer cancellation', async () => {
     const admin = await bootstrapAdmin()
@@ -537,6 +551,7 @@ describe('authenticated local API', () => {
     await bootstrapAdmin()
     const origin = 'https://panel.example.test'
     const productionApp = await createApiApp({
+      mode: 'legacy-local',
       db: opened.db, collector, timeZone: 'Europe/Paris', auth, avatars, servers, javaRuntimes,
       monitoringConfig, staticWebDirectory: join(dataDirectory, 'web-dist'), webOrigin: origin,
       apiPort: 4174, secureCookies, now: () => Date.parse('2026-11-23T12:00:00.000Z'),
@@ -751,6 +766,7 @@ describe('authenticated local API', () => {
     }])
     collector = new MachineCollector(opened.db, { read: async () => { throw new Error('Not sampled') } }, 'Europe/Paris')
     app = await createApiApp({
+      mode: 'legacy-local',
       db: opened.db,
       collector,
       timeZone: 'Europe/Paris',
@@ -1533,6 +1549,7 @@ describe('authenticated local API', () => {
       stopTimeoutMs: 1_000, readinessTimeoutMs: 2_000, shutdownTimeoutMs: 1_000,
     }, javaRuntimes)
     app = await createApiApp({
+      mode: 'legacy-local',
       db: opened.db, collector, timeZone: 'Europe/Paris', auth, avatars, servers, javaRuntimes,
       processes: processManager, installFetch: fixtureFetch, webOrigin: WEB_ORIGIN, apiPort: 4174,
       now: () => Date.parse('2026-11-23T12:00:00.000Z'),

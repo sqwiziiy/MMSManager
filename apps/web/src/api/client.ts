@@ -10,6 +10,7 @@ export class ApiRequestError extends Error {
     readonly code: string | null = null,
     readonly kind: ApiErrorKind = 'http',
     readonly requestId: string | null = null,
+    readonly retryAfterMs: number | null = null,
   ) {
     super(message)
     this.name = 'ApiRequestError'
@@ -92,12 +93,18 @@ function payloadMessage(payload: unknown): { message: string | null; code: strin
   return { message, code }
 }
 
-export function apiErrorFromPayload(status: number, payload: unknown, fallback?: string, requestId: string | null = null): ApiRequestError {
+function parseRetryAfter(value: string | null): number | null {
+  if (value === null || value.length > 128) return null
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : (/^[A-Za-z]{3}, /.test(value) ? Date.parse(value) - Date.now() : NaN)
+  return Number.isFinite(delay) ? Math.max(0, delay) : null
+}
+
+export function apiErrorFromPayload(status: number, payload: unknown, fallback?: string, requestId: string | null = null, retryAfterMs: number | null = null): ApiRequestError {
   const detail = payloadMessage(payload)
   const message = detail.message ?? statusFallback(status, fallback)
   const locale = currentLocale()
   const translated = message === detail.code ? remoteFileErrorText(detail.code, locale) : undefined
-  return new ApiRequestError(status, translated ?? translateApiError(message, detail.code, locale), detail.code, errorKind(status), requestId)
+  return new ApiRequestError(status, translated ?? translateApiError(message, detail.code, locale), detail.code, errorKind(status), requestId, retryAfterMs)
 }
 
 export function apiNetworkError(fallback: string): ApiRequestError {
@@ -128,7 +135,7 @@ export async function apiRequestResponse(url: string, init: RequestInit = {}, op
   reportSessionExpiry(response.status, url, options)
   if (!response.ok) {
     const payload: unknown = await response.clone().json().catch(() => null)
-    throw apiErrorFromPayload(response.status, payload, undefined, response.headers.get('x-mms-request-id'))
+    throw apiErrorFromPayload(response.status, payload, undefined, response.headers.get('x-mms-request-id'), parseRetryAfter(response.headers.get('retry-after')))
   }
   return response
 }

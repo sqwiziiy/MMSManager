@@ -25,6 +25,17 @@ require, atomic, read, trusted, sync = archive.require, archive.atomic, archive.
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 ENTRY = "apps/api/dist/server.js"
 
+# This entry is part of the checked package format. Do not select a runtime role
+# using a user-supplied request, host name or the presence of a Java installation.
+SUPERVISOR = "apps/api/dist/nodes/runtime-supervisor.js"
+WORLD_HELPER = "apps/api/dist/servers/world-trash-fs.py"
+CONTROLLER_ENTRY = b"""// Packaged control-plane entry. The source checkout retains an explicit legacy mode.
+if (process.env.MMSMANAGER_PANEL_MODE && process.env.MMSMANAGER_PANEL_MODE !== 'controller') {
+  throw new Error('This is a controller-only package. Keep the prior installation for legacy games; see the migration guide.');
+}
+process.env.MMSMANAGER_PANEL_MODE = 'controller';
+"""
+
 
 def wire(obj):
     return (json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -85,10 +96,14 @@ def verify_unpack(path, digest, dest):
     require(0 < size <= archive.PACKED, "invalid artifact size")
     archive.unpack(path, {"bytes": size, "sha256": digest}, dest, ENTRY)
     meta = archive.strict_json(read(dest / "panel-artifact.json", 16 * 1024))
-    require(meta.get("format") == 1 and meta.get("product") == "mmsmanager-panel" and
+    require(meta.get("format") == 2 and meta.get("deploymentRole") == "controller" and meta.get("product") == "mmsmanager-panel" and
             meta.get("nativeLayout") == "sharp-sibling-v1" and meta.get("os") == "Linux" and meta.get("arch") == platform.machine() and meta.get("nodeMajor") == 24 and
             HEX.fullmatch(meta.get("lockSHA256", "")), "incompatible panel artifact/architecture")
-    for f in ("apps/web/dist/index.html", "packages/shared/dist/index.js", "apps/api/dist/servers/world-trash-fs.py"):
+    require(read(dest / ENTRY, 1 << 20).startswith(CONTROLLER_ENTRY), "unexpected packaged controller entry")
+    for f in (SUPERVISOR, WORLD_HELPER, "apps/api/dist/controller-main.js", "apps/agent"):
+        require(not os.path.lexists(dest / f), "game-node component in panel artifact: " + f)
+    for f in ("apps/web/dist/index.html", "packages/shared/dist/index.js", "apps/api/dist/deployment-preflight.js",
+              "apps/api/dist/servers/official-software-catalog.js"):
         require((dest / f).is_file() and not (dest / f).is_symlink(), "incomplete panel release: " + f)
     native_layout(dest)
     return ledger(dest)

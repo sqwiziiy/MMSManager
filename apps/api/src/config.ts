@@ -10,6 +10,16 @@ export const EVENT_RETENTION_DAYS = 90
 export const MAX_HISTORY_DAYS = 31
 export const TELEMETRY_SOURCE = 'systeminformation' as const
 
+export type PanelMode = 'controller' | 'legacy-local'
+
+/** Local game ownership is an explicit compatibility mode, never inferred from an address or database. */
+export function getPanelMode(env: NodeJS.ProcessEnv = process.env): PanelMode {
+  const value = env['MMSMANAGER_PANEL_MODE']
+  if (value === undefined || value === 'controller') return 'controller'
+  if (value === 'legacy-local') return value
+  throw new Error('MMSMANAGER_PANEL_MODE must be controller or legacy-local')
+}
+
 export function getDataDirectory(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env['MMSMANAGER_DATA_DIR']
   if (configured) return resolve(configured)

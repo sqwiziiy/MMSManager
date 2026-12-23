@@ -6,7 +6,7 @@ import { initialState, MachineCurrentContext, MachineHistoryContext, MachineStat
 
 const HISTORY_REFRESH_MS = 60_000
 
-export function MachineMonitorProvider({ children }: { children: ReactNode }) {
+export function MachineMonitorProvider({ children, enabled = true }: { children: ReactNode; enabled?: boolean }) {
   const [state, setState] = useState(initialState)
   const stateRef = useRef(state)
   const inFlight = useRef(false)
@@ -19,7 +19,7 @@ export function MachineMonitorProvider({ children }: { children: ReactNode }) {
   }, [state])
 
   const refresh = useCallback(async (forceHistory = false) => {
-    if (inFlight.current) return
+    if (!enabled || inFlight.current) return
     inFlight.current = true
     const now = Date.now()
     const shouldRefreshHistory = forceHistory || lastHistoryRefresh.current === 0 || now - lastHistoryRefresh.current >= HISTORY_REFRESH_MS
@@ -85,9 +85,10 @@ export function MachineMonitorProvider({ children }: { children: ReactNode }) {
     } finally {
       inFlight.current = false
     }
-  }, [])
+  }, [enabled])
 
   useEffect(() => {
+    if (!enabled) return
     active.current = true
     void refresh()
     const timer = window.setInterval(() => { void refresh() }, pollIntervalMs)
@@ -95,7 +96,7 @@ export function MachineMonitorProvider({ children }: { children: ReactNode }) {
       active.current = false
       window.clearInterval(timer)
     }
-  }, [refresh, pollIntervalMs])
+  }, [refresh, pollIntervalMs, enabled])
 
   const refreshNow = useCallback(() => { void refresh(true) }, [refresh])
   const current = state.current

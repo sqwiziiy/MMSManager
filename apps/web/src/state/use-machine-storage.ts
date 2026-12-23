@@ -2,10 +2,11 @@ import { useEffect, useState } from 'react'
 import type { MachineStorage } from '@mmsmanager/shared'
 import { getMachineStorage } from '../api/machine'
 
-export function useMachineStorage() {
+export function useMachineStorage(enabled = true) {
   const [storage, setStorage] = useState<MachineStorage | null>(null)
   const [error, setError] = useState(false)
   useEffect(() => {
+    if (!enabled) return
     let active = true
     let inFlight = false
     const refresh = async () => {
@@ -21,8 +22,8 @@ export function useMachineStorage() {
     void refresh()
     const timer = window.setInterval(() => { void refresh() }, 30_000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [])
-  return { storage, error }
+  }, [enabled])
+  return { storage: enabled ? storage : null, error: enabled && error }
 }
 
 export function primaryStorageVolume(storage: MachineStorage | null) {

@@ -1,0 +1,9 @@
+.dashboard-page .dashboard-empty-nodes > span { flex: 1 1 auto; }
+.dashboard-page .dashboard-empty-nodes > span > strong { min-width: 0; font-size: .82rem; line-height: 1.5; }
+.dashboard-empty-nodes .text-link { flex: 0 0 auto; align-self: center; }
+.dashboard-node-resources { display: grid; min-width: 0; gap: 1rem; }
+.node-resource-charts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,21rem),1fr)); gap: 1rem; }
+.node-resource-charts > section { min-width: 0; }
+.node-resource-charts h3 { margin: 0 0 .45rem; color: var(--text-secondary); font-size: .85rem; }
+.node-resource-charts .live-chart-line.memoryUsedBytes { stroke: var(--blue); }
+.node-resource-charts .node-byte-chart { padding-left: 3.4rem; }

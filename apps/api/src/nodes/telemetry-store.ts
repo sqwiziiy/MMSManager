@@ -127,11 +127,12 @@ export class TelemetryStore {
     connected: (id: string) => boolean,
     zone: string,
     access?: ScopedTelemetryAccess,
+    observation?: {config:{rateLimit:false};onRequest:Gate;preHandler:Gate[]},
   ) {
     const prefix = '/api/v1/admin/nodes'
     const gate = access?.gate ?? admin
     const limited = (req: FastifyRequest) => !!access && req.principal?.role !== 'administrator'
-    app.get(prefix + '/telemetry', { preHandler: gate }, async (req,reply) => {
+    app.get(prefix + '/telemetry', observation ?? { preHandler: gate }, async (req,reply) => {
       reply.header('Cache-Control','private, no-store')
       const q = req.query as { nodeId?: string },
         id = q.nodeId === undefined ? null : validId(q.nodeId)

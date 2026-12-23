@@ -1,6 +1,6 @@
 # MMSManager Agent: Linux operator guide
 
-The two services run as **mmsmanager-agent**, not as root. The panel cannot install software, alter systemd, launch an updater or run a root shell. Only a local operator can activate a signed revision. A panel-only installation is unchanged.
+The two services run as **mmsmanager-agent**, not as root. The panel cannot install software, alter systemd, launch an updater or run a root shell. Only a local operator can activate a signed revision. The controller is a separate package. Enroll a node even on a single machine if it should run games. Existing registered nodes retain their keys, node/server IDs, game directories and backup locations; a panel upgrade is not an instruction to re-enroll or relocate them.
 
 ## Before installing
 

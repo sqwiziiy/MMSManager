@@ -25,7 +25,7 @@ const int = (v: unknown): number => {
 
 export type RemoteState = 'starting' | 'running' | 'stopping' | 'stopped' | 'crashed' | 'error' | 'external/unmanaged' | 'unavailable'
 export type RemoteServer = { lifecycleState?:'active'|'retained'|'deleting'|'deleted'|'ambiguous'; permissions?: WorkspacePermissions; accessRevision?: number; generation?:string; id: string; name: string; software: ServerSoftware; version: string | null; port: number | null; state: RemoteState; lastExit?:ProcessExitSummary; lastExitCode: number | null; managed: boolean }
-export type RuntimeNode = { lifecycleOnline?: boolean; lifecycleSupported?: boolean; id: string; name: string; online: boolean; configOnline?:boolean; configSupported?:boolean; filesOnline?: boolean; worldsOnline?: boolean; workspaceSupported?:boolean; workspaceOnline?:boolean; servers: RemoteServer[]; retained?:RemoteServer[] }
+export type RuntimeNode = { portPreflightOnline?:boolean; lifecycleOnline?: boolean; lifecycleSupported?: boolean; id: string; name: string; online: boolean; configOnline?:boolean; configSupported?:boolean; filesOnline?: boolean; worldsOnline?: boolean; workspaceSupported?:boolean; workspaceOnline?:boolean; servers: RemoteServer[]; retained?:RemoteServer[] }
 export type RemoteCommandInput = { type: 'start' | 'stop' | 'restart'; serverId: string }
   | { type: 'minecraft'; serverId:string; generation:string; command:string }
   | { type: 'player'; serverId:string; generation:string; action:ServerPlayerAction; username?:string; confirmed:true }
@@ -55,7 +55,7 @@ const nodeList = {
           lastExit:processExitSummary.optional().parse(r['lastExit']),lastExitCode: r['lastExitCode'] == null ? null : int(r['lastExitCode']), managed: r['managed'] === true,
         }
       })
-      return { id: o['id'], name: str(o['name'], 128), online: o['online'], lifecycleOnline:o['lifecycleOnline']===true,lifecycleSupported:o['lifecycleSupported']===true,configOnline:o['configOnline']===true,configSupported:o['configSupported']===true,filesOnline: o['filesOnline'] === true, worldsOnline: o['worldsOnline'] === true, workspaceSupported:o['workspaceSupported']===true,workspaceOnline:o['workspaceOnline']===true,servers: all.filter(s=>s.lifecycleState==='active'),retained:all.filter(s=>s.lifecycleState!=='active')}
+      return { id: o['id'], name: str(o['name'], 128), online: o['online'], portPreflightOnline:o['portPreflightOnline']===true, lifecycleOnline:o['lifecycleOnline']===true,lifecycleSupported:o['lifecycleSupported']===true,configOnline:o['configOnline']===true,configSupported:o['configSupported']===true,filesOnline: o['filesOnline'] === true, worldsOnline: o['worldsOnline'] === true, workspaceSupported:o['workspaceSupported']===true,workspaceOnline:o['workspaceOnline']===true,servers: all.filter(s=>s.lifecycleState==='active'),retained:all.filter(s=>s.lifecycleState!=='active')}
     })
   },
 }

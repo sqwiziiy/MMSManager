@@ -1,6 +1,6 @@
 # MMSManager Agent: node inventory and Minecraft runtime
 
-The panel works without agents. An administrator can enroll multiple independent nodes from **Nodes**, then choose the target in **Servers**. Node administration and granting permissions are administrative actions. A Member has no default remote access; administrators can grant individual supported operations for one node and server in **Access**. Dangerous actions require explicit trust where applicable. Files, Properties, Mods, Plugins, Worlds and Backups use the separate authenticated file channel on compatible nodes. There is no remote shell, SSH or RCON, and these grants do not isolate executable game code running under one Unix account.
+The controller can start without agents; its fleet is empty until a node is enrolled. Even on the same machine, an agent is a separately enrolled service, never an implicit local executor. An administrator can enroll multiple independent nodes from **Nodes**, then choose the target in **Servers**. Node administration and granting permissions are administrative actions. A Member has no default remote access; administrators can grant individual supported operations for one node and server in **Access**. Dangerous actions require explicit trust where applicable. Files, Properties, Mods, Plugins, Worlds and Backups use the separate authenticated file channel on compatible nodes. There is no remote shell, SSH or RCON, and these grants do not isolate executable game code running under one Unix account.
 
 ## Install or update without building on the node
 
@@ -43,7 +43,7 @@ A compromised service account, trusted game/plugin, operator or panel lies outsi
 
 ## Remote monitoring
 
-**Dashboard** shows the local machine and connected nodes individually; it does not add their CPU percentages. Select a node for its host measurements or use **Nodes** for hardware and storage details. Process measurements and the **History** link are on the server overview. Host readings remain administrative. A Member can see only the remote server statistics explicitly granted for that node and server; a Local grant never grants remote data.
+**Dashboard** shows available game nodes individually; it does not add their CPU percentages. Select a node for its host measurements or use **Nodes** for hardware and storage details. Process measurements and the **History** link are on the server overview. Host readings remain administrative. A Member can see only the remote server statistics explicitly granted for that node and server; a Local grant never grants remote data.
 
 Telemetry uses the existing authenticated runtime WebSocket. Both ends negotiate the optional `X-MMS-Telemetry: 1` header; if your TLS reverse proxy filters headers, preserve it in the upgrade request **and** response. Older peers still manage Minecraft without offering telemetry. The Monitoring settings on the panel control the live cadence (one second by default), history upload cadence, disk refresh and player-count check. The runtime keeps the last received settings during disconnection.
 

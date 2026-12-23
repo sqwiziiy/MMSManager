@@ -1,5 +1,5 @@
 [Unit]
-Description=MMSManager single-host web and API service
+Description=MMSManager controller (manual deployment)
 After=network.target
 
 [Service]
@@ -7,6 +7,7 @@ Type=simple
 User=mmsmanager
 Group=mmsmanager
 WorkingDirectory=/opt/mmsmanager
+Environment=MMSMANAGER_PANEL_MODE=controller
 Environment=MMSMANAGER_SERVE_WEB=true
 Environment=MMSMANAGER_WEB_ORIGIN=https://panel.example.com
 Environment=MMSMANAGER_COOKIE_SECURE=true

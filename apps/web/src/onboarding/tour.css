@@ -17,4 +17,4 @@
 .guided-settings-row strong,.guided-settings-row small {display:block}.guided-settings-row small {color:var(--text-secondary)}
 .guided-settings .guided-reset {justify-self:start}
 [data-guide-target] { scroll-margin-block:65px 10px }
-@media(max-width:520px){.guided-invite{flex-wrap:wrap}.guided-invite>div:not(.guided-invite-actions){flex:1;min-width:0}.guided-invite-actions{margin-left:0}.guided-controls .button {padding-inline:7px}}
+@media(max-width:520px){.guided-invite{flex-wrap:wrap}.guided-invite>div:not(.guided-invite-actions){flex:1;min-width:0}.guided-invite-actions{flex-basis:100%;margin-left:0;justify-content:flex-end}.guided-controls .button {padding-inline:7px}}

@@ -45,7 +45,7 @@ export function UsersPage() {
   useEffect(() => { if (isAdmin) void load(); else setLoading(false) }, [isAdmin])
   const visibleUsers = useMemo(() => users.filter((user) => `${user.username} ${user.displayName} ${user.role}`.toLowerCase().includes(search.toLowerCase())), [users, search])
 
-  if (!isAdmin) return <div className="page-stack"><PageHeading title="Users" description="Workspace account administration." /><Card className="access-denied-card"><span><ShieldCheck size={19} /></span><div><h2>Administrator access required</h2><p>Members can view their own profile and local machine data. User management is limited to administrators.</p></div></Card></div>
+  if (!isAdmin) return <div className="page-stack"><PageHeading title="Users" description="Workspace account administration." /><Card className="access-denied-card"><span><ShieldCheck size={19} /></span><div><h2>Administrator access required</h2><p>Members can view their own profile and explicitly permitted servers. User management is limited to administrators.</p></div></Card></div>
 
   const saveRole = async (user: AdminUser, role: UserRole) => {
     setSavingId(user.id)

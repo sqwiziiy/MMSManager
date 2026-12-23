@@ -27,7 +27,15 @@ export const transferChunk = z
   .strict()
 // Deliberately narrow delegation. No code, configuration, creation, renames or node-level files.
 export const memberTextPath=z.string().max(512).regex(/^member-shared\/(?:[a-z0-9][a-z0-9_-]{0,62}\/){0,8}[a-z0-9][a-z0-9_-]{0,62}\.txt$/)
+export const installPort = z.number().int().min(1).max(65535)
+export const nodeInstallPort = installPort.min(1024)
+export const portPreflightInput = z.object({port: nodeInstallPort}).strict()
+export const portPreflightResult = z.object({
+  port: installPort, available: z.boolean(), reason: z.enum(['available','registered','in-use','unavailable']),
+}).strict().refine(v => v.available === (v.reason === 'available'))
+export type PortPreflightResult = z.infer<typeof portPreflightResult>
 export const fileMethods = z.enum([
+  'portPreflight',
   'wsSessions', 'configCancel','wsLogs', 'wsPlayers', 'wsLists',
   'list',
   'read',

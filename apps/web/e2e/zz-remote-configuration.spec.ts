@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import type { NodeTaskDefinition, ServerAutomation } from '@mmsmanager/shared'
@@ -33,10 +33,10 @@ async function signIn(page: Page) {
 async function fixture(page: Page) {
   const node = randomUUID(), id = randomUUID()
   const base = `/servers/nodes/${node}/${id}`, api = `/api/v1/admin/nodes/${node}/servers/${id}`
-  const state = { online: true, config: true, supported: true, localCalls: 0 }
+  const state = { online: true, config: true, supported: true, workspace: false, localCalls: 0 }
   await page.route('**/api/v1/admin/nodes/runtime', route => route.fulfill({ json: { nodes: [{
     id: node, name: 'Fixture node', online: state.online, configOnline: state.config, configSupported: state.supported,
-    filesOnline: state.online, worldsOnline: state.online,
+    filesOnline: state.online, worldsOnline: state.online, workspaceOnline: state.workspace, workspaceSupported: state.workspace,
     servers: [{ id, name: 'Configuration fixture', software: 'vanilla', version: '1.21.4', port: 25565, state: 'running', managed: true, lastExitCode: null }],
   }] } }))
   await page.route(`**/api/v1/admin/servers/${id}/**`, route => {
@@ -167,4 +167,120 @@ test('Agent Automation creates a once-only restart and retains history when a ta
   expect(changes).toEqual(['POST', 'PUT', 'DELETE'])
   expect(state.localCalls).toBe(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+test('Workspace receipts float without moving the console; only confirmed success expires', async ({ page }) => {
+  await signIn(page)
+  const { base, api, id, state } = await fixture(page)
+  state.workspace = true
+  const commands = api.replace(/\/servers\/[^/]+$/, '/commands')
+  let result = 'received', submissions = 0, commandId = ''
+  await page.route('**' + commands, route => {
+    submissions++
+    commandId = route.request().headers()['idempotency-key']!
+    return route.fulfill({ json: { id: commandId, status: 'queued', error: null, serverId: id } })
+  })
+  await page.route('**' + commands + '/*', route => {
+    expect(route.request().url().split('/').at(-1)).toBe(commandId)
+    return route.fulfill({ json: { id: commandId, status: result, error: result === 'failed' ? 'ACTION_REFUSED' : null, serverId: id } })
+  })
+  await page.route('**' + api + '/workspace/sessions', route => route.fulfill({ json: { sessions: [] } }))
+  await page.goto(base + '/console')
+  const controls = page.locator('.local-console-layout')
+  const stop = page.getByRole('button', { name: 'Stop', exact: true })
+  await expect(controls).toBeVisible()
+  await expect(stop).toBeEnabled()
+  await page.clock.install()
+  const top = () => controls.evaluate(el => el.getBoundingClientRect().top + window.scrollY)
+  const before = await top()
+  await stop.click()
+  const receipt = page.locator('.remote-receipt')
+  await expect(receipt).toContainText('Accepted by node')
+  await expect(receipt).toHaveCSS('position', 'fixed')
+  expect(await top()).toBeCloseTo(before, 0)
+  await page.clock.fastForward(10_000)
+  await expect(receipt).toContainText('Accepted by node')
+  await expect(stop).toBeDisabled()
+  result = 'succeeded'
+  await expect(receipt).toContainText('Command completed')
+  await expect(receipt).toHaveCSS('position', 'fixed')
+  expect(await top()).toBeCloseTo(before, 0)
+  await page.clock.fastForward(10_000)
+  await expect(receipt).toHaveCount(0)
+  expect(await top()).toBeCloseTo(before, 0)
+
+  result = 'unknown'
+  await stop.click()
+  await expect(receipt).toContainText('Result uncertain')
+  await page.clock.fastForward(12_000)
+  await expect(receipt).toContainText('Result uncertain')
+  await expect(stop).toBeDisabled()
+  expect(submissions).toBe(2)
+  await page.getByRole('button', { name: 'I checked the current server state' }).click()
+  result = 'failed'
+  await stop.click()
+  await expect(receipt).toContainText('ACTION_REFUSED')
+  await page.clock.fastForward(12_000)
+  await expect(receipt).toContainText('Command failed')
+  expect(submissions).toBe(3)
+})
+
+test('Console severity picker and software status respect light/mobile and dark/desktop themes', async ({ page }) => {
+  await signIn(page)
+  const { base, api, id, state } = await fixture(page)
+  state.workspace = true
+  await page.route('**' + api + '/workspace/sessions', route => route.fulfill({ json: { sessions: [] } }))
+  await page.route('**' + api + '/software/detection', route => route.fulfill({ json: {
+    javaMajor: 21, progress: null, detection: { serverId: id, registeredSoftware: 'vanilla', registeredVersion: '1.21.4',
+      detectedSoftware: 'vanilla', detectedVersion: '1.21.4', loaderVersion: null, launchStrategy: 'jar', jarName: 'server.jar', registrationMatches: true, rollbackAvailable: false },
+  } }))
+  const shots = process.env['MMSMANAGER_E2E_SCREENSHOT_DIR']
+  if (shots) mkdirSync(shots, { recursive: true })
+  const prefs = async (language: 'en' | 'ru', theme: 'dark' | 'light') => {
+    const status = await page.evaluate(async prefs => {
+      const csrf = decodeURIComponent(document.cookie.split('; ').find(s => s.startsWith('mmsmanager_csrf='))!.split('=')[1]!)
+      return (await fetch('/api/v1/profile/preferences', { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-mms-csrf': csrf }, body: JSON.stringify(prefs) })).status
+    }, { language, theme })
+    expect(status).toBe(200)
+  }
+  try {
+    for (const [width, language, theme] of [[1440, 'en', 'dark'], [390, 'ru', 'light']] as const) {
+      await prefs(language, theme)
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto(base + '/software')
+      await expect(page.locator('html')).toHaveAttribute('lang', language)
+      const badge = page.locator('.native-loader-detection > .badge')
+      await expect(badge).toBeVisible()
+      const dimensions = await badge.evaluate(el => {
+        const range = document.createRange(); range.selectNodeContents(el)
+        return { width: el.getBoundingClientRect().width, text: range.getBoundingClientRect().width, grid: el.parentElement!.getBoundingClientRect().width }
+      })
+      expect(dimensions.width).toBeLessThanOrEqual(dimensions.text + 20)
+      expect(dimensions.width).toBeLessThan(dimensions.grid)
+      if (shots) {
+        await badge.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: resolve(shots, 'software-status-' + theme + '.png'), animations: 'disabled' })
+      }
+      await page.goto(base + '/console')
+      const select = page.getByRole('combobox', { name: language === 'ru' ? 'Уровень вывода' : 'Console severity' })
+      await expect(select).toBeVisible()
+      const colors = await select.evaluate(el => ({
+        bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color,
+        themeBg: getComputedStyle(el).getPropertyValue('--surface-input').trim(), themeFg: getComputedStyle(el).getPropertyValue('--text').trim(),
+      }))
+      const rgb = (hex: string) => 'rgb(' + [1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)).join(', ') + ')'
+      expect(colors.bg).toBe(rgb(colors.themeBg)); expect(colors.fg).toBe(rgb(colors.themeFg))
+      await select.focus()
+      await select.press('Space')
+      if (await select.evaluate(el => CSS.supports('selector(:open)') && CSS.supports('appearance', 'base-select') && getComputedStyle(el).appearance === 'base-select')) {
+        await expect(select).toHaveJSProperty('value', 'all')
+        await expect.poll(() => select.evaluate(el => el.matches(':open'))).toBe(true)
+      }
+      if (shots) await page.screenshot({ path: resolve(shots, 'console-picker-' + theme + '.png'), animations: 'disabled' })
+      await select.press('Escape')
+      await select.selectOption('warn')
+      await expect(select).toHaveValue('warn')
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+    }
+  } finally { await prefs('en', 'dark') }
 })

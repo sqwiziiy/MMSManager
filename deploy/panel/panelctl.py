@@ -27,7 +27,7 @@ def trusted_bootstrap():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("preflight", "install", "status", "reconfigure", "update", "uninstall"):
+    for name in ("preflight", "install", "status", "bootstrap-location", "reconfigure", "update", "uninstall"):
         p = sub.add_parser(name)
         if name in ("install", "update"):
             p.add_argument("--artifact", type=Path, required=True, help="locally built native tar.gz")
@@ -35,7 +35,7 @@ def main():
         if name in ("install", "reconfigure", "preflight"):
             p.add_argument("--port", type=int)
             p.add_argument("--origin", help="exact canonical HTTPS origin, or local HTTP")
-        if name not in ("status", "preflight"):
+        if name not in ("status", "preflight", "bootstrap-location"):
             p.add_argument("--confirm", required=True, action="store_true", help="explicit local change approval")
     args = parser.parse_args()
     trusted_bootstrap()
@@ -47,7 +47,7 @@ def main():
             sys.exit("host inspection and lifecycle commands require an administrator; build as a separate unprivileged user")
         os.umask(0o022)
         h = Host(); h.preflight()
-        if args.action in ("status", "preflight"):
+        if args.action in ("status", "preflight", "bootstrap-location"):
             perform(h, args.action, port=getattr(args, "port", None), origin=getattr(args, "origin", None))
         else:
             with h.lock():

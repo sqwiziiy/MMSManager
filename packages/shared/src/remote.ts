@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { nodeInstallPort } from './file-link.js'
 import { processExitSummary } from './process-exit.js'
 import { batchSchema, telemetrySampleSchema, telemetrySettings } from './telemetry.js'
 import { installSoftwareSchema, serverRuntimeStatusSchema, serverPlayerActionSchema } from './index.js'
@@ -59,7 +60,7 @@ export const remoteAction = z
         installerVersion: version.optional(),
         paperBuild: integer.positive().optional(),
         ...memory,
-        port: z.number().int().min(1024).max(65535),
+        port: nodeInstallPort,
         eulaAccepted: z.literal(true),
         experimentalAcknowledged: z.boolean().optional(),
       })

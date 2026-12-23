@@ -130,7 +130,7 @@ async function main() {
   local.start();config.tasks.start()
   // Bulk I/O uses a separate bounded same-UID mailbox; there is no node network listener.
   let stopFiles: (()=>void) | undefined
-  try { stopFiles=await serveFiles(dir,node,registry.managedRoot,db,provider,(session)=>!!native.prepare('SELECT 1 FROM runtime_link WHERE session=? AND seen>?').get(session,Date.now()-4000),nodeData) }
+  try { stopFiles=await serveFiles(dir,node,registry.managedRoot,db,provider,(session)=>!!native.prepare('SELECT 1 FROM runtime_link WHERE session=? AND seen>?').get(session,Date.now()-4000),nodeData,port=>local.installs.preflightPort(port)) }
   catch { console.warn('Node file capability unavailable; runtime continues.') }
   const games: GameTelemetry = new GameTelemetry(
     () => registry.listPublic(),
@@ -202,6 +202,7 @@ async function main() {
       if (a.type === 'create') {
         const { type: _, ...input } = a
         void _
+        await local.installs.requireAvailablePort(a.port)
         const javaPath = choose(await local.installs.requiredJavaForVersion(a.version))
         fresh(d)
         const operation = await local.installs.create(serverInstallRequestSchema.parse({ ...input, javaPath }), actor)

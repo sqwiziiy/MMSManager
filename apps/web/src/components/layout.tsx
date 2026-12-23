@@ -1,5 +1,5 @@
 import { GuideUnavailableNotice, TourInvitation } from '../onboarding/invitation'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity, Archive, Blocks, CalendarDays, ChevronDown, ChevronRight, Computer, FilePlus2,
@@ -7,6 +7,9 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { getLocalServers } from '../api/servers'
+import { useDeployment } from '../state/deployment'
+import { useRuntimeNodes, useRemoteText } from '../lib/use-remote-servers'
+import type { RuntimeNode } from '../api/remote-servers'
 import type { LocalServerSummary } from '@mmsmanager/shared'
 import { Button, IconButton } from './ui'
 import { BrandGlyph } from './brand-glyph'
@@ -34,6 +37,10 @@ const administration: NavItem[] = [
 
 export function AppShell({ children, overlay, onCreate, onSignOut, user, workspaceName }: { children: React.ReactNode; overlay?: React.ReactNode; onCreate: () => void; onSignOut: () => void; user: AuthUser; workspaceName: string }) {
   const { replaceSnapshot } = useAuth()
+  const deployment = useDeployment()
+  const fleet = useRuntimeNodes(true)
+  const t = useRemoteText()
+  const localRuntime = deployment.localRuntime
   const { preferences: uiPreferences } = useUiPreferences()
   const [collapsed, setCollapsed] = useState(user.preferences.compactNavigation)
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -44,11 +51,18 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
   const sidebarSaveInFlight = useRef(false)
   const desiredCollapsed = useRef(user.preferences.compactNavigation)
   const [registeredServers, setRegisteredServers] = useState<LocalServerSummary[]>([])
+  const [localKnown, setLocalKnown] = useState(false)
   const location = useLocation()
   // Keep the detail header, permission checks and process controls mounted for the
   // same server. Navigating to a different server must still reset all of them.
-  const pageKey = /^\/servers\/[^/]+/.exec(location.pathname)?.[0] ?? location.pathname
+  const pageKey = /^\/servers\/nodes\/[^/]+\/[^/]+/.exec(location.pathname)?.[0] ?? /^\/servers\/[^/]+/.exec(location.pathname)?.[0] ?? location.pathname
+  const workspaceNavigation = localRuntime ? operations : operations.map(item => item.to === '/machine' ? { label: t('History', 'История'), to: '/machine/history', icon: CalendarDays } : item)
   const accountNavigation = user.role === 'administrator' ? administration : administration.filter((item) => (item.to !== '/users' && item.to !== '/nodes'))
+  const localServers = localRuntime ? registeredServers : []
+  const nodeCount = fleet.nodes.reduce((total,node)=>total+node.servers.length,0)
+  const partialFleet = fleet.failed || fleet.nodes.some(n=>!n.online)
+  const totalCount=localServers.length+nodeCount
+  const knownCount = deployment.status === 'ready' && !fleet.loading && (!partialFleet||totalCount>0) && (!localRuntime || localKnown) ? totalCount : undefined
 
   useEffect(() => {
     if (sidebarSaveInFlight.current) return
@@ -93,12 +107,13 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
   }, [location.pathname])
 
   useEffect(() => {
+    if (!localRuntime) { setRegisteredServers([]); setLocalKnown(false); return }
     const controller = new AbortController()
-    const load = () => { void getLocalServers(controller.signal).then(setRegisteredServers).catch(() => undefined) }
+    const load = () => { void getLocalServers(controller.signal).then(rows => { if (!controller.signal.aborted) { setRegisteredServers(rows); setLocalKnown(true) } }).catch(() => { if(!controller.signal.aborted) setLocalKnown(false) }) }
     load()
     window.addEventListener('mmsmanager:server-lifecycle', load)
     return () => { controller.abort(); window.removeEventListener('mmsmanager:server-lifecycle', load) }
-  }, [location.pathname])
+  }, [location.pathname,localRuntime])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -115,17 +130,16 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const pageTitle = useMemo(() => {
-    if (location.pathname.startsWith('/servers/nodes/')) return uiPreferences.language === 'ru' ? 'Удалённый сервер' : 'Remote server'
-    if (location.pathname.startsWith('/servers/')) return registeredServers.find((server) => location.pathname.includes(server.id))?.name ?? (uiPreferences.language === 'ru' ? 'Сервер' : 'Server')
-    if (location.pathname === '/machine/history') {
-      const remote = user.role === 'administrator' && new URLSearchParams(location.search).get('source')?.startsWith('node:')
-      return remote
-        ? (uiPreferences.language === 'ru' ? 'Удалённая история' : 'Remote history')
-        : (uiPreferences.language === 'ru' ? 'История компьютера' : 'Machine history')
+  const pageTitle = (() => {
+    if (location.pathname.startsWith('/servers/nodes/')) {
+      if (localRuntime) return uiPreferences.language === 'ru' ? 'Удалённый сервер' : 'Remote server'
+      const [, , , nodeId, serverId] = location.pathname.split('/')
+      return fleet.nodes.find(n=>n.id===nodeId)?.servers.find(s=>s.id===serverId)?.name ?? (uiPreferences.language === 'ru' ? 'Сервер' : 'Server')
     }
-    return [...operations, ...library, ...accountNavigation].find((item) => item.to === location.pathname)?.label ?? workspaceName
-  }, [location.pathname, location.search, uiPreferences.language, user.role, accountNavigation, workspaceName, registeredServers])
+    if (location.pathname.startsWith('/servers/')) return registeredServers.find((server) => location.pathname.includes(server.id))?.name ?? (uiPreferences.language === 'ru' ? 'Сервер' : 'Server')
+    if (location.pathname === '/machine/history') return !localRuntime || new URLSearchParams(location.search).get('source')?.startsWith('node:') ? (uiPreferences.language === 'ru' ? 'История' : 'History') : (uiPreferences.language === 'ru' ? 'История компьютера' : 'Machine history')
+    return [...workspaceNavigation, ...library, ...accountNavigation].find((item) => item.to === location.pathname)?.label ?? workspaceName
+  })()
 
   return (
     <div className={`app-frame theme-${uiPreferences.theme} accent-${uiPreferences.accent} density-${uiPreferences.density} ${uiPreferences.reducedMotion ? 'motion-reduced' : ''} ${collapsed ? 'sidebar-collapsed' : ''}`}>
@@ -140,7 +154,7 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
         <button className="sidebar-search" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search</span><kbd data-no-translate>Ctrl K</kbd></button>
 
         <div className="sidebar-scroll">
-          <NavGroup title="Workspace" items={operations} serverCount={registeredServers.length} />
+          <NavGroup title="Workspace" items={workspaceNavigation} serverCount={knownCount} serverCountStale={partialFleet} />
           <div className="sidebar-divider" />
           <NavGroup title="Library" items={library} />
           <div className="sidebar-divider" />
@@ -148,7 +162,7 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
         </div>
 
         <div className="sidebar-bottom">
-          <SidebarMachineStatus />
+          {localRuntime ? <SidebarMachineStatus /> : <FleetStatus nodes={fleet.nodes} loading={fleet.loading} failed={fleet.failed} />}
           <button className="profile-trigger" onClick={() => setProfileOpen((value) => !value)} aria-expanded={profileOpen}>
             <ProfileAvatar user={user} /><span className="profile-copy"><strong data-no-translate>{user.displayName}</strong><small>{user.role === 'administrator' ? 'Administrator' : 'Member'}</small></span><ChevronDown size={15} className="profile-chevron" />
           </button>
@@ -163,17 +177,25 @@ export function AppShell({ children, overlay, onCreate, onSignOut, user, workspa
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="topbar-left"><IconButton icon={Menu} label="Open navigation" data-guide-target="mobile-menu" className="menu-mobile" onClick={() => setMobileOpen(true)} /><span className="topbar-page" data-no-translate={location.pathname.startsWith('/servers/') || ![...operations, ...library, ...accountNavigation].some((item) => item.to === location.pathname) ? '' : undefined}>{pageTitle}</span><span className="breadcrumb-divider">/</span><span className="breadcrumb-current">Workspace</span></div>
-          <div className="topbar-actions"><button className="top-search" onClick={() => setSearchOpen(true)}><Search size={15} /><span>Search pages</span><kbd data-no-translate>Ctrl K</kbd></button><span className="topbar-separator" /><TopbarMachineStatus />{user.role === 'administrator' && <Button kind="primary" icon={FilePlus2} onClick={onCreate} className="top-create">Create server</Button>}</div>
+          <div className="topbar-left"><IconButton icon={Menu} label="Open navigation" data-guide-target="mobile-menu" className="menu-mobile" onClick={() => setMobileOpen(true)} /><span className="topbar-page" data-no-translate={location.pathname.startsWith('/servers/') || ![...workspaceNavigation, ...library, ...accountNavigation].some((item) => item.to === location.pathname) ? '' : undefined}>{pageTitle}</span><span className="breadcrumb-divider">/</span><span className="breadcrumb-current">Workspace</span></div>
+          <div className="topbar-actions"><button className="top-search" onClick={() => setSearchOpen(true)}><Search size={15} /><span>Search pages</span><kbd data-no-translate>Ctrl K</kbd></button><span className="topbar-separator" />{localRuntime ? <TopbarMachineStatus /> : <FleetStatus nodes={fleet.nodes} loading={fleet.loading} failed={fleet.failed} compact />}{user.role === 'administrator' && <Button kind="primary" icon={FilePlus2} disabled={deployment.status !== 'ready'} onClick={onCreate} className="top-create">Create server</Button>}</div>
         </header>
         {sidebarPreferenceError && <div className="sidebar-preference-error" role="status">Sidebar preference could not be saved.</div>}
         <div className="page-content" key={pageKey}><GuideUnavailableNotice/><TourInvitation id="welcome" />{children}</div>
       </main>
-      {searchOpen && <QuickSearch onClose={() => setSearchOpen(false)} includeUsers={user.role === 'administrator'} registeredServers={registeredServers} />}
+      {searchOpen && <QuickSearch onClose={() => setSearchOpen(false)} registeredServers={localServers} nodes={fleet.nodes} workspaceNavigation={workspaceNavigation} accountNavigation={accountNavigation} localRuntime={localRuntime} />}
       {overlay}
       <div data-guide-layer />
     </div>
   )
+}
+
+function FleetStatus({nodes,loading,failed,compact=false}:{nodes:RuntimeNode[];loading:boolean;failed:boolean;compact?:boolean}) {
+  const t=useRemoteText()
+  const online=nodes.filter(n=>n.online).length
+  const label=loading?t('Checking nodes','Проверка узлов'):failed?t('Node status unavailable','Статус узлов недоступен'):!nodes.length?t('No active nodes','Нет активных узлов'):t(`${online} / ${nodes.length} nodes online`,`${online} / ${nodes.length} узлов онлайн`)
+  if(compact)return <span className={`top-demo ${!loading&&!failed&&online>0?'machine-live':'machine-problem'}`} title={label} aria-label={label} data-no-translate><span aria-hidden="true"/>{label}</span>
+  return <div className="local-node"><span className="node-icon"><Network size={16}/></span><div><strong data-no-translate>{label}</strong></div><span className={`node-dot ${!loading&&!failed&&online>0?'live':failed?'offline':''}`} role="status" aria-label={label}/></div>
 }
 
 function SidebarMachineStatus() {
@@ -191,25 +213,27 @@ function TopbarMachineStatus() {
   return <span className={`top-demo ${live ? 'machine-live' : problem ? 'machine-problem' : ''}`} title={translateText(problem || 'Monitoring current', currentLocale())} aria-label={translateText(live ? 'Local machine monitoring is current' : `Local machine: ${problem}`, currentLocale())}><span aria-hidden="true" />Local machine</span>
 }
 
-function NavGroup({ title, items, serverCount }: { title: string; items: NavItem[]; serverCount?: number }) {
+function NavGroup({ title, items, serverCount, serverCountStale=false }: { title: string; items: NavItem[]; serverCount?: number;serverCountStale?:boolean }) {
+  const t=useRemoteText()
   return <nav className="nav-group" aria-label={title}>
     <p className="nav-group-title">{title}</p>
     {items.map(({ label, to, icon: Icon, exact }) => <NavLink key={to} to={to} end={exact} className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`} title={label}>
-      <Icon size={17} strokeWidth={1.7} /><span>{label}</span>{label === 'Servers' && serverCount !== undefined && <span className="nav-count">{serverCount}</span>}
+      <Icon size={17} strokeWidth={1.7} /><span>{label}</span>{label === 'Servers' && serverCount !== undefined && <span className="nav-count" title={serverCountStale?t('Last known server count','Последнее известное число серверов'):t('Registered servers','Зарегистрированные серверы')}>{serverCountStale?'≈':''}{serverCount}</span>}
     </NavLink>)}
   </nav>
 }
 
-function QuickSearch({ onClose, includeUsers, registeredServers }: { onClose: () => void; includeUsers: boolean; registeredServers: LocalServerSummary[] }) {
+function QuickSearch({ onClose, registeredServers, nodes, workspaceNavigation, accountNavigation, localRuntime }: { onClose: () => void; registeredServers: LocalServerSummary[]; nodes: RuntimeNode[]; workspaceNavigation:NavItem[]; accountNavigation:NavItem[]; localRuntime:boolean }) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const navigate = useNavigate()
   const entries: Array<{ label: string; to: string; icon: LucideIcon; group: string; dynamicLabel?: boolean }> = [
-    ...operations.map(({ label, to, icon }) => ({ label, to, icon, group: 'Workspace' })),
-    { label: 'Machine history', to: '/machine/history', icon: CalendarDays, group: 'Machine' },
+    ...workspaceNavigation.map(({ label, to, icon }) => ({ label, to, icon, group: 'Workspace' })),
+    ...(localRuntime ? [{ label: 'Machine history', to: '/machine/history', icon: CalendarDays, group: 'Machine' }] : []),
     ...library.map(({ label, to, icon }) => ({ label, to, icon, group: 'Library' })),
-    ...administration.filter((item) => includeUsers || (item.to !== '/users' && item.to !== '/nodes')).map(({ label, to, icon }) => ({ label, to, icon, group: 'Account' })),
+    ...accountNavigation.map(({ label, to, icon }) => ({ label, to, icon, group: 'Account' })),
     ...registeredServers.map((server) => ({ label: server.name, to: `/servers/${server.id}/overview`, icon: Server, group: 'Servers', dynamicLabel: true })),
+    ...nodes.flatMap(node=>node.servers.map(server=>({label:server.name,to:`/servers/nodes/${node.id}/${server.id}/overview`,icon:Server,group:node.name,dynamicLabel:true}))),
   ]
   const shown = entries.filter((entry) => entry.label.toLowerCase().includes(query.toLowerCase()))
   const openEntry = (to: string) => {

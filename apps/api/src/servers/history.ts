@@ -192,13 +192,21 @@ function dayStatus(date: string, sampleCount: number, ratio: number, timeZone: s
 }
 
 export class ServerHistoryService {
-  constructor(private readonly db: AppDatabase, readonly timeZone: string, private readonly now: () => number = Date.now) {}
+  constructor(private readonly db: AppDatabase, readonly timeZone: string, private readonly now: () => number = Date.now,
+    private readonly source: 'managed'|'archive'|'empty' = 'managed') {}
+
+  /** An archived instance never joins agent telemetry by matching its bare UUID. */
+  private sourceConditions() {
+    if (this.source === 'empty') return [sql`0`]
+    if (this.source === 'archive') return [sql`EXISTS (SELECT 1 FROM node_first_local_handoff_v1 h WHERE h.server_id=${localServers.id})`]
+    return [eq(localServers.source, 'created'), eq(localServers.managed, true)]
+  }
 
   scopeAvailable(scope: ServerHistoryScope, visibleServerIds?: string[]): boolean {
     if (scope === 'all') return true
     if (visibleServerIds !== undefined && !visibleServerIds.includes(scope)) return false
     return Boolean(this.db.select({ id: localServers.id }).from(localServers).where(and(
-      eq(localServers.id, scope), eq(localServers.source, 'created'), eq(localServers.managed, true),
+      eq(localServers.id, scope), ...this.sourceConditions(),
     )).get())
   }
 
@@ -359,7 +367,7 @@ export class ServerHistoryService {
   }
 
   private registeredServerIds(scope: ServerHistoryScope, visibleServerIds?: string[]): string[] {
-    const conditions = [eq(localServers.source, 'created'), eq(localServers.managed, true)]
+    const conditions = this.sourceConditions()
     if (scope !== 'all') {
       if (visibleServerIds !== undefined && !visibleServerIds.includes(scope)) throw new RangeError('Server history is not available in this account view.')
       conditions.push(eq(localServers.id, scope))

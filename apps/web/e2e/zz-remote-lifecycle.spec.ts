@@ -37,10 +37,10 @@ function receipt(id:string,kind:string,result:unknown) {
 async function scopedFixture(page:Page) {
   const node=randomUUID(),server=randomUUID(),member=randomUUID()
   const base='/servers/nodes/'+node+'/'+server,api='/api/v1/admin/nodes/'+node+'/servers/'+server
-  const state={name:'Alpha fixture',lifecycle:'active',permissions:grants('viewServer','viewLogs'),visible:true,online:true}
+  const state={name:'Alpha fixture',lifecycle:'active',permissions:grants('viewServer','viewLogs'),visible:true,online:true,runtime:'stopped' as 'stopped'|'running'}
   await page.route('**/api/v1/admin/nodes/runtime',route=>route.fulfill({json:{nodes:state.visible?[{
     id:node,name:'QA node',online:state.online,worldsOnline:state.online,filesOnline:state.online,workspaceOnline:state.online,workspaceSupported:true,lifecycleOnline:state.online,lifecycleSupported:true,
-    servers:[{id:server,name:state.name,version:'1.21.4',software:'vanilla',managed:true,state:'stopped',port:25565,lifecycleState:state.lifecycle,lastExitCode:0,permissions:state.permissions,accessRevision:1}],
+    servers:[{id:server,name:state.name,version:'1.21.4',software:'vanilla',managed:true,state:state.runtime,port:25565,lifecycleState:state.lifecycle,lastExitCode:0,permissions:state.permissions,accessRevision:1}],
   }]:[]}}))
   return {node,server,member,base,api,state}
 }
@@ -131,6 +131,12 @@ test('Member workspace offers only the granted navigation and removes stale view
   await page.goto(base+'/overview')
   const ws=page.getByTestId('server-workspace'), tabs=page.getByTestId('server-workspace-tabs')
   await expect(ws.getByRole('heading',{name:'Alpha fixture',exact:true})).toBeVisible()
+  // The granted live section remains visible, but is deliberately not a link
+  // until the owned server is running. Then original grant/revocation checks apply.
+  await expect(tabs.locator('[aria-disabled="true"]').filter({hasText:'Console'})).toBeVisible()
+  await expect(tabs.getByRole('link',{name:'Console',exact:true})).toHaveCount(0)
+  state.runtime='running'
+  await page.reload()
   await expect(tabs.getByRole('link',{name:'Console',exact:true})).toBeVisible()
   await expect(tabs.getByRole('link',{name:'Files',exact:true})).toHaveCount(0)
   await expect(tabs.getByRole('link',{name:'Danger zone',exact:true})).toHaveCount(0)

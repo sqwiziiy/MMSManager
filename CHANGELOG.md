@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0-alpha.4
+
+- The controller now serves WebUI/API without a JVM or local game ownership. Games run on enrolled nodes, even on a single host. Reuse an existing node's identity and registry; legacy panel-owned games have a separate [offline migration](docs/node-migration.ru.md).
+- Servers and Dashboard now use node inventory and node CPU/RAM. Unknown readings stay unknown. Administrator file listings expose supported protected entries without granting general write access. Small downloads are verified before saving, with bounded retries for safe reads.
+- The creation wizard checks one TCP port on the selected node, then checks again during installation. A successful check is not a reservation. The transport and supervisor must both support the feature; no WAN reachability is implied.
+- Live Console and Players actions require a running game. Past sessions remain available in Logs when permitted and the node is reachable. The setup page no longer guesses the operator's bootstrap path.
+
+Back up the controller and game nodes separately before upgrading. Existing Agent-managed games do not need re-import. This alpha has no production-signed Agent binaries; see [deployment](docs/node-first-deployment.ru.md) and [updating](docs/updating.md).
+
 ## 0.1.0-alpha.3
 
 Compared with [0.1.0-alpha.2](https://github.com/sqwiziiy/MMSManager/releases/tag/v0.1.0-alpha.2):

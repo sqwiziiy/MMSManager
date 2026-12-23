@@ -187,26 +187,6 @@ done
     expect(newestPage.olderThan).toBeTruthy()
     const previousPage = await manager.console(managedId, 0, 1, firstConsoleSession.id, newestPage.olderThan!)
     expect(previousPage.entries[0]!.id).toBeLessThan(newestPage.entries[0]!.id)
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1050))
-    expect((await manager.get(managedId)).cpuPercent).toEqual(expect.any(Number))
-    expect(await manager.players(importedId)).toMatchObject({ state: 'unavailable', names: [] })
-    await expect(manager.players(managedId)).resolves.toMatchObject({ state: 'authoritative', source: 'owned-console-list', names: ['MiraWoods', 'Alex_123'] })
-    await expect(manager.playerAction(managedId, userId, 'kick', 'MiraWoods')).resolves.toMatchObject({ state: 'confirmed', action: 'kick', username: 'MiraWoods', confirmedAt: expect.any(String) })
-    await expect(manager.playerAction(managedId, userId, 'whitelist-list', null)).resolves.toMatchObject({ state: 'confirmed', action: 'whitelist-list', username: null })
-    await expect(manager.playerAction(managedId, userId, 'ban', 'Alex_123')).resolves.toMatchObject({ state: 'unverified', action: 'ban', username: 'Alex_123', confirmedAt: null })
-    await expect(manager.playerAction(managedId, userId, 'kick', 'MiraWoods;stop')).rejects.toMatchObject({ code: 'INVALID_PLAYER_NAME' })
-    await expect(manager.playerAction(importedId, userId, 'ban', 'MiraWoods')).rejects.toMatchObject({ code: 'SERVER_NOT_PANEL_MANAGED' })
-    const confirmedActions = opened.db.select().from(localServerEvents).where(eq(localServerEvents.action, 'player-kick')).all()
-    expect(confirmedActions).toHaveLength(1)
-    expect(confirmedActions[0]).toMatchObject({ serverId: managedId, actorUserId: userId, outcome: 'success' })
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const { entries } = await manager.console(managedId, 0, 200)
-      if (entries.some((entry) => entry.message.includes('Kicked MiraWoods from the game')) && entries.some((entry) => entry.message.includes('There are no whitelisted players'))) break
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 10))
-    }
-    const actionConsole = await manager.console(managedId, 0, 200)
-    expect(actionConsole.entries.some((entry) => entry.source === 'stdout' && entry.message.includes('Kicked MiraWoods from the game'))).toBe(true)
-    expect(actionConsole.entries.some((entry) => entry.source === 'stdout' && entry.message.includes('There are no whitelisted players'))).toBe(true)
     expect(ready.restartRequired).toBe(false)
     await manager.sendCommand(managedId, userId, 'say fixture-console-check')
     for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -223,8 +203,6 @@ done
     try {
       expect(reopened.db.select().from(localServerRuntime).where(eq(localServerRuntime.serverId, managedId)).get()?.lastExitCode).toBe(0)
     } finally { reopened.native.close() }
-    const structuredTypes = new Set(opened.db.select({ eventType: localServerStructuredEvents.eventType }).from(localServerStructuredEvents).where(eq(localServerStructuredEvents.serverId, managedId)).all().map((entry) => entry.eventType))
-    expect(['server_ready', 'player_joined', 'player_kicked', 'server_shutdown_started', 'server_stopped'].every((eventType) => structuredTypes.has(eventType))).toBe(true)
     expect(opened.db.select().from(localServerSessions).where(eq(localServerSessions.serverId, managedId)).all()).toEqual([
       expect.objectContaining({ outcome: 'stopped', endedAt: expect.any(String), uptimeSeconds: expect.any(Number) }),
     ])
@@ -247,6 +225,45 @@ done
     const raw = await readFile(join(temp, 'server-logs', stdoutLog), 'utf8')
     expect(raw).toContain('[Server thread/INFO]: Done')
     expect(raw).toContain('say fixture-console-check')
+  })
+
+  it('records CPU from successive measurements of the owned child and preserves resource history after stop', async () => {
+    await manager.start(managedId, userId)
+    await waitForStatus('running')
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1050))
+    expect(await manager.get(managedId)).toMatchObject({ cpuSampleState: 'ready', cpuPercent: expect.any(Number), memoryRssBytes: expect.any(Number) })
+    await manager.stop(managedId, userId)
+    await waitForStatus('stopped')
+    expect(opened.db.select().from(localServerResourceSamples).where(eq(localServerResourceSamples.serverId, managedId)).all()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ memoryRssBytes: expect.any(Number) })]),
+    )
+  })
+
+  it('distinguishes confirmed and unverified player actions and persists moderation events through graceful stop', async () => {
+    await manager.start(managedId, userId)
+    await waitForStatus('running')
+    expect(await manager.players(importedId)).toMatchObject({ state: 'unavailable', names: [] })
+    await expect(manager.players(managedId)).resolves.toMatchObject({ state: 'authoritative', source: 'owned-console-list', names: ['MiraWoods', 'Alex_123'] })
+    await expect(manager.playerAction(managedId, userId, 'kick', 'MiraWoods')).resolves.toMatchObject({ state: 'confirmed', action: 'kick', username: 'MiraWoods', confirmedAt: expect.any(String) })
+    await expect(manager.playerAction(managedId, userId, 'whitelist-list', null)).resolves.toMatchObject({ state: 'confirmed', action: 'whitelist-list', username: null })
+    await expect(manager.playerAction(managedId, userId, 'ban', 'Alex_123')).resolves.toMatchObject({ state: 'unverified', action: 'ban', username: 'Alex_123', confirmedAt: null })
+    await expect(manager.playerAction(managedId, userId, 'kick', 'MiraWoods;stop')).rejects.toMatchObject({ code: 'INVALID_PLAYER_NAME' })
+    await expect(manager.playerAction(importedId, userId, 'ban', 'MiraWoods')).rejects.toMatchObject({ code: 'SERVER_NOT_PANEL_MANAGED' })
+    const confirmedActions = opened.db.select().from(localServerEvents).where(eq(localServerEvents.action, 'player-kick')).all()
+    expect(confirmedActions).toHaveLength(1)
+    expect(confirmedActions[0]).toMatchObject({ serverId: managedId, actorUserId: userId, outcome: 'success' })
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const { entries } = await manager.console(managedId, 0, 200)
+      if (entries.some((entry) => entry.message.includes('Kicked MiraWoods from the game')) && entries.some((entry) => entry.message.includes('There are no whitelisted players'))) break
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 10))
+    }
+    const actionConsole = await manager.console(managedId, 0, 200)
+    expect(actionConsole.entries.some((entry) => entry.source === 'stdout' && entry.message.includes('Kicked MiraWoods from the game'))).toBe(true)
+    expect(actionConsole.entries.some((entry) => entry.source === 'stdout' && entry.message.includes('There are no whitelisted players'))).toBe(true)
+    await manager.stop(managedId, userId)
+    await waitForStatus('stopped')
+    const structuredTypes = new Set(opened.db.select({ eventType: localServerStructuredEvents.eventType }).from(localServerStructuredEvents).where(eq(localServerStructuredEvents.serverId, managedId)).all().map((entry) => entry.eventType))
+    expect(['server_ready', 'player_joined', 'player_kicked', 'server_shutdown_started', 'server_stopped'].every((eventType) => structuredTypes.has(eventType))).toBe(true)
   })
 
   it('persists a real close despite a failed raw-log fsync, then allows a fresh owned launch',async()=>{

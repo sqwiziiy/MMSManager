@@ -583,7 +583,7 @@ test('About presents release identity to administrators and members', async ({ p
   await page.goto('/settings')
   await page.getByRole('button', { name: 'About', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'MMSManager', level: 3 })).toBeVisible()
-  await expect(page.getByText('0.1.0-alpha.3', { exact: true })).toBeVisible()
+  await expect(page.getByText('0.1.0-alpha.4', { exact: true })).toBeVisible()
   await expect(page.getByText('GNU General Public License v3.0 only', { exact: true })).toBeVisible()
   await expect(page.getByText('GPL-3.0-only', { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'GitHub author' })).toHaveAttribute('href', 'https://github.com/sqwiziiy')
@@ -639,7 +639,7 @@ test('About presents release identity to administrators and members', async ({ p
   await page.getByRole('button', { name: 'О проекте', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'MMSManager', level: 3 })).toBeVisible()
   await expect(page.getByText('Версия', { exact: true })).toBeVisible()
-  await expect(page.getByText('0.1.0-alpha.3', { exact: true })).toBeVisible()
+  await expect(page.getByText('0.1.0-alpha.4', { exact: true })).toBeVisible()
   await expect(page.getByText('Разработчик', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Workspace', exact: true })).toHaveCount(0)
   mockRole = 'administrator'
@@ -808,6 +808,13 @@ test('Stage 5G removes demo records from operational pages', async ({ page }) =>
 test('admin creates a server through mocked provider responses', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
   await signIn(page)
+  // This scenario mocks its local inventory and installer; preflight must agree
+  // with that isolated empty registry, not a port used by another suite fixture.
+  await page.route('**/api/v1/admin/server-installs/port-preflight',r=>{
+    expect(r.request().method()).toBe('POST')
+    expect(r.request().postDataJSON()).toEqual({port:25565})
+    return r.fulfill({json:{port:25565,available:true,reason:'available'}})
+  })
   const operationId = '3fc0b937-3e7f-4938-b432-5cc98a529e7c'
   const serverId = 'f03c1cf8-e2a1-4a4e-9de4-4536c7796091'
   let pollCount = 0
@@ -906,6 +913,13 @@ test('Forge and NeoForge choices show official builds and fit the mobile setup w
 test('failed installs preserve partial files and retry into a new directory', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
   await signIn(page)
+  // This scenario mocks its local inventory and installer; preflight must agree
+  // with that isolated empty registry, not a port used by another suite fixture.
+  await page.route('**/api/v1/admin/server-installs/port-preflight',r=>{
+    expect(r.request().method()).toBe('POST')
+    expect(r.request().postDataJSON()).toEqual({port:25565})
+    return r.fulfill({json:{port:25565,available:true,reason:'available'}})
+  })
   const failedId = '4fc0b937-3e7f-4938-b432-5cc98a529e7c'
   const completedId = '5fc0b937-3e7f-4938-b432-5cc98a529e7c'
   const serverId = '6fc0b937-3e7f-4938-b432-5cc98a529e7c'
@@ -2261,6 +2275,13 @@ test('online-mode edits require stopped state and an explicit confirmation', asy
 test('installation cancellation preserves partial files and reports a cancelled result', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
   await signIn(page)
+  // This scenario mocks its local inventory and installer; preflight must agree
+  // with that isolated empty registry, not a port used by another suite fixture.
+  await page.route('**/api/v1/admin/server-installs/port-preflight',r=>{
+    expect(r.request().method()).toBe('POST')
+    expect(r.request().postDataJSON()).toEqual({port:25565})
+    return r.fulfill({json:{port:25565,available:true,reason:'available'}})
+  })
   const operationId = '7fc0b937-3e7f-4938-b432-5cc98a529e7c'
   const now = new Date().toISOString()
   let current = { id: operationId, name: 'Cancel Fixture', directoryName: 'cancel-fixture', software: 'vanilla', version: '1.21.4', loaderVersion: null, status: 'pending', progress: 12, phase: 'downloading', installerLog: '', serverId: null, artifactUrl: null, artifactSize: null, artifactSha256: null, checksumType: null, error: null, partialDirectory: null, createdAt: now, updatedAt: now }
@@ -4368,7 +4389,7 @@ test('remote server dashboard separates nodes and checks one command ID after a 
   await setBackupVisualPreferences(page, 'en', 'dark')
   await page.setViewportSize({ width: 1440, height: 980 })
   await page.goto('/servers')
-  await expect(page.getByRole('heading', { name: 'Remote servers', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Registered servers', exact: true })).toBeVisible()
   const betaCard = page.getByRole('link', { name: /Survival on Beta/ })
   await expect(betaCard.getByText('Offline', { exact: true })).toBeVisible()
   await expect(betaCard.getByText('Running', { exact: true })).toHaveCount(0)
@@ -4530,7 +4551,7 @@ test('remote Files and Plugins reuse the Editors, validate scoped bytes and requ
   let reviews = 0
   let installs = 0
   let deletions = 0
-  let downloaded = 0
+  let downloaded = 0, admissions = 0, quota = false
   const stages = new Map<string, { purpose: string; path: string; size: number; sha256: string; bytes: Buffer }>()
   const received = new Map<string, Buffer>()
   let installed = false
@@ -4600,6 +4621,9 @@ test('remote Files and Plugins reuse the Editors, validate scoped bytes and requ
       return respond({ item: { id: randomUUID(), name: 'copy.bin', originalPath: 'copy.bin', kind: 'file', sizeBytes, deletedAt: now }, inventory: inventory('alpha') })
     }
     if (suffix === '/files/download') {
+      admissions++
+      if (quota) return respond({error:{code:'TRANSFER_QUOTA',message:'TRANSFER_QUOTA'}},429)
+      if (admissions===1) return route.fulfill({status:429,headers:{'retry-after':'1'},json:{error:{code:'SERVER_FILE_BUSY',message:'SERVER_FILE_BUSY'}}})
       const bytes = received.get(url.searchParams.get('path') ?? '')
       expect(bytes).toBeDefined()
       downloaded++
@@ -4689,9 +4713,19 @@ test('remote Files and Plugins reuse the Editors, validate scoped bytes and requ
   await expect(page.getByText('Upload complete.', { exact: true })).toBeVisible()
   expect(hash(received.get('fixture.bin')!)).toBe(hash(binary))
   await page.getByRole('button', { name: 'Download fixture.bin', exact: true }).click()
+  await expect(page.getByText('Size and SHA-256 verified.', { exact: false })).toBeVisible()
+  expect(await page.evaluate(() => (window as Window & { fixtureSavedFile?: unknown }).fixtureSavedFile)).toBeUndefined()
+  await page.getByRole('button', { name: 'Save verified file', exact: true }).click()
   await expect(page.getByText('Download verified and saved.', { exact: true })).toBeVisible()
   expect(await page.evaluate(() => (window as Window & { fixtureSavedFile?: unknown }).fixtureSavedFile)).toEqual({ name: 'fixture.bin', size: binary.length })
   expect(downloaded).toBe(1)
+  expect(admissions).toBe(2)
+  quota=true
+  await page.getByRole('button', {name:'Download fixture.bin',exact:true}).click()
+  await expect(page.getByText('The node reached its transfer quota.',{exact:false})).toBeVisible()
+  await expect(page.getByRole('button',{name:'Save verified file'})).toHaveCount(0)
+  expect(admissions).toBe(3)
+  quota=false
   await page.getByRole('button', { name: 'Copy file fixture.bin', exact: true }).click()
   const copy = page.getByRole('dialog', { name: 'Copy file' })
   await copy.getByLabel('Destination folder').fill('copies')
@@ -5535,4 +5569,92 @@ test('guided tours: real Member grants, account isolation and live workspace rev
   }
 })
 
+})
+
+test('administrator node file inventory distinguishes metadata navigation, dedicated settings and older agents', async ({page})=>{
+  await signIn(page)
+  const node=randomUUID(),id=randomUUID(),site='/servers/nodes/'+node+'/'+id,api='/api/v1/admin/nodes/'+node+'/servers/'+id
+  const server={id,name:'Vanilla inventory',software:'vanilla',version:'1.21.4',port:25565,state:'stopped',lastExitCode:null,managed:true}
+  await page.route('**/api/v1/admin/nodes/runtime',route=>route.fulfill({json:{nodes:[{id:node,name:'QA',online:true,filesOnline:true,worldsOnline:true,servers:[server]}]}}))
+  const row=(name:string,kind:'file'|'folder',nodeView?:string)=>({name,path:name,kind,nodeView,sizeBytes:kind==='file'?42:null,modifiedAt:null,
+    contentState:nodeView?'protected':'read-only',reason:nodeView?'Metadata only; file operations are not available here.':null,canRead:false,canDownload:false,canEdit:false,canRename:false,canTrash:false})
+  let legacy=false
+  await page.route('**'+api+'/files?**',route=>{
+    expect(route.request().headers().accept).toBe('application/json; profile=mms-node-file-inventory-v2')
+    const path=new URL(route.request().url()).searchParams.get('path')??''
+    const entries=legacy?[row('logs','folder')]:path==='versions'?[{...row('server-1.21.4.jar','file','locked'),path:'versions/server-1.21.4.jar'}]:
+      [row('logs','folder'),row('server.jar','file','locked'),row('server.properties','file','properties'),row('versions','folder','browse'),row('world','folder','worlds')]
+    return route.fulfill({json:{serverId:id,path,breadcrumbs:path?[{name:path,path}]:[],entries,inventoryVersion:legacy?undefined:2,
+      truncated:false,trashCount:0,canCreate:!path,canUpload:!path,mutationReason:null}})
+  })
+  await setBackupVisualPreferences(page,'en','dark')
+  await page.goto(site+'/files')
+  await expect(page.getByText('server.jar',{exact:true})).toBeVisible()
+  await expect(page.getByRole('link',{name:'server.properties',exact:true})).toHaveAttribute('href',site+'/properties')
+  await expect(page.getByRole('button',{name:'Download server.jar',exact:true})).toHaveCount(0)
+  await page.getByRole('button',{name:'versions',exact:true}).click()
+  await expect(page.getByText('server-1.21.4.jar',{exact:true})).toBeVisible()
+  await expect(page.getByRole('button',{name:'New folder',exact:true})).toBeDisabled()
+  await page.getByRole('button',{name:'Parent folder',exact:true}).click()
+  await expect(page.getByText('server.jar',{exact:true})).toBeVisible()
+  legacy=true
+  await page.getByRole('button',{name:'Refresh',exact:true}).click()
+  await expect(page.getByText('This node provides a limited file listing.',{exact:false})).toBeVisible()
+  await expect(page.getByText('server.jar',{exact:true})).toHaveCount(0)
+})
+
+for(const language of ['en','ru'] as const) test('wizard keeps creation draft and checks the port on the selected node: '+language,async({page})=>{
+  const ru=language==='ru', width=ru?390:1280
+  await page.setViewportSize({width,height:ru?844:900})
+  await signIn(page)
+  try {
+    await setBackupVisualPreferences(page,language,'dark')
+    const alpha=randomUUID(),beta=randomUUID(),old=randomUUID(),serverId=randomUUID()
+    const requests:string[]=[]
+    await page.route('**/api/v1/deployment',r=>r.fulfill({json:{mode:'controller',localRuntime:false}}))
+    await page.route('**/api/v1/admin/nodes/runtime',r=>r.fulfill({json:{nodes:[{id:alpha,name:'Alpha',online:true,portPreflightOnline:true,servers:[{id:serverId,name:'Alpha reserve',software:'vanilla',version:'1.21.4',port:25565,state:'stopped',managed:true,lastExitCode:null}]},{id:beta,name:'Beta',online:true,portPreflightOnline:true,servers:[]},{id:old,name:'Old',online:true,servers:[]}]}}))
+    await page.route('**/api/v1/admin/server-installs/catalog?*',r=>r.fulfill({json:{software:'vanilla',versions:['1.21.4'],loaders:[],experimentalLoaders:[],builds:[],installerVersion:null,requiredJavaMajor:21}}))
+    let releaseSlow:()=>void=()=>{},seenSlow:()=>void=()=>{}
+    const slowGate=new Promise<void>(resolve=>{releaseSlow=resolve}),slowSeen=new Promise<void>(resolve=>{seenSlow=resolve})
+    await page.route('**/api/v1/admin/nodes/*/port-preflight',async r=>{
+      const {port}=r.request().postDataJSON() as {port:number}
+      const node=r.request().url().split('/').at(-2)
+      requests.push(node+':'+port)
+      if(port===25566){seenSlow();await slowGate}
+      const reason=node===alpha&&port===25565?'registered':port===25567?'in-use':'available'
+      return r.fulfill({json:{port,available:reason==='available',reason}}).catch(()=>{})
+    })
+    let posts=0
+    await page.route('**/api/v1/admin/nodes/'+beta+'/commands',r=>{
+      posts++; expect(r.request().postDataJSON()).toMatchObject({port:25565,name:'Island QA',directoryName:'island-qa'})
+      return r.fulfill({status:202,json:{id:r.request().headers()['idempotency-key'],status:'queued',error:null,serverId:null}})
+    })
+    await page.route('**/api/v1/admin/nodes/'+beta+'/commands/*',r=>r.fulfill({json:{id:r.request().url().split('/').at(-1),status:'failed',error:ru?'PORT_CONFLICT_PARTIAL_PRESERVED':'PORT_CONFLICT',serverId:null}}))
+    await page.goto('/servers')
+    await page.locator('.servers-page-actions button').filter({hasText:ru?'Создать сервер':'Create server'}).click()
+    const dialog=page.locator('.install-wizard'),next=dialog.getByRole('button',{name:ru?'Далее':'Continue',exact:true}),back=dialog.getByRole('button',{name:ru?'Назад':'Back',exact:true}),field=dialog.locator('#wizard-server-port'),note=dialog.locator('#wizard-port-status')
+    const host=dialog.locator('.remote-install-target select')
+    const textBoxes=dialog.locator('.wizard-body input[type=text],.wizard-body input:not([type])')
+    await textBoxes.nth(0).fill('Island QA'); await textBoxes.nth(1).fill('island-qa')
+    await host.selectOption(alpha);await next.click();await next.click()
+    await expect(note).toContainText(ru?'другому серверу':'another server');await expect(next).toBeDisabled()
+    await field.fill('100000');await expect(note).toContainText('65535');await expect(next).toBeDisabled()
+    expect(requests.some(r=>r.endsWith(':100000'))).toBe(false)
+    await field.fill('25566');await slowSeen;await field.fill('25567')
+    await expect(note).toContainText(ru?'уже занят':'already in use');releaseSlow()
+    await expect(next).toBeDisabled()
+    await back.click();await back.click();await host.selectOption(old);await expect(host).toHaveValue(old);await next.click();await next.click()
+    await expect(note).toContainText(ru?'не подтвердил поддержку':'has not confirmed port-check support')
+    await expect(next).toBeDisabled()
+    await back.click();await back.click();await host.selectOption(beta);await expect(host).toHaveValue(beta);await next.click();await next.click()
+    await field.fill('25565');await expect(note).toContainText(ru?'сейчас свободен':'is available now')
+    await next.click();await dialog.locator('input[type=checkbox]').check();await dialog.locator('.wizard-footer .button-primary, .wizard-footer button').last().click()
+    await expect(note).toContainText(ru?'другому серверу':'another server')
+    await expect(field).toHaveValue('25565');await expect(next).toBeDisabled();expect(posts).toBe(1)
+    if(ru)await expect(dialog.getByRole('alert')).toContainText('Каталог незавершённой установки сохранён.')
+    await expectNoHorizontalOverflow(page,'port conflict '+language)
+    await page.screenshot({path:screenshotPath('wizard-port-conflict-'+language+'-'+width+'.png'),animations:'disabled'})
+    await back.click();await back.click();await expect(host).toHaveValue(beta);await expect(textBoxes.nth(0)).toHaveValue('Island QA');await expect(textBoxes.nth(1)).toHaveValue('island-qa')
+    if(ru){await expect(next).toBeDisabled();await textBoxes.nth(1).fill('island-new');await expect(next).toBeEnabled()}
+  }finally{if(ru)await setBackupVisualPreferences(page,'en','dark')}
 })

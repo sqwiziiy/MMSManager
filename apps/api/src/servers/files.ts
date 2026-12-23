@@ -1,9 +1,10 @@
+import {browseNodeInventory,protectedNodeView,metadataState} from './node-inventory.js'
 import { explicitState } from '../auth/delegation.js'
 import {memberTextPath} from '@mmsmanager/shared/file-link'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, type Dirent } from 'node:fs'
 import { readFile, realpath } from 'node:fs/promises'
-import { remoteFileScope, chmod, link, lstat, mkdir, open, opendir, rename, rm, rmdir, unlink } from './scoped-filesystem.js'
+import { inspectFileEntry, remoteFileScope, chmod, link, lstat, mkdir, open, opendir, rename, rm, rmdir, unlink } from './scoped-filesystem.js'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { ZipArchive } from 'archiver'
@@ -143,27 +144,33 @@ export class ServerFileService {
     this.limits = new FileLimitsService(db, now)
   }
 
-  async list(serverId: string, path = '', actorUserId: string): Promise<ServerFileList> {
+  async list(serverId: string, path = '', actorUserId: string, inventoryVersion?: 2): Promise<ServerFileList> {
     const actor = this.fileActor(serverId, actorUserId, 'list')
     const root = await this.serverRoot(serverId)
     const parts = safeParts(path, true)
     let context = this.fileAccess.context(serverId, actorUserId)
     const limits = this.limits.get()
-    this.check(serverId, parts, 'list', actorUserId)
+    const adminInventory = inventoryVersion === 2 && remoteFileScope() && actorUserId==='runtime-service' && actor==='administrator'
+    const browse = (c: FileAccessContext) => adminInventory && browseNodeInventory(c, parts)
+    if (!browse(context)) this.check(serverId, parts, 'list', actorUserId)
+    const rowView = (child: string[], directory: boolean) => {
+      if (!adminInventory || decideScopedFileAccess(context,child,'list').allowed) return undefined
+      return protectedNodeView(context,child,directory)
+    }
     const directory = await this.resolveExisting(root, parts, 'directory')
     const handles: Dirent[] = []
     for await (const item of boundedFileEntries(directory.absolute)) handles.push(item)
     const nameCounts = new Map<string, number>()
     for (const entry of handles) nameCounts.set(portableName(entry.name), (nameCounts.get(portableName(entry.name)) ?? 0) + 1)
     let policyTruncated = false
-    const visible = handles.filter((entry) => {
+    const visible = handles.filter((entry) => inspectFileEntry(() => {
       try {
         if (nameCounts.get(portableName(entry.name)) !== 1) return false
         const child = safeParts([...parts, entry.name].join('/'))
-        return decideScopedFileAccess(context, child, 'list').allowed
+        return Boolean(rowView(child,entry.isDirectory())) || decideScopedFileAccess(context, child, 'list').allowed
           && (entry.isDirectory() || actor === 'administrator' || decideScopedFileAccess(context, child, 'read').allowed || decideScopedFileAccess(context, child, 'download').allowed)
       } catch (e) { if ((e as NodeJS.ErrnoException).code==='FILE_TREE_LIMIT') policyTruncated=true; return false }
-    })
+    }))
     const items: ServerFileEntry[] = []
     const entryStats = new Map<string, Awaited<ReturnType<typeof lstat>>>()
     const mounts = parseLinuxMountInfo(await this.readMountInfo().catch(() => ''))
@@ -180,7 +187,10 @@ export class ServerFileService {
       const childParts = [...parts, entry.name]
       entryStats.set(childParts.join('/'), stat)
       const isDirectory = stat.isDirectory() && !stat.isSymbolicLink()
-      const state = entryState(childParts, stat, isDirectory, context, limits)
+      const state = inspectFileEntry(() => {
+        const view = rowView(childParts,isDirectory)
+        return view ? metadataState(view) : entryState(childParts,stat,isDirectory,context,limits)
+      })
       const kind: ServerFileEntry['kind'] = stat.isSymbolicLink() ? 'symlink' : isDirectory ? 'folder' : stat.isFile() ? 'file' : 'unsupported'
       items.push({
         name: entry.name,
@@ -203,15 +213,18 @@ export class ServerFileService {
     context = this.fileAccess.context(serverId, actorUserId)
     if (context.actor !== actor) throw new ServerFilesError('FILE_CONFLICT', 'The account role changed. Reload the folder.')
     const currentLimits = this.limits.get()
-    if (!decideScopedFileAccess(context, parts, 'list').allowed) throw new ServerFilesError('FILE_PROTECTED', 'Folder access is no longer granted.')
-    const filtered = items.filter((entry) => {
+    if (!browse(context) && !decideScopedFileAccess(context, parts, 'list').allowed) throw new ServerFilesError('FILE_PROTECTED', 'Folder access is no longer granted.')
+    const filtered = items.filter((entry) => inspectFileEntry(() => {
       const child = entry.path.split('/')
-      return decideScopedFileAccess(context, child, 'list').allowed
+      return Boolean(rowView(child,entry.kind==='folder')) || decideScopedFileAccess(context, child, 'list').allowed
         && (entry.kind === 'folder' || context.actor === 'administrator' || decideScopedFileAccess(context, child, 'read').allowed || decideScopedFileAccess(context, child, 'download').allowed)
-    }).map((entry) => ({ ...entry, ...entryState(entry.path.split('/'), entryStats.get(entry.path)!, entry.kind === 'folder', context, currentLimits) }))
+    })).map((entry) => inspectFileEntry(() => {
+      const child=entry.path.split('/'), folder=entry.kind==='folder', view=rowView(child,folder)
+      return {...entry,...(view ? metadataState(view) : entryState(child,entryStats.get(entry.path)!,folder,context,currentLimits))}
+    }))
     const create = decideScopedFileAccess(context, [...parts, 'new-item'], 'create')
     const upload = decideScopedFileAccess(context, [...parts, 'new-item'], 'upload')
-    return { serverId, path: parts.join('/'), breadcrumbs, entries: filtered, truncated: policyTruncated || visible.length > MAX_DIRECTORY_ENTRIES,
+    return { ...(adminInventory && {inventoryVersion:2 as const}), serverId, path: parts.join('/'), breadcrumbs, entries: filtered, truncated: policyTruncated || visible.length > MAX_DIRECTORY_ENTRIES,
       trashCount: context.actor === 'administrator' ? trashCount : 0, canCreate: create.allowed, canUpload: upload.allowed, mutationReason: create.reason ?? upload.reason, limits: currentLimits }
   }
 

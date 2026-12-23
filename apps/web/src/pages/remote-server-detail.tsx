@@ -1,3 +1,5 @@
+import {ApiRequestError} from '../api/client'
+import {installPortText,portFailure} from '../lib/install-port'
 import { observationDeadline } from '../lib/observation-deadline'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Network, PencilLine, RefreshCw, Terminal } from 'lucide-react'
@@ -74,19 +76,27 @@ function RemoteDetail({nodeId,serverId,section}: {nodeId:string;serverId:string;
   const [confirmedName,setConfirmedName]=useState<string|null>(null)
   useEffect(()=>{ if(confirmedName===server?.name)setConfirmedName(null) },[server?.name,confirmedName])
   const label=confirmedName??server?.name
-  const consoleActive = section === 'console'
   const extensionSection = section === 'files' || section === 'properties' || section === 'mods' || section === 'plugins'
   const dataSection = ['worlds', 'backups', 'automation'].includes(section)
   const capabilities = remoteWorkspaceCapabilities(node, server, failed)
   const { online, managed } = capabilities
   const workspace=!!node?.workspaceOnline&&online&&managed
   const modern=workspace || node?.workspaceSupported===true
+  // Only a confirmed running process may expose live tabs. The agent has no
+  // separate ready flag; starting and stopping remain observable via Logs.
+  const liveAvailable=online && server?.state==='running' && (!server.lifecycleState || server.lifecycleState==='active') && (!modern || workspace)
+  const consoleActive = section === 'console' && liveAvailable
+  const liveDisabledReason=liveAvailable ? undefined : !online
+    ? t('Live controls are unavailable while the node is offline.', 'Узел не в сети: текущая консоль и игроки недоступны.')
+    : server?.state !== 'running'
+      ? t('Available when the Minecraft server is running.', 'Доступно, когда сервер Minecraft запущен.')
+      : t('The live connection to the server is unavailable.', 'Нет связи с запущенным сервером.')
   const [receiptInput,setReceiptInput]=useState(false)
   const telemetry = useRemoteTelemetry(Boolean(server) && permitted('viewStatistics') && section === 'overview', nodeId)
   const status = online ? server?.state ?? 'unavailable' : 'unavailable'
   const [receipt,setReceipt]=useState<RemoteCommand|null>(null)
   const [sending,setSending]=useState(false)
-  const [error,setError]=useState(false)
+  const [error,setError]=useState<string|null>(null)
   const lost=useRemoteReceipt(nodeId,receipt,setReceipt)
   const [command,setCommand]=useState('')
   const [lines,setLines]=useState<RemoteConsoleLine[]>([])
@@ -103,7 +113,7 @@ function RemoteDetail({nodeId,serverId,section}: {nodeId:string;serverId:string;
   },[consoleActive,lines])
   useEffect(()=>{
     setConsoleConnection('loading')
-    if (!canReadLogs) { setLines([]); cursor.current=0; return }
+    if (!canReadLogs || !liveAvailable) { setLines([]); cursor.current=0; setGap(false); return }
     if (modern || !consoleActive || !online || !known) return
     const controller=new AbortController()
     let timer: ReturnType<typeof setTimeout>
@@ -120,19 +130,24 @@ function RemoteDetail({nodeId,serverId,section}: {nodeId:string;serverId:string;
     }
     void poll()
     return()=>{controller.abort();clearTimeout(timer)}
-  },[nodeId,serverId,consoleActive,online,known,modern,canReadLogs])
+  },[nodeId,serverId,consoleActive,online,known,modern,canReadLogs,liveAvailable])
   const uncertain=receipt?.status==='unknown'||receipt?.status==='expired'
   const allowed=online&&(!server?.lifecycleState||server.lifecycleState==='active')&&server?.managed&&!sending&&!pendingRemote(receipt)&&!error&&!uncertain
   const send=async(input:RemoteCommandInput)=>{
     if (!allowed) return
-    if (input.type==='minecraft'||input.type==='console') { if(!canSendRaw)return }
+    if (input.type==='minecraft'||input.type==='console') { if(!canSendRaw || !liveAvailable)return }
     else if (input.type==='start'||input.type==='stop'||input.type==='restart') {
       if(!permitted(({start:'startServer',stop:'stopServer',restart:'restartServer'} as const)[input.type]))return
     } else return
     if (input.type === 'restart' && !window.confirm(t(`Restart “${server?.name}” on ${node?.name}?`, `Перезапустить «${server?.name}» на узле «${node?.name}»?`))) return
-    setSending(true);setError(false);setReceiptInput(input.type==='minecraft'||input.type==='console')
-    try { setReceipt(await requestRemoteCommand(nodeId,input)); if(input.type==='console')setCommand('') }
-    catch {setError(true)} finally {setSending(false)}
+    setSending(true);setError(null);setReceipt(null)
+    try { setReceipt(await requestRemoteCommand(nodeId,input)); setReceiptInput(input.type==='minecraft'||input.type==='console'); if(input.type==='console')setCommand('') }
+    catch (issue) {
+      const answered=issue instanceof ApiRequestError&&issue.status>=400&&issue.status<500
+      const portCode=answered?portFailure(issue.code):undefined
+      setError(portCode?installPortText(portCode,String(server?.port??''),nodeId,t):answered?issue.message:
+        t('The panel did not confirm submission. Check the current server state before retrying.','Панель не подтвердила приём команды. Проверьте состояние сервера перед повтором.'))
+    } finally {setSending(false)}
   }
   const submit=(e:FormEvent)=>{
     e.preventDefault()
@@ -155,10 +170,17 @@ function RemoteDetail({nodeId,serverId,section}: {nodeId:string;serverId:string;
     if(item.id==='danger-zone')return node.lifecycleOnline || node.lifecycleSupported ? [item] : []
     return (capabilities.supports(item.id) || managed&&modern&&['logs','players'].includes(item.id)) ? [item] : []
   })
-  const tab = tabs.find(item => item.id === section)
+  const visibleTabs=tabs.map(item=>item.id==='console'||item.id==='players' ? {...item,disabledReason:liveDisabledReason} : {...item,disabledReason:undefined})
+  const tab = visibleTabs.find(item => item.id === section)
   const maintenance = server.generation?.startsWith('maintenance:') === true
+  const portBlock = online && server.managed && (server.port===null || !Number.isInteger(server.port) || server.port<1 || server.port>65535
+    ? t('No verified game port. Check server-port in server.properties.','Игровой порт не подтверждён. Проверьте server-port в server.properties.')
+    : node.servers.some(s=>s.id!==server.id && s.port===server.port)
+      ? t('Another registered server on this node uses the same game port.','Этот игровой порт назначен другому серверу на этом узле.') : undefined)
   const startReason = maintenance && online && permitted('startServer') ?
-    t('Start is blocked by server maintenance or required recovery.', 'Запуск недоступен во время обслуживания или пока требуется восстановление.') : undefined
+    t('Start is blocked by server maintenance or required recovery.', 'Запуск недоступен во время обслуживания или пока требуется восстановление.') : portBlock || undefined
+  const failedPort = receipt?.status === 'failed' ? portFailure(receipt.error) : undefined
+  const displayReceipt=receipt && failedPort ? {...receipt,error:installPortText(failedPort,String(server.port??'—'),nodeId,t)} : receipt
   const canStart = ['stopped', 'crashed', 'error'].includes(server.state)
   const canStop = ['running', 'starting'].includes(server.state)
   return <Workspace provider="agent">
@@ -167,17 +189,21 @@ function RemoteDetail({nodeId,serverId,section}: {nodeId:string;serverId:string;
       port={<>{tr('Game port')} <span data-no-translate>{server.port ?? '—'}</span></>}
       node={<span className="workspace-node-label"><Network size={13} /><span data-no-translate>{node.name}</span><span>· {failed ? tr('Unavailable') : online ? t('Online', 'В сети') : t('Offline', 'Не в сети')}</span></span>}
       actions={<>{canRename&&(node.lifecycleOnline||node.lifecycleSupported)&&<Button kind="quiet" icon={PencilLine} disabled={!renameAvailable||!online||sending} onClick={()=>setRename(true)}>{tr('Edit name')}</Button>}{managed && (!server.lifecycleState||server.lifecycleState==='active') && <LifecycleActions startReason={startReason}
-        start={permitted('startServer') && (!online || canStart) ? { label: t('Start', 'Запустить'), disabled: !allowed || !canStart || maintenance, title: startReason, run: () => void send({ type: 'start', serverId }) } : undefined}
+        start={permitted('startServer') && (!online || canStart) ? { label: t('Start', 'Запустить'), disabled: !allowed || !canStart || maintenance || !!portBlock, title: startReason, run: () => void send({ type: 'start', serverId }) } : undefined}
         stop={permitted('stopServer') && (!online || canStop) ? { label: t('Stop', 'Остановить'), disabled: !allowed || !canStop, run: () => void send({ type: 'stop', serverId }) } : undefined}
-        restart={permitted('restartServer')?{ label: t('Restart', 'Перезапустить'), disabled: !allowed || server.state !== 'running', run: () => void send({ type: 'restart', serverId }) }:undefined} />}</>} />
-    <WorkspaceTabs tabs={tabs} section={section} base={base} label={t('Server sections', 'Разделы сервера')} />
+        restart={permitted('restartServer')?{ label: t('Restart', 'Перезапустить'), disabled: !allowed || server.state !== 'running' || !!portBlock, title:portBlock||undefined, run: () => void send({ type: 'restart', serverId }) }:undefined} />}</>} />
+    <WorkspaceTabs tabs={visibleTabs} section={section} base={base} label={t('Server sections', 'Разделы сервера')} />
     <WorkspaceSectionTitle name={label??server.name} label={tab ? tr(tab.label) : tr('Unavailable')} title={tab ? tr(tab.title) : tr('Unavailable')} />
+    {canStop && permitted('restartServer') && portBlock && <WorkspaceNotice alert>{portBlock}</WorkspaceNotice>}
     {!online && <WorkspaceNotice>{t('Node is offline or unavailable. The live server state is unknown.', 'Узел не в сети или недоступен. Текущее состояние сервера неизвестно.')}</WorkspaceNotice>}
     {!managed && <WorkspaceNotice>{t('This registration is read only until the node operator approves it for management.', 'Эта регистрация доступна только для чтения, пока оператор узла не разрешит управление.')}</WorkspaceNotice>}
-      {receipt&&<RemoteReceiptNotice command={receipt} lost={lost} stdinOnly={receiptInput}/>}
+      {displayReceipt&&<RemoteReceiptNotice workspace command={displayReceipt} lost={lost} stdinOnly={receiptInput}/>}
       {uncertain&&<Button disabled={!online} onClick={()=>setReceipt(null)}>{t('I checked the current server state','Я проверил текущее состояние сервера')}</Button>}
-      {error&&<WorkspaceNotice alert>{t('The panel did not confirm submission. Check the server state before retrying.', 'Панель не подтвердила приём команды. Проверьте состояние сервера перед повтором.')} <Button onClick={()=>setError(false)}>{t('Acknowledge','Понятно')}</Button></WorkspaceNotice>}
-      {tab && modern && ['console','logs','players'].includes(section) && (workspace ? <ChunkBoundary key={server.accessRevision??0} compact resetKey={section}>
+      {error&&<WorkspaceNotice alert>{error} <Button onClick={()=>setError(null)}>{t('Acknowledge','Понятно')}</Button></WorkspaceNotice>}
+      {tab?.disabledReason && <WorkspaceUnavailable title={t('Section unavailable', 'Раздел недоступен')} text={tab.disabledReason}>
+        {tabs.some(item=>item.id==='logs') && <Link className="text-link" to={base+'/logs'}>{tr('Logs')}</Link>}
+      </WorkspaceUnavailable>}
+      {tab && !tab.disabledReason && modern && ['console','logs','players'].includes(section) && (workspace ? <ChunkBoundary key={server.accessRevision??0} compact resetKey={section}>
         {section==='console'&&<WorkspaceConsole nodeId={nodeId} serverId={serverId} runtime={{status,ready:status==='running'}} canSendCommands={!!allowed&&canSendRaw}
           generation={server.generation} sendRemote={async(command,generation)=>{await send({type:'minecraft',serverId,command,generation})}}/>}
         {section==='logs'&&<WorkspaceLogs nodeId={nodeId} serverId={serverId} runtimeStatus={status} canDownload={canDownloadLogs}/>}
@@ -220,7 +246,7 @@ function RemoteDetail({nodeId,serverId,section}: {nodeId:string;serverId:string;
         : t('The node file channel is unavailable. Reconnect or update the agent.', 'Файловый канал недоступен. Переподключите или обновите агент.')}>
       <Button type="button" icon={RefreshCw} onClick={refresh}>{t('Check connection', 'Проверить подключение')}</Button></WorkspaceUnavailable>}
     {tab && extensionSection && capabilities.files && <ChunkBoundary compact resetKey={section}>
-      {section === 'files' && <ManagedFiles serverId={serverId} remoteNodeId={nodeId} serverName={server.name} managed={server.managed}
+      {section === 'files' && <ManagedFiles protectedSections={tabs.filter(t => (workspace && liveAvailable && t.id==='players') || (capabilities.data && ['worlds','backups'].includes(t.id)) || (capabilities.files && ['mods','plugins','properties'].includes(t.id))).map(t=>t.id)} serverId={serverId} remoteNodeId={nodeId} serverName={server.name} managed={server.managed}
         available={capabilities.files} isAdmin={isAdmin} canManage={isAdmin&&capabilities.files} canEditMemberText={!isAdmin&&node.lifecycleOnline&&permitted('manageFiles')} canViewSettings={permitted('viewSettings')} runtimeStatus={status} delegated={{
           create: delegation.allows('files.create'), upload: delegation.allows('files.upload'), rename: delegation.allows('files.rename'),
           delete: delegation.allows('files.delete'), download: delegation.allows('files.download', permitted('viewFiles')), edit: delegation.allows('files.edit'), fullScope: delegation.allows('files.fullScope'),

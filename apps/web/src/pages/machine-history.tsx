@@ -16,6 +16,8 @@ import { useMachineHistory, useMachineMonitor, useMachineStatus } from '../state
 import { lazyChunk } from '../lib/load-chunk'
 import { ChunkBoundary } from '../components/chunk-boundary'
 import { useAuth } from '../state/use-auth'
+import { useDeployment } from '../state/deployment'
+import { getLegacyArchiveServers,type ArchivedServerIdentity } from '../api/legacy-archive'
 import { formatBytes, formatConfiguredDate, formatPercent, formatTimestamp } from '../lib/format'
 
 const HistoryRangeV2 = lazyChunk(() => import('../components/history-range-v2').then(m => ({ default: m.HistoryRangeV2 })))
@@ -70,41 +72,56 @@ export function MachineHistoryPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { snapshot } = useAuth()
   const isAdmin = snapshot?.user.role === 'administrator'
+  const { localRuntime, status:deploymentStatus }=useDeployment()
   const [servers, setServers] = useState<LocalServerSummary[]>([])
+  const [archiveServers,setArchiveServers]=useState<ArchivedServerIdentity[]>([])
+  const [archiveFailed,setArchiveFailed]=useState(false)
+  useEffect(()=>{
+    if(!isAdmin||localRuntime||deploymentStatus!=='ready'){setArchiveServers([]);setArchiveFailed(false);return}
+    const controller=new AbortController()
+    void getLegacyArchiveServers(controller.signal).then(result=>{if(!controller.signal.aborted){setArchiveServers(result);setArchiveFailed(false)}}).catch(()=>{if(!controller.signal.aborted){setArchiveServers([]);setArchiveFailed(true)}})
+    return ()=>controller.abort()
+  },[isAdmin,localRuntime,deploymentStatus])
   const remote = useRuntimeNodes(Boolean(snapshot))
   const { current, history } = useMachineMonitor()
   const t = useRemoteText()
   useEffect(() => {
-    if (!isAdmin) { setServers([]); return }
+    if (!isAdmin || !localRuntime) { setServers([]); return }
     const controller = new AbortController()
-    void getLocalServers(controller.signal).then(setServers).catch(() => setServers([]))
+    void getLocalServers(controller.signal).then(rows=>{if(!controller.signal.aborted)setServers(rows)}).catch(() => {if(!controller.signal.aborted)setServers([])})
     return () => controller.abort()
-  }, [isAdmin])
-  const managedServers = servers.filter((server) => server.source === 'created' && server.managed)
-  const requestedSource = searchParams.get('source') ?? 'local'
-  const [prefix, remoteNodeId, remoteServerId, extra] = requestedSource.split(':')
+  }, [isAdmin,localRuntime])
+  const managedServers = (localRuntime?servers:[]).filter((server) => server.source === 'created' && server.managed)
+  const explicitSource=searchParams.get('source')
   const eligibleNodes = isAdmin ? remote.nodes : remote.nodes.flatMap(n=>{
     const servers=n.servers.filter(s=>s.permissions?.viewStatistics)
     return servers.length ? [{...n,servers}] : []
   })
+  const defaultNode=eligibleNodes[0]
+  const defaultSource=defaultNode?(isAdmin?`node:${defaultNode.id}`:defaultNode.servers[0]?`node:${defaultNode.id}:${defaultNode.servers[0].id}`:'') : ''
+  const requestedSource=explicitSource ?? (localRuntime?'local':defaultSource)
+  const [prefix, remoteNodeId, remoteServerId, extra] = requestedSource.split(':')
   const remoteSelected = prefix === 'node' && extra === undefined && isRemoteIdentifier(remoteNodeId)
     && (remoteServerId === undefined ? isAdmin : isRemoteIdentifier(remoteServerId) &&
       (isAdmin || eligibleNodes.some(n=>n.id===remoteNodeId&&n.servers.some(s=>s.id===remoteServerId))))
   const remoteNode = remoteSelected ? remote.nodes.find((node) => node.id === remoteNodeId) : undefined
   const remoteServer = remoteNode?.servers.find((server) => server.id === remoteServerId)
   const matchingServer = managedServers.find((server) => server.id === requestedSource)
-  const source: 'local' | ServerHistoryScope = requestedSource === 'all' && isAdmin
+  const archiveSelected=!localRuntime&&isAdmin?archiveServers.find(s=>requestedSource===`archive:${s.id}`):undefined
+  const source: 'local' | ServerHistoryScope = archiveSelected ? archiveSelected.id : requestedSource === 'all' && isAdmin && localRuntime
     ? 'all'
-    : isAdmin && matchingServer ? matchingServer.id : 'local'
+    : isAdmin && matchingServer && localRuntime ? matchingServer.id : 'local'
   const selectedServer = source === 'local' || source === 'all' ? null : managedServers.find((server) => server.id === source) ?? null
   function changeSource(value: string) {
     const next = new URLSearchParams(searchParams)
-    if (value === 'local') next.delete('source')
+    if (value === 'local' && localRuntime) next.delete('source')
     else next.set('source', value)
     setSearchParams(next, { preventScrollReset: true })
   }
-  const filter = <HistorySourceFilter value={remoteSelected ? requestedSource : source} servers={managedServers} nodes={eligibleNodes} isAdmin={isAdmin} onChange={changeSource} />
-  const rangeAllowed = remoteSelected || (isAdmin && source !== 'all')
+  const archivedPanel=deploymentStatus==='ready'&&!localRuntime&&isAdmin&&explicitSource==='local'
+  const controllerUnselected=!localRuntime&&!remoteSelected&&!archivedPanel&&!archiveSelected
+  const filter = <HistorySourceFilter value={controllerUnselected||remoteSelected||archiveSelected?requestedSource:source} servers={managedServers} archives={isAdmin&&!localRuntime?archiveServers:[]} nodes={eligibleNodes} isAdmin={isAdmin} localRuntime={localRuntime} onChange={changeSource} />
+  const rangeAllowed = remoteSelected || (!archiveSelected && isAdmin && source !== 'all')
   function view(showRange: boolean) {
     const next = new URLSearchParams(searchParams)
     if (showRange) next.set('view', 'range')
@@ -113,6 +130,7 @@ export function MachineHistoryPage() {
   }
   const timeZone = current?.timeZone ?? history?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
   const date = searchParams.get('date')
+  if(controllerUnselected) return <div className="page-stack machine-history-page"><PageHeading title={t('History','История')} description={t('Select a game node or an authorized server.','Выберите игровой узел или доступный сервер.')}/>{filter}{archiveFailed&&<p role="status" data-no-translate>{t('Archived history inventory is unavailable.','Архив истории недоступен.')}</p>}<Card><p role="status" data-no-translate>{deploymentStatus==='loading'||remote.loading?t('Loading history sources…','Загрузка источников…'):remote.failed?t('Node inventory is unavailable.','Список узлов недоступен.'):requestedSource?t('This history source is unavailable. Select another source.','Этот источник истории недоступен. Выберите другой.'):t('No authorized game servers or nodes are available.','Нет доступных игровых серверов или узлов.')}</p></Card></div>
   if (rangeAllowed && searchParams.get('view') === 'range') {
     return <ChunkBoundary resetKey={requestedSource}><HistoryRangeV2 key={requestedSource}
       node={remoteSelected ? remoteNodeId : 'local'}
@@ -122,12 +140,12 @@ export function MachineHistoryPage() {
   const sourceFilter = <>{filter}{rangeAllowed && <div data-no-translate><Button icon={CalendarDays} onClick={() => view(true)}>
     {t('Explore historical statistics', 'Открыть статистику за период')}
   </Button></div>}</>
-  if (remoteSelected) return <RemoteHistoryPage key={requestedSource} sourceFilter={sourceFilter} nodeId={remoteNodeId} serverId={remoteServerId ?? null} name={remoteServer?.name ?? remoteNode?.name ?? t('Remote telemetry', 'Удалённая телеметрия')} timeZone={current?.timeZone ?? history?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} />
-  if (source === 'local') return <LocalMachineHistoryPage sourceFilter={sourceFilter} />
-  return <ServerHistoryPage sourceFilter={sourceFilter} scope={source} serverName={source === 'all' ? 'All managed servers' : selectedServer?.name ?? 'Managed server'} />
+  if (remoteSelected) return <RemoteHistoryPage key={requestedSource} sourceFilter={sourceFilter} nodeId={remoteNodeId} serverId={remoteServerId ?? null} name={remoteServer?.name ?? remoteNode?.name ?? t('Node telemetry', 'Телеметрия узла')} timeZone={current?.timeZone ?? history?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} />
+  if (source === 'local') return <LocalMachineHistoryPage sourceFilter={sourceFilter} archived={archivedPanel} />
+  return <ServerHistoryPage key={requestedSource} sourceFilter={sourceFilter} scope={source} serverName={archiveSelected ? `${t('Archived','Архив')} · ${archiveSelected.name}` : source === 'all' ? 'All managed servers' : selectedServer?.name ?? 'Managed server'} />
 }
 
-function LocalMachineHistoryPage({ sourceFilter }: { sourceFilter: ReactNode }) {
+function LocalMachineHistoryPage({ sourceFilter, archived=false }: { sourceFilter: ReactNode; archived?:boolean }) {
   const weekdays = weekdayLabels()
   const { history } = useMachineHistory()
   const { apiStatus, error, refreshNow } = useMachineStatus()
@@ -219,7 +237,7 @@ function LocalMachineHistoryPage({ sourceFilter }: { sourceFilter: ReactNode }) 
   const statusText = translateText(day?.status === 'observed' ? 'Observed' : day?.status === 'partial' ? 'Partial day' : day?.status === 'future' ? 'Future date' : 'No data', currentLocale())
 
   return <div className="page-stack machine-history-page">
-    <PageHeading eyebrow="Local machine · persisted history" title="Machine history" description="Browse real readings saved by this local backend. Dates follow the configured timezone." actions={<Badge tone={apiStatus === 'online' ? 'good' : 'warn'}><span data-no-translate>{timeZone}</span></Badge>} />
+    <PageHeading eyebrow={archived?(currentLocale()==='ru'?'Архив истории':'Archived history'):'Local machine · persisted history'} title={archived?currentLocale()==='ru'?'Архив метрик панели':'Archived controller readings':'Machine history'} description={archived?(currentLocale()==='ru'?'Измерения, сохранённые до перехода на управление через узлы.':'Historical readings from before the node-first migration.'):'Browse real readings saved by this local backend. Dates follow the configured timezone.'} actions={<Badge tone={apiStatus === 'online' ? 'good' : 'warn'}><span data-no-translate>{timeZone}</span></Badge>} />
     {sourceFilter}
 
     {(calendarError || apiStatus === 'offline') && <div className="monitor-offline-banner" role="status"><span><Wifi size={16} /><strong>Machine history is unavailable</strong><small>{calendarError ?? error ?? 'The local API is offline.'}</small></span><Button icon={RefreshCw} onClick={() => { refreshNow(); setCalendarError(null); setReloadKey((value) => value + 1) }}>Retry</Button></div>}
@@ -292,16 +310,18 @@ function LocalMachineHistoryPage({ sourceFilter }: { sourceFilter: ReactNode }) 
   </div>
 }
 
-function HistorySourceFilter({ value, servers, nodes, isAdmin, onChange }: {
+function HistorySourceFilter({ value, servers, archives, nodes, isAdmin, localRuntime, onChange }: {
   value: string
   servers: LocalServerSummary[]
+  archives:ArchivedServerIdentity[]
   nodes: RuntimeNode[]
   isAdmin: boolean
+  localRuntime:boolean
   onChange: (value: string) => void
 }) {
   const t = useRemoteText()
   const remoteSelected = value.startsWith('node:')
-  const remoteOptions = nodes.flatMap((node) => [`node:${node.id}`, ...node.servers.map((server) => `node:${node.id}:${server.id}`)])
+  const remoteOptions = nodes.flatMap((node) => [...(isAdmin?[`node:${node.id}`]:[]), ...node.servers.map((server) => `node:${node.id}:${server.id}`)])
   const description = value === 'local'
     ? 'Host measurements stay separate from Minecraft process samples.'
     : remoteSelected ? t('Only observed samples are shown. A gap does not mean the server stopped.', 'Показаны только фактические замеры. Пробел не означает, что сервер остановился.')
@@ -309,14 +329,17 @@ function HistorySourceFilter({ value, servers, nodes, isAdmin, onChange }: {
   return <div className="history-filter-row">
     <label htmlFor="history-source">History source</label>
     <select id="history-source" aria-label="History source" value={value} onChange={(event) => onChange(event.target.value)}>
-      <option value="local">Local machine · HOST</option>
-      {isAdmin && <option value="all">All managed servers · SERVER</option>}
+      <option value="" disabled>{t('Select a history source','Выберите источник истории')}</option>
+      {(localRuntime||isAdmin) && <option value="local">{localRuntime?'Local machine · HOST':t('Archived controller readings','Архив метрик панели')}</option>}
+      {localRuntime && isAdmin && <option value="all">All managed servers · SERVER</option>}
       {isAdmin && servers.map((server) => <option key={server.id} value={server.id} data-no-translate>{server.name}</option>)}
+      {archives.length>0&&<optgroup label={t('Archived local servers','Архив локальных серверов')} data-no-translate>{archives.map(server=><option key={server.id} value={`archive:${server.id}`}>{server.name}</option>)}</optgroup>}
       {nodes.map((node) => <optgroup key={node.id} label={node.name} data-no-translate>
         {isAdmin && <option value={`node:${node.id}`}>{t('Machine readings', 'Метрики машины')}</option>}
         {node.servers.map((server) => <option key={server.id} value={`node:${node.id}:${server.id}`}>{server.name}</option>)}
       </optgroup>)}
-      {remoteSelected && !remoteOptions.includes(value) && <option value={value} data-no-translate>{t('Selected remote source', 'Выбранный удалённый источник')}</option>}
+      {value && !remoteSelected && value!=='local' && (value!=='all'||!localRuntime) && !servers.some(s=>s.id===value) && !archives.some(s=>`archive:${s.id}`===value) && <option value={value}>{t('Unavailable history source','Недоступный источник истории')}</option>}
+      {remoteSelected && !remoteOptions.includes(value) && <option value={value} data-no-translate>{t('Selected node source', 'Выбранный источник узла')}</option>}
     </select>
     <span data-no-translate={remoteSelected ? '' : undefined}>{description}</span>
   </div>
@@ -489,6 +512,7 @@ function RemoteHistoryPage({ sourceFilter, nodeId, serverId, name, timeZone }: {
   sourceFilter: ReactNode; nodeId: string; serverId: string | null; name: string; timeZone: string
 }) {
   const t = useRemoteText()
+  const { localRuntime }=useDeployment()
   const [search, setSearch] = useSearchParams()
   const today = todayInZone(timeZone)
   const dateParam = search.get('date')
@@ -538,9 +562,9 @@ function RemoteHistoryPage({ sourceFilter, nodeId, serverId, name, timeZone }: {
   }
   const visible = history?.date === date && history?.timeZone === timeZone ? history : null
   return <div className="page-stack machine-history-page">
-    <PageHeading eyebrow={<span data-no-translate>{name}</span>} title={t('Remote history', 'Удалённая история')} description={t('Saved observations from this node. Calendar dates follow the displayed timezone.', 'Сохранённые замеры этого узла. Даты показаны в указанном часовом поясе.')} actions={<Badge tone="neutral"><span data-no-translate>{timeZone}</span></Badge>} />
+    <PageHeading eyebrow={<span data-no-translate>{name}</span>} title={localRuntime?t('Remote history','Удалённая история'):t('Node history','История узла')} description={t('Saved observations from this node. Calendar dates follow the displayed timezone.', 'Сохранённые замеры этого узла. Даты показаны в указанном часовом поясе.')} actions={<Badge tone="neutral"><span data-no-translate>{timeZone}</span></Badge>} />
     {sourceFilter}
-    {(calendarError || dayError) && <div className="monitor-offline-banner" role="status" data-no-translate><span><Wifi size={16} /><strong>{t('Remote history could not be loaded.', 'Не удалось загрузить удалённую историю.')}</strong></span><Button icon={RefreshCw} onClick={() => setRetry((value) => value + 1)}>{t('Retry', 'Повторить')}</Button></div>}
+    {(calendarError || dayError) && <div className="monitor-offline-banner" role="status" data-no-translate><span><Wifi size={16} /><strong>{localRuntime?t('Remote history could not be loaded.','Не удалось загрузить удалённую историю.'):t('Node history could not be loaded.','Не удалось загрузить историю узла.')}</strong></span><Button icon={RefreshCw} onClick={() => setRetry((value) => value + 1)}>{t('Retry', 'Повторить')}</Button></div>}
     {invalidDate && <div className="history-inline-error" role="alert" data-no-translate>{t('This link contains an invalid date.', 'В ссылке указана неверная дата.')}</div>}
     <div className="history-layout">
       <Card className="history-calendar-card" data-no-translate>
@@ -551,7 +575,7 @@ function RemoteHistoryPage({ sourceFilter, nodeId, serverId, name, timeZone }: {
           <Button kind="quiet" icon={CalendarDays} onClick={() => setDate(today, today.slice(0, 7))}>{t('Today', 'Сегодня')}</Button>
         </div>
         {!calendar && !calendarError && <p className="calendar-loading" role="status">{t('Loading month…', 'Загрузка месяца…')}</p>}
-        <div className="machine-calendar-grid" role="grid" aria-label={t('Remote telemetry calendar', 'Календарь удалённой телеметрии')}>
+        <div className="machine-calendar-grid" role="grid" aria-label={localRuntime?t('Remote telemetry calendar','Календарь удалённой телеметрии'):t('Node telemetry calendar','Календарь телеметрии узла')}>
           {weekdayLabels().map((weekday) => <div className="calendar-weekday" role="columnheader" key={weekday}>{weekday}</div>)}
           {cells.map((number, index) => {
             if (number === null) return <div className="calendar-day-empty" role="gridcell" aria-hidden="true" key={index} />

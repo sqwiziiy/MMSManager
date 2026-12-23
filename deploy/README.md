@@ -4,7 +4,7 @@ This mode runs the web build and API on one Linux host. The browser and reverse 
 
 ## Install or build
 
-For an operator-managed service, use the [panel installer](panel/README.md). On a separate game host use the [agent installer](agent/README.md) instead. Neither installer provisions a public endpoint.
+For an operator-managed service, use the [panel installer](panel/README.md). On each game host use the [agent installer](agent/README.md), even if it shares a machine with the panel. Do not share SQLite, credentials or Unix accounts. Neither installer provisions a public endpoint.
 
 ## Build and run
 
@@ -18,6 +18,7 @@ pnpm build
 Set these deployment values in the service manager, then start the built API process:
 
 ```text
+MMSMANAGER_PANEL_MODE=controller
 MMSMANAGER_SERVE_WEB=true
 MMSMANAGER_WEB_ORIGIN=https://panel.example.com
 MMSMANAGER_COOKIE_SECURE=true
@@ -41,4 +42,4 @@ The existing deployment environment variables remain authoritative for their est
 
 ## Boundaries
 
-The managed Minecraft game bind remains loopback by default. WebUI HTTPS and game-port reachability are separate settings. The proxy guidance does not configure public game access, change a firewall, deploy to a VPS, or add SSH/RCON. For optional multi-host management see the [outbound agent and separate runtime units](../apps/agent/README.md). Test import, first-run setup, login, CSRF, Member authorization, backups, and server lifecycle on an isolated deployment copy before any real host is considered.
+The managed Minecraft game bind remains loopback by default. WebUI HTTPS and game-port reachability are separate settings. The proxy guidance does not configure public game access, change a firewall, deploy to a VPS, or add SSH/RCON. For game-node management see the [outbound agent and separate runtime units](../apps/agent/README.md). Test import, first-run setup, login, CSRF, Member authorization, backups, and server lifecycle on an isolated deployment copy before any real host is considered.

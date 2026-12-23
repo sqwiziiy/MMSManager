@@ -2,9 +2,9 @@
 
 # MMSManager
 
-**Mentality Minecraft Server Manager** is a local-first Linux panel for running Minecraft servers. Run it beside your games on one machine, or connect other game hosts to the same panel using the optional MMSManager Agent.
+**Mentality Minecraft Server Manager** is a Linux control panel for Minecraft game nodes. The controller serves the WebUI and API. Every new game runs on an enrolled node, on the same host or another machine; the controller itself does not run Java.
 
-[Install the panel](docs/installation.md) · [Connect a game node](deploy/agent/README.md) · [User guide](docs/getting-started.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
+[Install the panel](docs/installation.md) · [Connect a game node](deploy/agent/README.md) · [User guide](docs/getting-started.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [Панель и узлы (RU)](docs/node-first-deployment.ru.md)
 
 ![MMSManager dashboard on an isolated Linux workspace, with the optional first-login guide](docs/screenshots/dashboard.png)
 
@@ -27,11 +27,11 @@ python3 deploy/panel/package.py --out "$PWD/panel.tar.gz"
 
 Follow the [panel installer guide](deploy/panel/README.md) to verify the artifact and install the systemd service. Open **http://127.0.0.1:4174/setup** on the host for first-time setup. Prefer a foreground process? Use the [manual source instructions](docs/installation.md#build-and-run-locally).
 
-**One host:** Local Provider runs the games beside the panel; install compatible Java there. **Separate game hosts:** the panel needs no Java. [Enroll an agent](deploy/agent/README.md) on each game host. Agents connect outbound using HTTPS/WSS, and keep their own game files and backups.
+**One host or several:** [enroll an agent](deploy/agent/README.md) wherever games should run. Even when colocated, the node uses a separate identity, service account, private state and outbound HTTPS/WSS connection. Only game nodes need Java. Already enrolled nodes keep their identity and data; for an older installation with locally registered games, use the [offline migration guide](docs/node-migration.ru.md) before switching.
 
 ## Alpha status
 
-**0.1.0-alpha.3** is a prerelease. The accepted panel candidate was exercised in a Debian 13 x86-64 VM with systemd, including a reboot and a Vanilla 1.21.4 / Java 21 world restore. This does not verify physical LAN/WAN, native ARM64, other Linux distributions, or long-running memory behavior. Build on a matching target, verify backups, and try a disposable world first.
+**0.1.0-alpha.4** is the node-first architecture preview. Existing game nodes keep their identities and worlds. If this panel still owns local games, read the [offline migration guide](docs/node-migration.ru.md) before switching. The native package checks cover Linux x86-64; do not assume ARM64, physical WAN or long-running behavior on your deployment. Verify backups and try a disposable game first.
 
 For a service install, use systemd, glibc ≥2.34, Node.js 24 and Python 3.9+. Java is required on game hosts, not on a remote-only panel. Remote nodes require a trusted HTTPS/WSS origin. The [update tool](docs/updating.md) refuses incompatible SQLite migration histories; make a verified offline backup of the full state before upgrading.
 

@@ -4,6 +4,7 @@ import { registerDelegation, retainedPermit, allOperations, userOperations, veri
 import { registerDelegatedLaunch } from './auth/delegated-launch.js'
 import type { OperationId } from '@mmsmanager/shared'
 import { sql } from 'drizzle-orm'
+import { installPort, z } from '@mmsmanager/shared/file-link'
 import { HistoryV2 } from './machine/history-v2.js'
 import cors from '@fastify/cors'
 import multipart from '@fastify/multipart'
@@ -163,6 +164,7 @@ import { createLocalProvider } from './providers/local.js'
 import { ServerProviderError, ServerProviderRegistry } from './providers/provider.js'
 import { providerBinding } from './providers/bindings.js'
 import { API_HOST, WEB_ORIGIN } from './config.js'
+import { assertPanelActivation } from './deployment-preflight.js'
 import { DEFAULT_MONITORING_SETTINGS } from './app-config.js'
 import type { AppConfigStore } from './app-config.js'
 import type { AppDatabase } from './db/client.js'
@@ -179,6 +181,7 @@ import { FileLimitsError, FileLimitsService } from './servers/file-limits.js'
 import type { ServerCapability } from './auth/server-access.js'
 import { JavaRuntimeError, JavaRuntimeRegistry } from './servers/java.js'
 import { ServerInventoryError, ServerRegistry } from './servers/registry.js'
+import { OfficialSoftwareCatalog } from './servers/official-software-catalog.js'
 import { ServerInstallError } from './servers/install.js'
 import { ServerProcessError, ServerProcessManager } from './servers/processes.js'
 import { ServerPropertiesError } from './servers/properties.js'
@@ -311,15 +314,25 @@ function respondAuthFailure(error: unknown, reply: FastifyReply): boolean {
   return true
 }
 
-export async function createApiApp(options: {
-  db: AppDatabase
+type PanelRuntimeOptions = {
+  mode: 'legacy-local'
   collector: MachineCollector
-  timeZone: string
-  auth: AuthService
-  avatars: AvatarStore
   servers: ServerRegistry
   javaRuntimes: JavaRuntimeRegistry
   processes?: ServerProcessManager
+} | {
+  mode?: 'controller'
+  collector?: never
+  servers?: never
+  javaRuntimes?: never
+  processes?: never
+}
+
+export async function createApiApp(options: PanelRuntimeOptions & {
+  db: AppDatabase
+  timeZone: string
+  auth: AuthService
+  avatars: AvatarStore
   webOrigin?: string
   apiPort?: number
   secureCookies?: boolean
@@ -331,21 +344,30 @@ export async function createApiApp(options: {
   onMonitoringSettingsChanged?: (settings: { fastSampleMs: number; historySaveMs: number; diskRefreshMs: number; statusPollMs: number }) => void
   staticWebDirectory?: string
 }): Promise<FastifyInstance> {
+  assertPanelActivation(options.db.$client, options.mode ?? 'controller')
   const app = Fastify({ logger: false, bodyLimit: 16 * 1024, trustProxy: false })
   const history = new MachineHistoryService(options.db, options.timeZone, options.now, options.monitoringConfig?.get().historySaveMs)
   const storageHistory = new MachineStorageHistoryService(options.db, options.now)
   const activity = new ActivityFeedService(options.db)
   const notifications = new NotificationService(options.db, activity, options.now)
   const templates = new ServerTemplateService(options.db, options.now)
-  const local = await createLocalProvider(options, options.monitoringConfig?.get().statusPollMs ?? DEFAULT_MONITORING_SETTINGS.statusPollMs)
+  const local = options.mode === 'legacy-local'
+    ? await createLocalProvider(options, options.monitoringConfig?.get().statusPollMs ?? DEFAULT_MONITORING_SETTINGS.statusPollMs)
+    : null
   const nodes = new NodeStore(options.db, options.now)
-  const providers = new ServerProviderRegistry(id => id.startsWith('agent:') ? agentBinding(id,nodes) : providerBinding(options.db, id), [local.provider, createAgentProvider(nodes)])
+  const providers = new ServerProviderRegistry(
+    id => id.startsWith('agent:') ? agentBinding(id, nodes) : local ? providerBinding(options.db, id) : undefined,
+    local ? [local.provider, createAgentProvider(nodes)] : [createAgentProvider(nodes)],
+  )
   const serverAccess = new ServerAccessService(options.db, options.now)
-  const fileAccess = new ServerFileAccessService(options.db, options.now, options.servers.managedRoot)
   const fileLimits = new FileLimitsService(options.db, options.now)
-  app.addHook('onReady', async () => { local.start() })
-  app.addHook('onClose', async () => { await local.stop() })
-  const serverHistory = new ServerHistoryService(options.db, options.timeZone, options.now)
+  if (local) {
+    app.addHook('onReady', async () => { local.start() })
+    app.addHook('onClose', async () => { await local.stop() })
+  }
+  const archivePresent = !local && !!options.db.get(sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_first_local_handoff_v1'`)
+  const serverHistory = new ServerHistoryService(options.db, options.timeZone, options.now,
+    local ? 'managed' : archivePresent ? 'archive' : 'empty')
   const webOrigin = options.webOrigin ?? WEB_ORIGIN
   const apiPort = options.apiPort ?? 4174
   // Cookie transport follows the configured browser origin, never untrusted proxy headers.
@@ -470,17 +492,19 @@ export async function createApiApp(options: {
     if(!formerScoped&&req.principal.role==='member'&&!explicitState(options.db,'local',s,req.principal.userId)&&!userOperations(options.db,'local',s,req.principal.userId).permissions.includes('server.view'))throw new NodeError(403,'SERVER_PERMISSION_REQUIRED')
     assertOperation(req,s,typeof op==='function'?op(req):op)
   }
-  registerDelegatedLaunch(app,options.db,providers,options.javaRuntimes,requireAuth,requireMutationAuth,options.now)
-  registerDelegation(app,options.db,'/api/v1/admin/servers/:serverId/delegation','local',requireAdmin,requireAdminMutation,requireAuth,requireMutationAuth,(_n,s)=>{
-    const row=options.db.get<{managed:number;software:string;loader:string|null}>(sql`SELECT managed,software,loader FROM local_servers WHERE id=${s} AND removed_at IS NULL`)
-    if(!row)return null
-    return allOperations.filter(k=>(!k.startsWith('extensions.')||row.software==='fabric'||row.software==='paper'||!!row.loader)
-      &&(row.managed||['server.view','server.rename','statistics.view','console.read','logs.view','registration.unregister'].includes(k)))
-  },options.now)
+  if (options.mode === 'legacy-local') {
+    registerDelegatedLaunch(app,options.db,providers,options.javaRuntimes,requireAuth,requireMutationAuth,options.now)
+    registerDelegation(app,options.db,'/api/v1/admin/servers/:serverId/delegation','local',requireAdmin,requireAdminMutation,requireAuth,requireMutationAuth,(_n,s)=>{
+      const row=options.db.get<{managed:number;software:string;loader:string|null}>(sql`SELECT managed,software,loader FROM local_servers WHERE id=${s} AND removed_at IS NULL`)
+      if(!row)return null
+      return allOperations.filter(k=>(!k.startsWith('extensions.')||row.software==='fabric'||row.software==='paper'||!!row.loader)
+        &&(row.managed||['server.view','server.rename','statistics.view','console.read','logs.view','registration.unregister'].includes(k)))
+    },options.now)
+  }
   const localOp=(p:SessionPrincipal,s:string,k:OperationId)=>p.role==='administrator'||userOperations(options.db,'local',s,p.userId).permissions.includes(k)
   const localIds=(p:SessionPrincipal,k:OperationId)=>serverAccess.serverIds(p,'viewServer').filter(s=>localOp(p,s,k))
   const remoteAccess=new RemoteAccess(options.db,(node,server)=>!!options.db.get(sql`SELECT 1 FROM remote_inventory i JOIN agent_nodes n ON n.id=i.node JOIN json_each(i.inventory) j WHERE i.node=${node} AND n.revoked=0 AND json_extract(j.value,'$.id')=${server} AND json_extract(j.value,'$.generation') NOT IN ('lifecycle:retained','lifecycle:ambiguous')`),options.now)
-  const remoteStatistics={gate:requireAuth,permits:(req:FastifyRequest,node:string,server:string)=>node==='local'?!!explicitState(options.db,'local',server,req.principal!.userId)&&localOp(req.principal!,server,'statistics.view'):remoteAccess.permissions(req,node,server).viewStatistics}
+  const remoteStatistics={gate:requireAuth,permits:(req:FastifyRequest,node:string,server:string)=>node==='local'?!!local&&!!explicitState(options.db,'local',server,req.principal!.userId)&&localOp(req.principal!,server,'statistics.view'):remoteAccess.permissions(req,node,server).viewStatistics}
   new HistoryV2(options.db, options.timeZone, options.now).register(app, requireAdmin, requireAdminMutation,remoteStatistics)
   registerNodes(app,nodes,providers,webOrigin,requireAdmin,requireAdminMutation)
   registerRemoteRuntime(app,options.db,nodes,webOrigin,requireAdmin,requireAdminMutation,()=>options.monitoringConfig?.get()??DEFAULT_MONITORING_SETTINGS,options.timeZone,{auth:requireAuth,write:requireMutationAuth,access:remoteAccess})
@@ -640,6 +664,9 @@ export async function createApiApp(options: {
     }
   })
 
+  app.get('/api/v1/deployment', { preHandler: requireAuth }, async () => ({
+    mode: options.mode ?? 'controller', localRuntime: local !== null,
+  }))
   app.get('/api/v1/auth/me', { preHandler: requireAuth }, async (request) => authMeSchema.parse(options.auth.getMe(request.principal!)))
   app.post('/api/v1/auth/logout', { preHandler: requireMutationAuth }, async (request, reply) => {
     options.auth.logout(request.principal!)
@@ -781,649 +808,671 @@ export async function createApiApp(options: {
     return reply.code(204).send()
   })
 
-  app.get('/api/v1/admin/servers', { preHandler: requireAdmin }, async () => serverInventorySchema.parse({
-    servers: await local.inventory.list(),
-    managedRoot: local.inventory.managedRoot,
-    importRoots: local.inventory.importRoots,
-  }))
-  app.get('/api/v1/admin/servers/unregistered', { preHandler: requireAuth }, async request => {
-    const a=verifySession(options.db,request,options.now?.())==='administrator'
-    if(!a&&!options.db.get(sql`SELECT 1 FROM retained_delegation WHERE node='local' AND user=${request.principal!.userId}`))throw new NodeError(403,'SERVER_PERMISSION_REQUIRED')
-    return unregisteredServerListSchema.parse({servers:(await local.removals.listUnregistered()).filter(v=>a||retainedPermit(options.db,'local',v.id,request.principal!.userId))})
-  })
-  app.post('/api/v1/admin/servers/:serverId/restore-registration', { preHandler: requireMutationAuth }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    if(verifySession(options.db,request,options.now?.())!=='administrator'&&!retainedPermit(options.db,'local',params.serverId,request.principal!.userId))throw new NodeError(403,'SERVER_PERMISSION_REQUIRED')
-    return serverRegistrationRestoreResultSchema.parse(await providers.call(params.serverId, 'registrations', 'restoreUnregistered', request.principal!.userId))
-  })
-  app.delete('/api/v1/admin/servers/:serverId/registration', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverRegistrationDiscardRequestSchema, request.body)
-    return serverRegistrationDiscardResultSchema.parse(await providers.call(params.serverId, 'registrations', 'discardUnregisteredRegistration', input.confirmation, request.principal!.userId))
-  })
-  app.get('/api/v1/admin/servers/:serverId/native-loader-detection', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return nativeLoaderCorrectionPreviewResultSchema.parse({ detection: await providers.call(params.serverId, 'nativeLoader', 'inspect') })
-  })
-  app.post('/api/v1/admin/servers/:serverId/native-loader-correction', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(nativeLoaderCorrectionRequestSchema, request.body)
-    return nativeLoaderCorrectionResultSchema.parse(await providers.call(params.serverId, 'nativeLoader', 'correct', input, request.principal!.userId))
-  })
-  app.get('/api/v1/admin/servers/:serverId/software', { preHandler: requireOperation('software.view') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverSoftwareDetectionResultSchema.parse({ detection: await providers.call(params.serverId, 'software', 'inspect') })
-  })
-  app.patch('/api/v1/admin/servers/:serverId/software/registration', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverSoftwareCorrectionRequestSchema, request.body)
-    return serverSoftwareCorrectionResultSchema.parse(await providers.call(params.serverId, 'software', 'correctRegistration', input, request.principal!.userId))
-  })
-  app.post('/api/v1/admin/servers/:serverId/software', { preHandler: requireOperation('software.update',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverSoftwareChangeRequestSchema, request.body)
-    return serverSoftwareChangeResultSchema.parse(await providers.call(params.serverId, 'software', 'replace', input, request.principal!.userId))
-  })
-  app.post('/api/v1/admin/servers/:serverId/software/rollback', { preHandler: requireOperation('software.update',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverRegistrationDiscardRequestSchema, request.body)
-    return serverSoftwareRollbackResultSchema.parse(await providers.call(params.serverId, 'software', 'rollback', input.confirmation, request.principal!.userId))
-  })
-  app.get('/api/v1/servers', { preHandler: requireAuth }, async (request) => {
-    const statuses = local.listStatuses()
-    const allowedIds = new Set(serverAccess.serverIds(request.principal!, 'viewServer'))
-    return localServerListSchema.parse({
-      servers: (await local.inventory.listPublic()).filter((server) => allowedIds.has(server.id))
-        .map((server) => ({ ...server,worldFolders:!explicitState(options.db,'local',server.id,request.principal!.userId)||localOp(request.principal!,server.id,'worlds.view')?server.worldFolders:[], runtimeStatus: statuses.get(server.id) ?? 'unavailable' })),
-    })
-  })
-  app.get('/api/v1/servers/:serverId/provider', { preHandler: requireServerCapability('viewServer') }, async (request) => {
-    const { serverId } = parse(localServerIdSchema, request.params)
-    return serverProviderResultSchema.parse({ provider: providers.describe(serverId) })
-  })
-  app.get('/api/v1/servers/:serverId/access', { preHandler: requireServerCapability('viewServer') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverAccessSelfResultSchema.parse({
-      administrator: request.principal!.role === 'administrator',
-      permissions: serverAccess.permissions(params.serverId, request.principal!.userId),
-    })
-  })
-  app.get('/api/v1/admin/servers/:serverId/access', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverAccessAdminResultSchema.parse({ users: serverAccess.listForAdmin(params.serverId) })
-  })
-  app.put('/api/v1/admin/servers/:serverId/access', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverAccessUpdateSchema, request.body)
-    serverAccess.update(request.principal!, params.serverId, input.userId, input.permissions)
-    return serverAccessAdminResultSchema.parse({ users: serverAccess.listForAdmin(params.serverId) })
-  })
-  app.get('/api/v1/admin/servers/:serverId/access/files/:userId', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(serverFileAccessUserParamsSchema, request.params)
-    const query = parse(serverFileAccessQuerySchema, request.query)
-    return serverFileAccessSchema.parse(fileAccess.get(params.serverId, params.userId, query.path))
-  })
-  app.put('/api/v1/admin/servers/:serverId/access/files/:userId', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(serverFileAccessUserParamsSchema, request.params)
-    const input = parse(serverFileAccessUpdateSchema, request.body)
-    fileAccess.update(params.serverId, params.userId, request.principal!.userId, input)
-    return serverFileAccessSchema.parse(fileAccess.get(params.serverId, params.userId, ''))
-  })
-  app.post('/api/v1/admin/servers/import/inspect', { preHandler: requireAdminMutation }, async (request) => {
-    const input = parse(serverImportRequestSchema, request.body)
-    return serverImportPreviewSchema.parse(await local.inventory.inspect(input.path))
-  })
-  app.post('/api/v1/admin/servers/import', { preHandler: requireAdminMutation }, async (request, reply) => {
-    const input = parse(serverImportRegistrationSchema, request.body)
-    const server = await local.inventory.registerImport(input, request.principal!.userId)
-    return reply.code(201).send({ server })
-  })
-  app.patch('/api/v1/admin/servers/:serverId/metadata', { preHandler: requireOperation('server.rename',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverMetadataUpdateSchema, request.body)
-    return serverImportResultSchema.parse({ server: await local.inventory.updateMetadata(params.serverId, input.name, request.principal!.userId) })
-  })
-  app.get('/api/v1/admin/server-removals', { preHandler: requireAdmin }, async () => serverRemovalOperationListSchema.parse({ operations: local.removals.list() }))
-  app.post('/api/v1/admin/servers/:serverId/remove', { preHandler: requireOperation(q=>(q.body as {mode?:string})?.mode==='unregister'?'registration.unregister':'server.delete',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverRemovalRequestSchema, request.body)
-    return serverRemovalResultSchema.parse({ operation: await providers.call(params.serverId, 'registrations', 'remove', input.mode, input.confirmation, request.principal!.userId) })
-  })
-  app.post('/api/v1/admin/server-removals/:id/retry', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(serverRemovalIdParamSchema, request.params)
-    const input = parse(serverRemovalRetrySchema, request.body)
-    return serverRemovalResultSchema.parse({ operation: await local.removals.retry(params.id, input.confirmation, request.principal!.userId) })
-  })
-  app.post('/api/v1/admin/server-imports/zip', {
-    preHandler: requireAdminMutation,
-    bodyLimit: MAX_SERVER_ZIP_BYTES + 1024 * 1024,
-  }, async (request, reply) => {
-    const file = await request.file()
-    if (!file || file.fieldname !== 'archive') {
-      file?.file.resume()
-      throw new ServerZipImportError('ZIP_FILE_REQUIRED', 'Choose one ZIP archive to upload.')
-    }
-    const preview = await local.zipImports.stage(file.filename, file.file, () => file.file.truncated, request.principal!.userId)
-    return reply.code(201).send(serverZipImportUploadResultSchema.parse({ preview }))
-  })
-  app.post('/api/v1/admin/server-imports/:token/publish', { preHandler: requireAdminMutation }, async (request, reply) => {
-    const params = parse(serverZipImportIdParamSchema, request.params)
-    const body = typeof request.body === 'object' && request.body !== null ? request.body as Record<string, unknown> : {}
-    const input = parse(serverZipImportPublishSchema, { ...body, token: params.token })
-    const server = await local.zipImports.publish(input, request.principal!.userId)
-    let started = false
-    let startError: string | null = null
-    if (input.startAfterImport) {
-      try { await providers.call(server.id, 'lifecycle', 'start', request.principal!.userId); started = true }
-      catch (error) { startError = error instanceof Error ? error.message.slice(0, 300) : 'The imported server was created but did not start.' }
-    }
-    return reply.code(201).send(serverZipImportPublishResultSchema.parse({ server, importState: 'published', started, startError }))
-  })
+  // The node creation wizard needs the official version catalog even when this panel owns no JVMs.
+  const softwareCatalog = local?.installs ?? new OfficialSoftwareCatalog({fetch: options.installFetch, now: options.now})
   app.get('/api/v1/admin/server-installs/catalog', { preHandler: requireAdmin }, async (request) => {
     const query = parse(installCatalogQuerySchema, request.query)
-    return installCatalogSchema.parse(await local.installs.catalog(query.software, query.version, query.loaderVersion, query.installerVersion))
+    return installCatalogSchema.parse(await softwareCatalog.catalog(query.software, query.version, query.loaderVersion, query.installerVersion))
   })
-  app.get('/api/v1/admin/server-installs', { preHandler: requireAdmin }, async () => installOperationListSchema.parse({ operations: local.installs.list() }))
-  app.get('/api/v1/admin/server-installs/:operationId', { preHandler: requireAdmin }, async (request, reply) => {
-    const params = parse(installOperationIdSchema, request.params)
-    const operation = local.installs.get(params.operationId)
-    if (!operation) return reply.code(404).send({ error: { code: 'INSTALL_NOT_FOUND', message: 'The installation operation was not found.' } })
-    return installOperationResultSchema.parse({ operation })
-  })
-  app.post('/api/v1/admin/server-installs/:operationId/cancel', { preHandler: requireAdminMutation }, async (request, reply) => {
-    const params = parse(installOperationIdSchema, request.params)
-    return reply.code(202).send(installOperationResultSchema.parse({ operation: local.installs.cancel(params.operationId) }))
-  })
-  app.post('/api/v1/admin/server-installs', { preHandler: requireAdminMutation }, async (request, reply) => {
-    const input = parse(serverInstallRequestSchema, request.body)
-    const operation = await local.installs.create(input, request.principal!.userId)
-    return reply.code(202).send(installOperationResultSchema.parse({ operation }))
-  })
-  app.get('/api/v1/servers/:serverId/runtime', { preHandler: requireServerCapability('viewServer') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const runtime=await providers.call(params.serverId,'runtime','get')
-    return serverRuntimeResultSchema.parse({ runtime:localOp(request.principal!,params.serverId,'statistics.view')?runtime:{...runtime,cpuPercent:null,memoryRssBytes:null,uptimeSeconds:null,startedAt:null,cpuSampleState:'unavailable'} })
-  })
-  app.get('/api/v1/admin/servers/:serverId/runtime-settings', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverRuntimeSettingsResultSchema.parse({ settings: await providers.call(params.serverId, 'runtimeSettings', 'get') })
-  })
-  app.put('/api/v1/admin/servers/:serverId/runtime-settings', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverRuntimeSettingsUpdateSchema, request.body)
-    return serverRuntimeSettingsResultSchema.parse({ settings: await providers.call(params.serverId, 'runtimeSettings', 'update', request.principal!.userId, input) })
-  })
-  app.get('/api/v1/servers/:serverId/status', { preHandler: requireServerCapability('viewServer') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const status=await providers.call(params.serverId,'status','get')
-    return serverStatusResultSchema.parse({status:localOp(request.principal!,params.serverId,'players.view')||localOp(request.principal!,params.serverId,'statistics.view')?status:{...status,playersOnline:null,playersMax:null}})
-  })
-  app.get('/api/v1/dashboard/players', { preHandler: requireAuth }, async (request) => {
-    const allowedIds = serverAccess.serverIds(request.principal!, 'viewPlayers')
-    return dashboardPlayerSummaryResultSchema.parse({ summary: await local.playerSummary(request.principal!.role === 'administrator' ? undefined : allowedIds) })
-  })
-  app.get('/api/v1/admin/servers/:serverId/players', { preHandler: requireServerCapability('viewPlayers') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverPlayerListResultSchema.parse({ players: await providers.call(params.serverId, 'players', 'players') })
-  })
-  app.get('/api/v1/servers/:serverId/mods', { preHandler: requireServerCapability('viewMods') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'list') })
-  })
-  app.post('/api/v1/admin/servers/:serverId/mods', { preHandler: requireOperation('extensions.upload',true) }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: MAX_MOD_JAR_BYTES } })
-    if (!part) throw new InvalidRequestError('A JAR file is required.')
-    const inventory = await providers.call(params.serverId, 'mods', 'upload', request.principal!.userId, part.filename, part.file, () => part.file.truncated)
-    return reply.code(201).send(serverModsInventoryResultSchema.parse({ mods: inventory }))
-  })
-  for (const phase of ['preview', 'install'] as const) {
-    app.post(`/api/v1/admin/servers/:serverId/mods/${phase}`, { preHandler: requireOperation(q=>(q.query as {decision?:string}).decision==='replace'?'extensions.replace':'extensions.upload',true) }, async (request, reply) => {
+  if (local && options.mode === 'legacy-local') {
+    const fileAccess = new ServerFileAccessService(options.db, options.now, options.servers.managedRoot)
+    app.get('/api/v1/admin/servers', { preHandler: requireAdmin }, async () => serverInventorySchema.parse({
+      servers: await local.inventory.list(),
+      managedRoot: local.inventory.managedRoot,
+      importRoots: local.inventory.importRoots,
+    }))
+    app.get('/api/v1/admin/servers/unregistered', { preHandler: requireAuth }, async request => {
+      const a=verifySession(options.db,request,options.now?.())==='administrator'
+      if(!a&&!options.db.get(sql`SELECT 1 FROM retained_delegation WHERE node='local' AND user=${request.principal!.userId}`))throw new NodeError(403,'SERVER_PERMISSION_REQUIRED')
+      return unregisteredServerListSchema.parse({servers:(await local.removals.listUnregistered()).filter(v=>a||retainedPermit(options.db,'local',v.id,request.principal!.userId))})
+    })
+    app.post('/api/v1/admin/servers/:serverId/restore-registration', { preHandler: requireMutationAuth }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      if(verifySession(options.db,request,options.now?.())!=='administrator'&&!retainedPermit(options.db,'local',params.serverId,request.principal!.userId))throw new NodeError(403,'SERVER_PERMISSION_REQUIRED')
+      return serverRegistrationRestoreResultSchema.parse(await providers.call(params.serverId, 'registrations', 'restoreUnregistered', request.principal!.userId))
+    })
+    app.delete('/api/v1/admin/servers/:serverId/registration', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverRegistrationDiscardRequestSchema, request.body)
+      return serverRegistrationDiscardResultSchema.parse(await providers.call(params.serverId, 'registrations', 'discardUnregisteredRegistration', input.confirmation, request.principal!.userId))
+    })
+    app.get('/api/v1/admin/servers/:serverId/native-loader-detection', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return nativeLoaderCorrectionPreviewResultSchema.parse({ detection: await providers.call(params.serverId, 'nativeLoader', 'inspect') })
+    })
+    app.post('/api/v1/admin/servers/:serverId/native-loader-correction', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(nativeLoaderCorrectionRequestSchema, request.body)
+      return nativeLoaderCorrectionResultSchema.parse(await providers.call(params.serverId, 'nativeLoader', 'correct', input, request.principal!.userId))
+    })
+    app.get('/api/v1/admin/servers/:serverId/software', { preHandler: requireOperation('software.view') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverSoftwareDetectionResultSchema.parse({ detection: await providers.call(params.serverId, 'software', 'inspect') })
+    })
+    app.patch('/api/v1/admin/servers/:serverId/software/registration', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverSoftwareCorrectionRequestSchema, request.body)
+      return serverSoftwareCorrectionResultSchema.parse(await providers.call(params.serverId, 'software', 'correctRegistration', input, request.principal!.userId))
+    })
+    app.post('/api/v1/admin/servers/:serverId/software', { preHandler: requireOperation('software.update',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverSoftwareChangeRequestSchema, request.body)
+      return serverSoftwareChangeResultSchema.parse(await providers.call(params.serverId, 'software', 'replace', input, request.principal!.userId))
+    })
+    app.post('/api/v1/admin/servers/:serverId/software/rollback', { preHandler: requireOperation('software.update',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverRegistrationDiscardRequestSchema, request.body)
+      return serverSoftwareRollbackResultSchema.parse(await providers.call(params.serverId, 'software', 'rollback', input.confirmation, request.principal!.userId))
+    })
+    app.get('/api/v1/servers', { preHandler: requireAuth }, async (request) => {
+      const statuses = local.listStatuses()
+      const allowedIds = new Set(serverAccess.serverIds(request.principal!, 'viewServer'))
+      return localServerListSchema.parse({
+        servers: (await local.inventory.listPublic()).filter((server) => allowedIds.has(server.id))
+          .map((server) => ({ ...server,worldFolders:!explicitState(options.db,'local',server.id,request.principal!.userId)||localOp(request.principal!,server.id,'worlds.view')?server.worldFolders:[], runtimeStatus: statuses.get(server.id) ?? 'unavailable' })),
+      })
+    })
+    app.get('/api/v1/servers/:serverId/provider', { preHandler: requireServerCapability('viewServer') }, async (request) => {
       const { serverId } = parse(localServerIdSchema, request.params)
-      const decision = phase === 'install' ? parse(serverJarUploadInstallQuerySchema, request.query) : null
-      const multipartOptions = { throwFileSizeLimit: false, preservePath: true, limits: { files: 1, fields: 0, parts: 2, fileSize: MAX_MOD_JAR_BYTES + 1 } }
-      const parts = request.parts(multipartOptions)
-      const first = await parts.next()
-      if (first.done || first.value.type !== 'file' || first.value.fieldname !== 'file') throw new InvalidRequestError('A JAR file is required.')
-      const part = first.value
-      const controller = new AbortController()
-      const onClose = () => { if (!reply.raw.writableFinished) controller.abort() }
-      reply.raw.once('close', onClose)
-      if (reply.raw.destroyed) controller.abort()
-      const finish = async () => {
-        if (!(await parts.next()).done) throw new InvalidRequestError('Exactly one JAR file is required.')
+      return serverProviderResultSchema.parse({ provider: providers.describe(serverId) })
+    })
+    app.get('/api/v1/servers/:serverId/access', { preHandler: requireServerCapability('viewServer') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverAccessSelfResultSchema.parse({
+        administrator: request.principal!.role === 'administrator',
+        permissions: serverAccess.permissions(params.serverId, request.principal!.userId),
+      })
+    })
+    app.get('/api/v1/admin/servers/:serverId/access', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverAccessAdminResultSchema.parse({ users: serverAccess.listForAdmin(params.serverId) })
+    })
+    app.put('/api/v1/admin/servers/:serverId/access', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverAccessUpdateSchema, request.body)
+      serverAccess.update(request.principal!, params.serverId, input.userId, input.permissions)
+      return serverAccessAdminResultSchema.parse({ users: serverAccess.listForAdmin(params.serverId) })
+    })
+    app.get('/api/v1/admin/servers/:serverId/access/files/:userId', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(serverFileAccessUserParamsSchema, request.params)
+      const query = parse(serverFileAccessQuerySchema, request.query)
+      return serverFileAccessSchema.parse(fileAccess.get(params.serverId, params.userId, query.path))
+    })
+    app.put('/api/v1/admin/servers/:serverId/access/files/:userId', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(serverFileAccessUserParamsSchema, request.params)
+      const input = parse(serverFileAccessUpdateSchema, request.body)
+      fileAccess.update(params.serverId, params.userId, request.principal!.userId, input)
+      return serverFileAccessSchema.parse(fileAccess.get(params.serverId, params.userId, ''))
+    })
+    app.post('/api/v1/admin/servers/import/inspect', { preHandler: requireAdminMutation }, async (request) => {
+      const input = parse(serverImportRequestSchema, request.body)
+      return serverImportPreviewSchema.parse(await local.inventory.inspect(input.path))
+    })
+    app.post('/api/v1/admin/servers/import', { preHandler: requireAdminMutation }, async (request, reply) => {
+      const input = parse(serverImportRegistrationSchema, request.body)
+      const server = await local.inventory.registerImport(input, request.principal!.userId)
+      return reply.code(201).send({ server })
+    })
+    app.patch('/api/v1/admin/servers/:serverId/metadata', { preHandler: requireOperation('server.rename',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverMetadataUpdateSchema, request.body)
+      return serverImportResultSchema.parse({ server: await local.inventory.updateMetadata(params.serverId, input.name, request.principal!.userId) })
+    })
+    app.get('/api/v1/admin/server-removals', { preHandler: requireAdmin }, async () => serverRemovalOperationListSchema.parse({ operations: local.removals.list() }))
+    app.post('/api/v1/admin/servers/:serverId/remove', { preHandler: requireOperation(q=>(q.body as {mode?:string})?.mode==='unregister'?'registration.unregister':'server.delete',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverRemovalRequestSchema, request.body)
+      return serverRemovalResultSchema.parse({ operation: await providers.call(params.serverId, 'registrations', 'remove', input.mode, input.confirmation, request.principal!.userId) })
+    })
+    app.post('/api/v1/admin/server-removals/:id/retry', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(serverRemovalIdParamSchema, request.params)
+      const input = parse(serverRemovalRetrySchema, request.body)
+      return serverRemovalResultSchema.parse({ operation: await local.removals.retry(params.id, input.confirmation, request.principal!.userId) })
+    })
+    app.post('/api/v1/admin/server-imports/zip', {
+      preHandler: requireAdminMutation,
+      bodyLimit: MAX_SERVER_ZIP_BYTES + 1024 * 1024,
+    }, async (request, reply) => {
+      const file = await request.file()
+      if (!file || file.fieldname !== 'archive') {
+        file?.file.resume()
+        throw new ServerZipImportError('ZIP_FILE_REQUIRED', 'Choose one ZIP archive to upload.')
+      }
+      const preview = await local.zipImports.stage(file.filename, file.file, () => file.file.truncated, request.principal!.userId)
+      return reply.code(201).send(serverZipImportUploadResultSchema.parse({ preview }))
+    })
+    app.post('/api/v1/admin/server-imports/:token/publish', { preHandler: requireAdminMutation }, async (request, reply) => {
+      const params = parse(serverZipImportIdParamSchema, request.params)
+      const body = typeof request.body === 'object' && request.body !== null ? request.body as Record<string, unknown> : {}
+      const input = parse(serverZipImportPublishSchema, { ...body, token: params.token })
+      const server = await local.zipImports.publish(input, request.principal!.userId)
+      let started = false
+      let startError: string | null = null
+      if (input.startAfterImport) {
+        try { await providers.call(server.id, 'lifecycle', 'start', request.principal!.userId); started = true }
+        catch (error) { startError = error instanceof Error ? error.message.slice(0, 300) : 'The imported server was created but did not start.' }
+      }
+      return reply.code(201).send(serverZipImportPublishResultSchema.parse({ server, importState: 'published', started, startError }))
+    })
+    app.post('/api/v1/admin/server-installs/port-preflight', { preHandler: requireAdminMutation, bodyLimit: 256, config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store')
+      const result = await local.installs.preflightPort(parse(z.object({port:installPort}).strict(),request.body).port)
+      await requireAdmin(request,reply); if (reply.sent) return reply
+      return result
+    })
+    app.get('/api/v1/admin/server-installs', { preHandler: requireAdmin }, async () => installOperationListSchema.parse({ operations: local.installs.list() }))
+    app.get('/api/v1/admin/server-installs/:operationId', { preHandler: requireAdmin }, async (request, reply) => {
+      const params = parse(installOperationIdSchema, request.params)
+      const operation = local.installs.get(params.operationId)
+      if (!operation) return reply.code(404).send({ error: { code: 'INSTALL_NOT_FOUND', message: 'The installation operation was not found.' } })
+      return installOperationResultSchema.parse({ operation })
+    })
+    app.post('/api/v1/admin/server-installs/:operationId/cancel', { preHandler: requireAdminMutation }, async (request, reply) => {
+      const params = parse(installOperationIdSchema, request.params)
+      return reply.code(202).send(installOperationResultSchema.parse({ operation: local.installs.cancel(params.operationId) }))
+    })
+    app.post('/api/v1/admin/server-installs', { preHandler: requireAdminMutation }, async (request, reply) => {
+      const input = parse(serverInstallRequestSchema, request.body)
+      const operation = await local.installs.create(input, request.principal!.userId)
+      return reply.code(202).send(installOperationResultSchema.parse({ operation }))
+    })
+    app.get('/api/v1/servers/:serverId/runtime', { preHandler: requireServerCapability('viewServer') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const runtime=await providers.call(params.serverId,'runtime','get')
+      return serverRuntimeResultSchema.parse({ runtime:localOp(request.principal!,params.serverId,'statistics.view')?runtime:{...runtime,cpuPercent:null,memoryRssBytes:null,uptimeSeconds:null,startedAt:null,cpuSampleState:'unavailable'} })
+    })
+    app.get('/api/v1/admin/servers/:serverId/runtime-settings', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverRuntimeSettingsResultSchema.parse({ settings: await providers.call(params.serverId, 'runtimeSettings', 'get') })
+    })
+    app.put('/api/v1/admin/servers/:serverId/runtime-settings', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverRuntimeSettingsUpdateSchema, request.body)
+      return serverRuntimeSettingsResultSchema.parse({ settings: await providers.call(params.serverId, 'runtimeSettings', 'update', request.principal!.userId, input) })
+    })
+    app.get('/api/v1/servers/:serverId/status', { preHandler: requireServerCapability('viewServer') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const status=await providers.call(params.serverId,'status','get')
+      return serverStatusResultSchema.parse({status:localOp(request.principal!,params.serverId,'players.view')||localOp(request.principal!,params.serverId,'statistics.view')?status:{...status,playersOnline:null,playersMax:null}})
+    })
+    app.get('/api/v1/dashboard/players', { preHandler: requireAuth }, async (request) => {
+      const allowedIds = serverAccess.serverIds(request.principal!, 'viewPlayers')
+      return dashboardPlayerSummaryResultSchema.parse({ summary: await local.playerSummary(request.principal!.role === 'administrator' ? undefined : allowedIds) })
+    })
+    app.get('/api/v1/admin/servers/:serverId/players', { preHandler: requireServerCapability('viewPlayers') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverPlayerListResultSchema.parse({ players: await providers.call(params.serverId, 'players', 'players') })
+    })
+    app.get('/api/v1/servers/:serverId/mods', { preHandler: requireServerCapability('viewMods') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'list') })
+    })
+    app.post('/api/v1/admin/servers/:serverId/mods', { preHandler: requireOperation('extensions.upload',true) }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: MAX_MOD_JAR_BYTES } })
+      if (!part) throw new InvalidRequestError('A JAR file is required.')
+      const inventory = await providers.call(params.serverId, 'mods', 'upload', request.principal!.userId, part.filename, part.file, () => part.file.truncated)
+      return reply.code(201).send(serverModsInventoryResultSchema.parse({ mods: inventory }))
+    })
+    for (const phase of ['preview', 'install'] as const) {
+      app.post(`/api/v1/admin/servers/:serverId/mods/${phase}`, { preHandler: requireOperation(q=>(q.query as {decision?:string}).decision==='replace'?'extensions.replace':'extensions.upload',true) }, async (request, reply) => {
+        const { serverId } = parse(localServerIdSchema, request.params)
+        const decision = phase === 'install' ? parse(serverJarUploadInstallQuerySchema, request.query) : null
+        const multipartOptions = { throwFileSizeLimit: false, preservePath: true, limits: { files: 1, fields: 0, parts: 2, fileSize: MAX_MOD_JAR_BYTES + 1 } }
+        const parts = request.parts(multipartOptions)
+        const first = await parts.next()
+        if (first.done || first.value.type !== 'file' || first.value.fieldname !== 'file') throw new InvalidRequestError('A JAR file is required.')
+        const part = first.value
+        const controller = new AbortController()
+        const onClose = () => { if (!reply.raw.writableFinished) controller.abort() }
+        reply.raw.once('close', onClose)
+        if (reply.raw.destroyed) controller.abort()
+        const finish = async () => {
+          if (!(await parts.next()).done) throw new InvalidRequestError('Exactly one JAR file is required.')
+        }
+        try {
+          if (!decision) return serverJarUploadPreviewSchema.parse(await providers.call(serverId, 'mods', 'reviewUpload', request.principal!.userId, part.filename,
+            part.file, () => part.file.truncated, controller.signal, finish))
+          const installed = await providers.call(serverId, 'mods', 'installReviewedUpload', request.principal!.userId, part.filename,
+            part.file, () => part.file.truncated, decision, controller.signal, finish)
+          return reply.code(201).send(serverJarUploadResultSchema.parse(installed))
+        } finally { reply.raw.off('close', onClose) }
+      })
+    }
+    app.post('/api/v1/admin/servers/:serverId/mods/:fileName/enable', { preHandler: requireOperation('extensions.enable',true) }, async (request) => {
+      const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
+      const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
+      const fileName = rawParams.fileName
+      if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
+      return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'setEnabled', request.principal!.userId, fileName, true) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/mods/:fileName/disable', { preHandler: requireOperation('extensions.disable',true) }, async (request) => {
+      const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
+      const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
+      const fileName = rawParams.fileName
+      if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
+      return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'setEnabled', request.principal!.userId, fileName, false) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/mods/:fileName/quarantine', { preHandler: requireOperation('extensions.delete',true) }, async (request) => {
+      const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
+      const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
+      const fileName = rawParams.fileName
+      if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
+      return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'quarantine', request.principal!.userId, fileName) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/mods/quarantine/:id/restore', { preHandler: requireOperation('extensions.enable',true) }, async (request) => {
+      const rawParams = request.params as { serverId?: unknown; id?: unknown }
+      const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
+      const quarantineId = rawParams.id
+      if (typeof quarantineId !== 'string') throw new InvalidRequestError('A quarantine id is required.')
+      return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'restoreQuarantine', request.principal!.userId, quarantineId) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/player-actions', { preHandler: requireOperation(q=>operationForPlayer((q.body as {action?:unknown})?.action),true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverPlayerActionRequestSchema, request.body)
+      return serverPlayerActionResultSchema.parse(await providers.call(params.serverId, 'playerActions', 'playerAction', request.principal!.userId, input.action, input.username ?? null))
+    })
+    app.get('/api/v1/servers/:serverId/console', { preHandler: requireOperation(q=>(q.query as {sessionId?:string}).sessionId?'logs.view':'console.read') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverConsoleQuerySchema, request.query)
+      const actor=request.principal!,v2=explicitState(options.db,'local',params.serverId,actor.userId)
+      let session=query.sessionId??null
+      if(!session&&actor.role==='member'&&v2&&!v2.permissions.includes('logs.view')){
+        session=local.processSession(params.serverId)
+        if(!session)return {sessionId:null,entries:[],nextAfter:null,olderThan:null}
+      }
+      const result=serverConsoleResponseSchema.parse(await providers.call(params.serverId,'consoleRead','console',query.after??0,query.limit,session,query.before))
+      assertOperation(request,params.serverId,query.sessionId?'logs.view':'console.read')
+      return result
+    })
+    app.get('/api/v1/servers/:serverId/console/sessions', { preHandler: requireOperation('logs.view') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverConsoleSessionsResponseSchema.parse({ sessions: await providers.call(params.serverId, 'consoleRead', 'consoleSessions') })
+    })
+    let activeLocalLogExports=0
+    app.get('/api/v1/servers/:serverId/console/download',{preHandler:requireOperation('logs.download')},async(req,res)=>{
+      const {serverId}=parse(localServerIdSchema,req.params),q=req.query as {sessionId?:string}
+      if(!q.sessionId||!(q.sessionId==='legacy'||/^[a-f0-9-]{36}$/i.test(q.sessionId)))throw new NodeError(400,'INVALID_SESSION_ID')
+      const sessionId=q.sessionId,list=await providers.call(serverId,'consoleRead','consoleSessions'),snapshot=list.find(v=>v.id===sessionId)
+      if(!snapshot)throw new NodeError(404,'CONSOLE_SESSION_NOT_FOUND')
+      if(activeLocalLogExports>=4)throw new NodeError(429,'EXPORT_BUSY')
+      const high=snapshot.latestEntryId??0;activeLocalLogExports++
+      const stream=Readable.from((async function*(){
+        let after=0,count=0
+        while(after<high&&count<5000){
+          assertOperation(req,serverId,'logs.download')
+          const r=await providers.call(serverId,'consoleRead','console',after,24,sessionId,undefined,true)
+          if(!r.entries.length)throw new NodeError(409,'EXPORT_RETENTION_CHANGED')
+          for(const e of r.entries){if(e.id<=after)throw new NodeError(409,'EXPORT_RETENTION_CHANGED');if(e.id>high){if(count!==snapshot.entryCount)throw new NodeError(409,'EXPORT_RETENTION_CHANGED');return}
+            assertOperation(req,serverId,'logs.download');after=e.id;count++;yield JSON.stringify(e)+'\n'}
+        }
+        if(count!==snapshot.entryCount)throw new NodeError(409,'EXPORT_RETENTION_CHANGED')
+      })())
+      const deadline=setTimeout(()=>stream.destroy(new Error('EXPORT_TIMEOUT')),120000);deadline.unref()
+      stream.once('close',()=>{activeLocalLogExports--;clearTimeout(deadline)});res.raw.once('close',()=>stream.destroy())
+      return res.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').header('Content-Disposition','attachment; filename="minecraft-session-'+sessionId+'.jsonl"').type('application/x-ndjson').send(stream)
+    })
+    app.post('/api/v1/admin/servers/:serverId/start', { preHandler: requireServerCapability('startServer', true) }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const runtime = await providers.call(params.serverId, 'lifecycle', 'start', request.principal!.userId)
+      return reply.code(202).send(serverRuntimeResultSchema.parse({ runtime }))
+    })
+    app.post('/api/v1/admin/servers/:serverId/stop', { preHandler: requireServerCapability('stopServer', true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const runtime = await providers.call(params.serverId, 'lifecycle', 'stop', request.principal!.userId)
+      return serverRuntimeResultSchema.parse({ runtime })
+    })
+    app.post('/api/v1/admin/servers/:serverId/restart', { preHandler: requireServerCapability('restartServer', true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const runtime = await providers.call(params.serverId, 'lifecycle', 'restart', request.principal!.userId)
+      return serverRuntimeResultSchema.parse({ runtime })
+    })
+    app.post('/api/v1/admin/servers/:serverId/confirm-stopped', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverRuntimeResultSchema.parse({ runtime: await providers.call(params.serverId, 'lifecycle', 'confirmStopped', request.principal!.userId) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/console', { preHandler: requireOperation('console.send',true) }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverCommandSchema, request.body)
+      await providers.call(params.serverId, 'consoleWrite', 'sendCommand', request.principal!.userId, input.command)
+      return reply.code(202).send({ ok: true })
+    })
+    app.get('/api/v1/admin/servers/:serverId/backups', { preHandler: requireServerCapability('viewBackups') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverBackupsResultSchema.parse(await providers.call(params.serverId, 'backups', 'list'))
+    })
+    app.post('/api/v1/admin/servers/:serverId/backups', { preHandler: requireServerCapability('createBackups', true) }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      if (request.body && typeof request.body === 'object' && Object.keys(request.body as Record<string, unknown>).length !== 0) throw new InvalidRequestError('Backup creation does not accept request options.')
+      return reply.code(201).send(serverBackupCreateResultSchema.parse({ backup: await providers.call(params.serverId, 'backups', 'create', request.principal!.userId) }))
+    })
+    app.get('/api/v1/admin/servers/:serverId/backups/:backupId/preview', { preHandler: requireOperation('backups.download') }, async (request) => {
+      const params = parse(serverBackupIdParamSchema, request.params)
+      return serverBackupPreviewResultSchema.parse({ preview: await providers.call(params.serverId, 'backups', 'preview', params.backupId) })
+    })
+    app.get('/api/v1/admin/servers/:serverId/backups/:backupId/download', { preHandler: requireOperation('backups.download') }, async (request, reply) => {
+      const params = parse(serverBackupIdParamSchema, request.params)
+      const download = await providers.call(params.serverId, 'backups', 'openDownload', params.backupId)
+      reply.header('content-type', 'application/octet-stream')
+      reply.header('content-length', String(download.sizeBytes))
+      reply.header('content-disposition', `attachment; filename="mmsmanager-${params.serverId}-${params.backupId}.mmsbackup"`)
+      reply.header('cache-control', 'private, no-store')
+      reply.header('x-content-type-options', 'nosniff')
+      reply.raw.once('close', () => { if (!reply.raw.writableEnded) download.stream.destroy() })
+      const wrapped=Readable.from((async function*(){for await(const chunk of download.stream){assertOperation(request,params.serverId,'backups.download');yield chunk}})())
+      reply.raw.once('close',()=>wrapped.destroy())
+      return reply.send(wrapped)
+    })
+    app.get('/api/v1/admin/backup-inventory', { preHandler: requireAdmin }, async (request) => {
+      const { limit, offset, archived } = parse(backupInventoryQuerySchema, request.query)
+      return backupInventorySchema.parse(await local.backups.inventory(limit, offset, archived === undefined ? undefined : archived === 'true'))
+    })
+    app.post('/api/v1/admin/servers/:serverId/backups/:backupId/delete', { preHandler: requireOperation('backups.delete',true) }, async (request) => {
+      const params = parse(serverBackupIdParamSchema, request.params)
+      const input = parse(backupDeleteRequestSchema, request.body)
+      validateBackupDeletion(params.serverId, params.backupId, input.confirmation)
+      return providers.call(params.serverId, 'backups', 'deleteBackup', params.backupId, request.principal!.userId, input.confirmation)
+    })
+    app.get('/api/v1/admin/servers/:serverId/backup-policy', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return providers.call(params.serverId, 'backups', 'getPolicy')
+    })
+    app.get('/api/v1/admin/servers/:serverId/backup-policy/preview', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return backupPolicyPreviewSchema.parse(await providers.call(params.serverId, 'backups', 'policyPreview'))
+    })
+    app.put('/api/v1/admin/servers/:serverId/backup-policy', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return providers.call(params.serverId, 'backups', 'updatePolicy', request.principal!.userId, parse(backupPolicySchema, request.body))
+    })
+    app.post('/api/v1/admin/servers/:serverId/backups/:backupId/restore', { preHandler: requireOperation('backups.restore',true) }, async (request) => {
+      const params = parse(serverBackupIdParamSchema, request.params)
+      const input = parse(serverBackupRestoreRequestSchema, request.body)
+      return serverBackupRestoreResultSchema.parse(await providers.call(params.serverId, 'backups', 'restore', request.principal!.userId, params.backupId, input.confirmation))
+    })
+    app.get('/api/v1/admin/servers/:serverId/automation', { preHandler: requireOperation('schedule.view') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'get') })
+    })
+    app.put('/api/v1/admin/servers/:serverId/automation', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverAutomationUpdateSchema, request.body)
+      return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'update', request.principal!.userId, input) })
+    })
+    app.put('/api/v1/admin/servers/:serverId/automation/restart-schedule', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverRestartScheduleUpdateSchema, request.body)
+      return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'updateRestart', request.principal!.userId, input) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/automation/jobs/:jobId/acknowledge', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(serverAutomationJobIdParamSchema, request.params)
+      return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'acknowledge', params.jobId, request.principal!.userId) })
+    })
+    app.get('/api/v1/admin/servers/:serverId/properties', { preHandler: requireServerCapability('viewSettings') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverPropertiesResultSchema.parse({ properties: await providers.call(params.serverId, 'properties', 'get') })
+    })
+    app.patch('/api/v1/admin/servers/:serverId/properties', { preHandler: requireServerCapability('manageSettings', true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverPropertiesUpdateRequestSchema, request.body)
+      const { expectedSha256, advancedProperties, confirmOnlineModeChange, confirmLevelNameChange, confirmWorldGenerationChange, confirmResourcePackChange, confirmGamePortChange, ...update } = input
+      return serverPropertiesResultSchema.parse({ properties: await providers.call(params.serverId, 'properties', 'update', request.principal!.userId, update, {
+        expectedSha256, advancedProperties, confirmOnlineModeChange, confirmLevelNameChange, confirmWorldGenerationChange, confirmResourcePackChange, confirmGamePortChange,
+      }) })
+    })
+    app.get('/api/v1/admin/servers/:serverId/properties/backups/:backupId/preview', { preHandler: requireAdmin }, async (request) => {
+      const params = parse(serverPropertiesBackupIdParamSchema, request.params)
+      return serverPropertiesRestorePreviewResultSchema.parse({ preview: await providers.call(params.serverId, 'properties', 'previewRestore', params.backupId) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/properties/backups/:backupId/restore', { preHandler: requireAdminMutation }, async (request) => {
+      const params = parse(serverPropertiesBackupIdParamSchema, request.params)
+      const input = parse(serverPropertiesRestoreRequestSchema, request.body)
+      return serverPropertiesRestoreResultSchema.parse(await providers.call(params.serverId, 'properties', 'restore', request.principal!.userId, params.backupId, input.expectedCurrentSha256))
+    })
+    app.get('/api/v1/admin/servers/:serverId/files', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverFilePathQuerySchema, request.query)
+      return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'list', query.path, request.principal!.userId))
+    })
+    app.get('/api/v1/admin/servers/:serverId/files/read', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverFileReadQuerySchema, request.query)
+      return serverFileReadSchema.parse(await providers.call(params.serverId, 'files', 'read', query.path, request.principal!.userId))
+    })
+    app.get('/api/v1/admin/servers/:serverId/files/download', { preHandler: requireOperation('files.download') }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverFileReadQuerySchema, request.query)
+      const download = await providers.call(params.serverId, 'files', 'download', query.path, request.principal!.userId)
+      reply.header('content-type', 'application/octet-stream')
+      reply.header('content-length', String(download.sizeBytes))
+      const encodedName = encodeURIComponent(download.name).replace(/[!'()*]/g, (character) => '%' + character.charCodeAt(0).toString(16).toUpperCase())
+      reply.header('content-disposition', `attachment; filename="server-file"; filename*=UTF-8''${encodedName}`)
+      reply.header('cache-control', 'private, no-store')
+      reply.header('x-content-type-options', 'nosniff')
+      reply.raw.once('close', () => { if (!reply.raw.writableEnded) download.cancel() })
+      const wrapped=Readable.from((async function*(){for await(const chunk of download.stream){assertOperation(request,params.serverId,'files.download');yield chunk}})())
+      reply.raw.once('close',()=>wrapped.destroy())
+      return reply.send(wrapped)
+    })
+    app.get('/api/v1/admin/servers/:serverId/export.zip', { preHandler: requireAdmin }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const archive = await providers.call(params.serverId, 'files', 'exportZip', request.principal!.userId)
+      const stream = adminExportStream(options.db, request, archive, options.now)
+      reply.header('content-type', 'application/zip')
+      reply.header('content-disposition', `attachment; filename="server-${params.serverId.slice(0, 8)}.zip"; filename*=UTF-8''${encodeURIComponent(archive.fileName)}`)
+      reply.header('cache-control', 'private, no-store')
+      reply.header('x-content-type-options', 'nosniff')
+      reply.header('x-accel-buffering', 'no')
+      reply.raw.once('close', () => { if (!reply.raw.writableEnded) { archive.cancel(); stream.destroy() } })
+      return reply.send(stream)
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/upload', { preHandler: requireOperation('files.upload',true) }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverFilePathQuerySchema, request.query)
+      const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: fileLimits.get().uploadBytes } })
+      if (!part) throw new InvalidRequestError('A file is required.')
+      const inventory = await providers.call(params.serverId, 'files', 'upload', request.principal!.userId, query.path, part.filename, part.file, () => part.file.truncated)
+      return reply.code(201).send(serverFileListSchema.parse(inventory))
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/upload-batch', {
+      preHandler: requireOperation('files.upload',true),
+      bodyLimit: FILE_LIMIT_HARD_CAPS.batchBytes + MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES + 256 * 1024,
+    }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverFilePathQuerySchema, request.query)
+      const parts = request.parts({
+        preservePath: true,
+        limits: {
+          fields: 1,
+          files: MAX_SERVER_FILE_UPLOAD_COUNT,
+          parts: MAX_SERVER_FILE_UPLOAD_COUNT + 1,
+          fileSize: fileLimits.get().uploadBytes,
+          fieldSize: MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES,
+        },
+      })
+      const drainRemainingParts = async () => {
+        try {
+          for await (const part of parts) if (part.type === 'file') part.file.resume()
+        } catch { /* preserve the original multipart validation error */ }
+      }
+      let manifest: ServerFileUploadManifest
+      try {
+        const first = await parts.next()
+        if (first.done || first.value.type !== 'field' || first.value.fieldname !== 'manifest' || first.value.valueTruncated) {
+          await drainRemainingParts()
+          throw new InvalidRequestError('A bounded file upload manifest is required before the file parts.')
+        }
+        const raw = first.value.value
+        if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES) {
+          await drainRemainingParts()
+          throw new InvalidRequestError('The file upload manifest is invalid or too large.')
+        }
+        let parsed: unknown
+        try { parsed = JSON.parse(raw) as unknown } catch {
+          await drainRemainingParts()
+          throw new InvalidRequestError('The file upload manifest is not valid JSON.')
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+          || Object.keys(parsed).sort().join(',') !== 'directories,files'
+          || !Array.isArray((parsed as { files?: unknown }).files)
+          || !Array.isArray((parsed as { directories?: unknown }).directories)
+          || (parsed as { files: unknown[] }).files.length > MAX_SERVER_FILE_UPLOAD_COUNT
+          || (parsed as { directories: unknown[] }).directories.length > MAX_SERVER_FILE_UPLOAD_DIRECTORY_COUNT
+          || [...(parsed as { files: unknown[] }).files, ...(parsed as { directories: unknown[] }).directories].some((value) => typeof value !== 'string' || value.length > 2048)) {
+          await drainRemainingParts()
+          throw new InvalidRequestError('The file upload manifest is invalid or exceeds its limits.')
+        }
+        manifest = parsed as ServerFileUploadManifest
+      } catch (error) {
+        await drainRemainingParts()
+        throw error
+      }
+
+      async function* fileParts() {
+        let fileCount = 0
+        for await (const part of parts) {
+          if (part.type !== 'file') throw new InvalidRequestError('Only declared file parts are accepted in a file upload batch.')
+          if (fileCount >= manifest.files.length) {
+            part.file.resume()
+            throw new InvalidRequestError('The upload includes an undeclared file part.')
+          }
+          if (part.fieldname !== 'file') {
+            part.file.resume()
+            throw new InvalidRequestError('The file part name does not match the upload manifest.')
+          }
+          fileCount += 1
+          yield { relativePath: part.filename, stream: part.file, truncated: () => part.file.truncated }
+        }
       }
       try {
-        if (!decision) return serverJarUploadPreviewSchema.parse(await providers.call(serverId, 'mods', 'reviewUpload', request.principal!.userId, part.filename,
-          part.file, () => part.file.truncated, controller.signal, finish))
-        const installed = await providers.call(serverId, 'mods', 'installReviewedUpload', request.principal!.userId, part.filename,
-          part.file, () => part.file.truncated, decision, controller.signal, finish)
-        return reply.code(201).send(serverJarUploadResultSchema.parse(installed))
-      } finally { reply.raw.off('close', onClose) }
+        const inventory = await providers.call(params.serverId, 'files', 'uploadBatch', request.principal!.userId, query.path, manifest, fileParts())
+        return reply.code(201).send(serverFileListSchema.parse(inventory))
+      } catch (error) {
+        await drainRemainingParts()
+        throw error
+      }
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/create', { preHandler: requireOperation('files.create',true), bodyLimit: FILE_LIMIT_HARD_CAPS.textBytes * 6 + 64 * 1024 }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverFileCreateSchema, request.body)
+      return reply.code(201).send(serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'create', request.principal!.userId, input.path, input.kind, input.text ?? '')))
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/move', { preHandler: requireOperation('files.rename',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverFileMoveSchema, request.body)
+      return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'move', request.principal!.userId, input.sourcePath, input.destinationDirectory))
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/rename', { preHandler: requireOperation('files.rename',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverFileRenameSchema, request.body)
+      return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'rename', request.principal!.userId, input.path, input.newName))
+    })
+    app.delete('/api/v1/admin/servers/:serverId/files', { preHandler: requireOperation('files.delete',true) }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverFileReadQuerySchema, request.body)
+      const result = await providers.call(params.serverId, 'files', 'trash', request.principal!.userId, input.path)
+      return { item: result.item, inventory: serverFileListSchema.parse(result.inventory) }
+    })
+    app.get('/api/v1/admin/servers/:serverId/files/trash', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverFileTrashListSchema.parse({ items: await providers.call(params.serverId, 'files', 'listTrash', request.principal!.userId) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/trash/:id/restore', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
+      const params = parse(serverFileIdParamSchema, request.params)
+      parse(serverFileTrashRestoreSchema, { id: params.id })
+      return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'restoreTrash', request.principal!.userId, params.id))
+    })
+    app.put('/api/v1/admin/servers/:serverId/files', { preHandler: requireOperation('files.edit',true), bodyLimit: FILE_LIMIT_HARD_CAPS.textBytes * 6 + 64 * 1024 }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(serverFileWriteSchema, request.body)
+      return serverFileReadSchema.parse(await providers.call(params.serverId, 'files', 'writeText', request.principal!.userId, input.path, input.text, input.expectedSha256))
+    })
+    app.get('/api/v1/admin/servers/:serverId/files/recoveries', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      const query = parse(serverFileReadQuerySchema, request.query)
+      return serverFileRecoveryListSchema.parse({ items: await providers.call(params.serverId, 'files', 'listRecoveries', query.path, request.principal!.userId) })
+    })
+    app.post('/api/v1/admin/servers/:serverId/files/recoveries/:id/restore', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
+      const params = parse(serverFileIdParamSchema, request.params)
+      const input = parse(serverFileRecoveryRestoreSchema, request.body)
+      return serverFileReadSchema.parse(await providers.call(params.serverId, 'files', 'restoreRecovery', request.principal!.userId, params.id, input.expectedCurrentSha256))
+    })
+    app.get('/api/v1/admin/servers/:serverId/worlds', { preHandler: requireServerCapability('viewWorlds') }, async (request) => {
+      const params = parse(localServerIdSchema, request.params)
+      return serverWorldsResultSchema.parse({ worlds: await providers.call(params.serverId, 'worlds', 'get') })
+    })
+    app.get('/api/v1/admin/servers/:serverId/worlds/trash', { preHandler: requireOperation(q=>{const s=(q.params as {serverId:string}).serverId;return userOperations(options.db,'local',s,q.principal!.userId).permissions.find(k=>k==='worlds.trash'||k==='worlds.restore'||k==='worlds.purge')??'admin'}) }, async (request) => {
+      const {serverId} = parse(localServerIdSchema, request.params)
+      return worldTrashListSchema.parse({ items: await providers.call(serverId, 'worldTrash', 'list', request.principal!.userId)})
+    })
+    app.post('/api/v1/admin/servers/:serverId/worlds/trash', {preHandler:requireOperation('worlds.trash',true)}, async request => {
+      const {serverId}=parse(localServerIdSchema,request.params)
+      const {source,confirmation}=parse(worldTrashMoveSchema,request.body)
+      return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'move', request.principal!.userId,source,confirmation))
+    })
+    app.post('/api/v1/admin/servers/:serverId/worlds/trash/:id/restore', {preHandler:requireOperation('worlds.restore',true)}, async request => {
+      const {serverId,id}=parse(serverFileIdParamSchema,request.params)
+      const {destination,confirmation}=parse(worldTrashRestoreSchema,request.body)
+      return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'restore', request.principal!.userId,id,destination,confirmation))
+    })
+    app.post('/api/v1/admin/servers/:serverId/worlds/trash/:id/purge', {preHandler:requireOperation('worlds.purge',true)}, async request => {
+      const {serverId,id}=parse(serverFileIdParamSchema,request.params)
+      const {confirmation}=parse(worldTrashConfirmSchema,request.body)
+      return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'purge', request.principal!.userId,id,confirmation))
+    })
+    app.post('/api/v1/admin/servers/:serverId/worlds/trash/:id/recover', {preHandler:requireAdminMutation}, async request => {
+      const {serverId,id}=parse(serverFileIdParamSchema,request.params)
+      return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'recover', request.principal!.userId,id))
+    })
+    app.post('/api/v1/admin/servers/:serverId/worlds/rename', { preHandler: requireOperation('worlds.manage',true) }, async (request, reply) => {
+      const params = parse(localServerIdSchema, request.params)
+      const input = parse(worldRenameRequestSchema, request.body)
+      validateWorldRename(input.source, input.destination, input.confirmation)
+      const controller = new AbortController()
+      reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+      return worldRenameResultSchema.parse(await providers.call(params.serverId, 'worldRename', 'renameWorld', request.principal!.userId, input.source, input.destination, input.confirmation, controller.signal))
+    })
+    app.get('/api/v1/admin/java', { preHandler: requireAdmin }, async () => javaRuntimeListSchema.parse({
+      runtimes: options.javaRuntimes.list(),
+    }))
+    app.post('/api/v1/admin/java/scan', { preHandler: requireAdminMutation }, async () => javaRuntimeListSchema.parse({
+      runtimes: await options.javaRuntimes.scan(),
+    }))
+    app.post('/api/v1/admin/java/probe', { preHandler: requireAdminMutation }, async (request) => {
+      const input = parse(javaProbeRequestSchema, request.body)
+      return javaRuntimeSchema.parse(await options.javaRuntimes.probe(input.path))
     })
   }
-  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/enable', { preHandler: requireOperation('extensions.enable',true) }, async (request) => {
-    const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
-    const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
-    const fileName = rawParams.fileName
-    if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
-    return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'setEnabled', request.principal!.userId, fileName, true) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/disable', { preHandler: requireOperation('extensions.disable',true) }, async (request) => {
-    const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
-    const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
-    const fileName = rawParams.fileName
-    if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
-    return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'setEnabled', request.principal!.userId, fileName, false) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/mods/:fileName/quarantine', { preHandler: requireOperation('extensions.delete',true) }, async (request) => {
-    const rawParams = request.params as { serverId?: unknown; fileName?: unknown }
-    const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
-    const fileName = rawParams.fileName
-    if (typeof fileName !== 'string') throw new InvalidRequestError('A mod filename is required.')
-    return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'quarantine', request.principal!.userId, fileName) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/mods/quarantine/:id/restore', { preHandler: requireOperation('extensions.enable',true) }, async (request) => {
-    const rawParams = request.params as { serverId?: unknown; id?: unknown }
-    const params = parse(localServerIdSchema, { serverId: rawParams.serverId })
-    const quarantineId = rawParams.id
-    if (typeof quarantineId !== 'string') throw new InvalidRequestError('A quarantine id is required.')
-    return serverModsInventoryResultSchema.parse({ mods: await providers.call(params.serverId, 'mods', 'restoreQuarantine', request.principal!.userId, quarantineId) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/player-actions', { preHandler: requireOperation(q=>operationForPlayer((q.body as {action?:unknown})?.action),true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverPlayerActionRequestSchema, request.body)
-    return serverPlayerActionResultSchema.parse(await providers.call(params.serverId, 'playerActions', 'playerAction', request.principal!.userId, input.action, input.username ?? null))
-  })
-  app.get('/api/v1/servers/:serverId/console', { preHandler: requireOperation(q=>(q.query as {sessionId?:string}).sessionId?'logs.view':'console.read') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverConsoleQuerySchema, request.query)
-    const actor=request.principal!,v2=explicitState(options.db,'local',params.serverId,actor.userId)
-    let session=query.sessionId??null
-    if(!session&&actor.role==='member'&&v2&&!v2.permissions.includes('logs.view')){
-      session=local.processSession(params.serverId)
-      if(!session)return {sessionId:null,entries:[],nextAfter:null,olderThan:null}
-    }
-    const result=serverConsoleResponseSchema.parse(await providers.call(params.serverId,'consoleRead','console',query.after??0,query.limit,session,query.before))
-    assertOperation(request,params.serverId,query.sessionId?'logs.view':'console.read')
-    return result
-  })
-  app.get('/api/v1/servers/:serverId/console/sessions', { preHandler: requireOperation('logs.view') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverConsoleSessionsResponseSchema.parse({ sessions: await providers.call(params.serverId, 'consoleRead', 'consoleSessions') })
-  })
-  let activeLocalLogExports=0
-  app.get('/api/v1/servers/:serverId/console/download',{preHandler:requireOperation('logs.download')},async(req,res)=>{
-    const {serverId}=parse(localServerIdSchema,req.params),q=req.query as {sessionId?:string}
-    if(!q.sessionId||!(q.sessionId==='legacy'||/^[a-f0-9-]{36}$/i.test(q.sessionId)))throw new NodeError(400,'INVALID_SESSION_ID')
-    const sessionId=q.sessionId,list=await providers.call(serverId,'consoleRead','consoleSessions'),snapshot=list.find(v=>v.id===sessionId)
-    if(!snapshot)throw new NodeError(404,'CONSOLE_SESSION_NOT_FOUND')
-    if(activeLocalLogExports>=4)throw new NodeError(429,'EXPORT_BUSY')
-    const high=snapshot.latestEntryId??0;activeLocalLogExports++
-    const stream=Readable.from((async function*(){
-      let after=0,count=0
-      while(after<high&&count<5000){
-        assertOperation(req,serverId,'logs.download')
-        const r=await providers.call(serverId,'consoleRead','console',after,24,sessionId,undefined,true)
-        if(!r.entries.length)throw new NodeError(409,'EXPORT_RETENTION_CHANGED')
-        for(const e of r.entries){if(e.id<=after)throw new NodeError(409,'EXPORT_RETENTION_CHANGED');if(e.id>high){if(count!==snapshot.entryCount)throw new NodeError(409,'EXPORT_RETENTION_CHANGED');return}
-          assertOperation(req,serverId,'logs.download');after=e.id;count++;yield JSON.stringify(e)+'\n'}
-      }
-      if(count!==snapshot.entryCount)throw new NodeError(409,'EXPORT_RETENTION_CHANGED')
-    })())
-    const deadline=setTimeout(()=>stream.destroy(new Error('EXPORT_TIMEOUT')),120000);deadline.unref()
-    stream.once('close',()=>{activeLocalLogExports--;clearTimeout(deadline)});res.raw.once('close',()=>stream.destroy())
-    return res.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').header('Content-Disposition','attachment; filename="minecraft-session-'+sessionId+'.jsonl"').type('application/x-ndjson').send(stream)
-  })
-  app.post('/api/v1/admin/servers/:serverId/start', { preHandler: requireServerCapability('startServer', true) }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const runtime = await providers.call(params.serverId, 'lifecycle', 'start', request.principal!.userId)
-    return reply.code(202).send(serverRuntimeResultSchema.parse({ runtime }))
-  })
-  app.post('/api/v1/admin/servers/:serverId/stop', { preHandler: requireServerCapability('stopServer', true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const runtime = await providers.call(params.serverId, 'lifecycle', 'stop', request.principal!.userId)
-    return serverRuntimeResultSchema.parse({ runtime })
-  })
-  app.post('/api/v1/admin/servers/:serverId/restart', { preHandler: requireServerCapability('restartServer', true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const runtime = await providers.call(params.serverId, 'lifecycle', 'restart', request.principal!.userId)
-    return serverRuntimeResultSchema.parse({ runtime })
-  })
-  app.post('/api/v1/admin/servers/:serverId/confirm-stopped', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverRuntimeResultSchema.parse({ runtime: await providers.call(params.serverId, 'lifecycle', 'confirmStopped', request.principal!.userId) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/console', { preHandler: requireOperation('console.send',true) }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverCommandSchema, request.body)
-    await providers.call(params.serverId, 'consoleWrite', 'sendCommand', request.principal!.userId, input.command)
-    return reply.code(202).send({ ok: true })
-  })
-  app.get('/api/v1/admin/servers/:serverId/backups', { preHandler: requireServerCapability('viewBackups') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverBackupsResultSchema.parse(await providers.call(params.serverId, 'backups', 'list'))
-  })
-  app.post('/api/v1/admin/servers/:serverId/backups', { preHandler: requireServerCapability('createBackups', true) }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    if (request.body && typeof request.body === 'object' && Object.keys(request.body as Record<string, unknown>).length !== 0) throw new InvalidRequestError('Backup creation does not accept request options.')
-    return reply.code(201).send(serverBackupCreateResultSchema.parse({ backup: await providers.call(params.serverId, 'backups', 'create', request.principal!.userId) }))
-  })
-  app.get('/api/v1/admin/servers/:serverId/backups/:backupId/preview', { preHandler: requireOperation('backups.download') }, async (request) => {
-    const params = parse(serverBackupIdParamSchema, request.params)
-    return serverBackupPreviewResultSchema.parse({ preview: await providers.call(params.serverId, 'backups', 'preview', params.backupId) })
-  })
-  app.get('/api/v1/admin/servers/:serverId/backups/:backupId/download', { preHandler: requireOperation('backups.download') }, async (request, reply) => {
-    const params = parse(serverBackupIdParamSchema, request.params)
-    const download = await providers.call(params.serverId, 'backups', 'openDownload', params.backupId)
-    reply.header('content-type', 'application/octet-stream')
-    reply.header('content-length', String(download.sizeBytes))
-    reply.header('content-disposition', `attachment; filename="mmsmanager-${params.serverId}-${params.backupId}.mmsbackup"`)
-    reply.header('cache-control', 'private, no-store')
-    reply.header('x-content-type-options', 'nosniff')
-    reply.raw.once('close', () => { if (!reply.raw.writableEnded) download.stream.destroy() })
-    const wrapped=Readable.from((async function*(){for await(const chunk of download.stream){assertOperation(request,params.serverId,'backups.download');yield chunk}})())
-    reply.raw.once('close',()=>wrapped.destroy())
-    return reply.send(wrapped)
-  })
-  app.get('/api/v1/admin/backup-inventory', { preHandler: requireAdmin }, async (request) => {
-    const { limit, offset, archived } = parse(backupInventoryQuerySchema, request.query)
-    return backupInventorySchema.parse(await local.backups.inventory(limit, offset, archived === undefined ? undefined : archived === 'true'))
-  })
-  app.post('/api/v1/admin/servers/:serverId/backups/:backupId/delete', { preHandler: requireOperation('backups.delete',true) }, async (request) => {
-    const params = parse(serverBackupIdParamSchema, request.params)
-    const input = parse(backupDeleteRequestSchema, request.body)
-    validateBackupDeletion(params.serverId, params.backupId, input.confirmation)
-    return providers.call(params.serverId, 'backups', 'deleteBackup', params.backupId, request.principal!.userId, input.confirmation)
-  })
-  app.get('/api/v1/admin/servers/:serverId/backup-policy', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return providers.call(params.serverId, 'backups', 'getPolicy')
-  })
-  app.get('/api/v1/admin/servers/:serverId/backup-policy/preview', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return backupPolicyPreviewSchema.parse(await providers.call(params.serverId, 'backups', 'policyPreview'))
-  })
-  app.put('/api/v1/admin/servers/:serverId/backup-policy', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return providers.call(params.serverId, 'backups', 'updatePolicy', request.principal!.userId, parse(backupPolicySchema, request.body))
-  })
-  app.post('/api/v1/admin/servers/:serverId/backups/:backupId/restore', { preHandler: requireOperation('backups.restore',true) }, async (request) => {
-    const params = parse(serverBackupIdParamSchema, request.params)
-    const input = parse(serverBackupRestoreRequestSchema, request.body)
-    return serverBackupRestoreResultSchema.parse(await providers.call(params.serverId, 'backups', 'restore', request.principal!.userId, params.backupId, input.confirmation))
-  })
-  app.get('/api/v1/admin/servers/:serverId/automation', { preHandler: requireOperation('schedule.view') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'get') })
-  })
-  app.put('/api/v1/admin/servers/:serverId/automation', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverAutomationUpdateSchema, request.body)
-    return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'update', request.principal!.userId, input) })
-  })
-  app.put('/api/v1/admin/servers/:serverId/automation/restart-schedule', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverRestartScheduleUpdateSchema, request.body)
-    return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'updateRestart', request.principal!.userId, input) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/automation/jobs/:jobId/acknowledge', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(serverAutomationJobIdParamSchema, request.params)
-    return serverAutomationResultSchema.parse({ automation: await providers.call(params.serverId, 'automation', 'acknowledge', params.jobId, request.principal!.userId) })
-  })
-  app.get('/api/v1/admin/servers/:serverId/properties', { preHandler: requireServerCapability('viewSettings') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverPropertiesResultSchema.parse({ properties: await providers.call(params.serverId, 'properties', 'get') })
-  })
-  app.patch('/api/v1/admin/servers/:serverId/properties', { preHandler: requireServerCapability('manageSettings', true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverPropertiesUpdateRequestSchema, request.body)
-    const { expectedSha256, advancedProperties, confirmOnlineModeChange, confirmLevelNameChange, confirmWorldGenerationChange, confirmResourcePackChange, confirmGamePortChange, ...update } = input
-    return serverPropertiesResultSchema.parse({ properties: await providers.call(params.serverId, 'properties', 'update', request.principal!.userId, update, {
-      expectedSha256, advancedProperties, confirmOnlineModeChange, confirmLevelNameChange, confirmWorldGenerationChange, confirmResourcePackChange, confirmGamePortChange,
-    }) })
-  })
-  app.get('/api/v1/admin/servers/:serverId/properties/backups/:backupId/preview', { preHandler: requireAdmin }, async (request) => {
-    const params = parse(serverPropertiesBackupIdParamSchema, request.params)
-    return serverPropertiesRestorePreviewResultSchema.parse({ preview: await providers.call(params.serverId, 'properties', 'previewRestore', params.backupId) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/properties/backups/:backupId/restore', { preHandler: requireAdminMutation }, async (request) => {
-    const params = parse(serverPropertiesBackupIdParamSchema, request.params)
-    const input = parse(serverPropertiesRestoreRequestSchema, request.body)
-    return serverPropertiesRestoreResultSchema.parse(await providers.call(params.serverId, 'properties', 'restore', request.principal!.userId, params.backupId, input.expectedCurrentSha256))
-  })
-  app.get('/api/v1/admin/servers/:serverId/files', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverFilePathQuerySchema, request.query)
-    return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'list', query.path, request.principal!.userId))
-  })
-  app.get('/api/v1/admin/servers/:serverId/files/read', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverFileReadQuerySchema, request.query)
-    return serverFileReadSchema.parse(await providers.call(params.serverId, 'files', 'read', query.path, request.principal!.userId))
-  })
-  app.get('/api/v1/admin/servers/:serverId/files/download', { preHandler: requireOperation('files.download') }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverFileReadQuerySchema, request.query)
-    const download = await providers.call(params.serverId, 'files', 'download', query.path, request.principal!.userId)
-    reply.header('content-type', 'application/octet-stream')
-    reply.header('content-length', String(download.sizeBytes))
-    const encodedName = encodeURIComponent(download.name).replace(/[!'()*]/g, (character) => '%' + character.charCodeAt(0).toString(16).toUpperCase())
-    reply.header('content-disposition', `attachment; filename="server-file"; filename*=UTF-8''${encodedName}`)
-    reply.header('cache-control', 'private, no-store')
-    reply.header('x-content-type-options', 'nosniff')
-    reply.raw.once('close', () => { if (!reply.raw.writableEnded) download.cancel() })
-    const wrapped=Readable.from((async function*(){for await(const chunk of download.stream){assertOperation(request,params.serverId,'files.download');yield chunk}})())
-    reply.raw.once('close',()=>wrapped.destroy())
-    return reply.send(wrapped)
-  })
-  app.get('/api/v1/admin/servers/:serverId/export.zip', { preHandler: requireAdmin }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const archive = await providers.call(params.serverId, 'files', 'exportZip', request.principal!.userId)
-    const stream = adminExportStream(options.db, request, archive, options.now)
-    reply.header('content-type', 'application/zip')
-    reply.header('content-disposition', `attachment; filename="server-${params.serverId.slice(0, 8)}.zip"; filename*=UTF-8''${encodeURIComponent(archive.fileName)}`)
-    reply.header('cache-control', 'private, no-store')
-    reply.header('x-content-type-options', 'nosniff')
-    reply.header('x-accel-buffering', 'no')
-    reply.raw.once('close', () => { if (!reply.raw.writableEnded) { archive.cancel(); stream.destroy() } })
-    return reply.send(stream)
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/upload', { preHandler: requireOperation('files.upload',true) }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverFilePathQuerySchema, request.query)
-    const part = await request.file({ limits: { files: 1, fields: 0, parts: 1, fileSize: fileLimits.get().uploadBytes } })
-    if (!part) throw new InvalidRequestError('A file is required.')
-    const inventory = await providers.call(params.serverId, 'files', 'upload', request.principal!.userId, query.path, part.filename, part.file, () => part.file.truncated)
-    return reply.code(201).send(serverFileListSchema.parse(inventory))
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/upload-batch', {
-    preHandler: requireOperation('files.upload',true),
-    bodyLimit: FILE_LIMIT_HARD_CAPS.batchBytes + MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES + 256 * 1024,
-  }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverFilePathQuerySchema, request.query)
-    const parts = request.parts({
-      preservePath: true,
-      limits: {
-        fields: 1,
-        files: MAX_SERVER_FILE_UPLOAD_COUNT,
-        parts: MAX_SERVER_FILE_UPLOAD_COUNT + 1,
-        fileSize: fileLimits.get().uploadBytes,
-        fieldSize: MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES,
-      },
+  if (!local) {
+    const page = z.object({limit:z.coerce.number().int().min(1).max(500).default(100),
+      offset:z.coerce.number().int().nonnegative().max(2147483647).default(0)}).strict()
+    app.get('/api/v1/admin/legacy-archive/servers', { preHandler: requireAdmin }, async request => {
+      const {limit,offset} = parse(page,request.query)
+      if (!archivePresent) return {servers:[], nextOffset:null}
+      const rows = options.db.all<{id:string;name:string}>(sql`SELECT l.id,l.name FROM local_servers l
+        INNER JOIN node_first_local_handoff_v1 h ON h.server_id=l.id
+        ORDER BY l.name COLLATE NOCASE,l.id LIMIT ${limit+1} OFFSET ${offset}`)
+      return {servers:rows.slice(0,limit), nextOffset:rows.length>limit ? offset+limit : null}
     })
-    const drainRemainingParts = async () => {
-      try {
-        for await (const part of parts) if (part.type === 'file') part.file.resume()
-      } catch { /* preserve the original multipart validation error */ }
+  }
+  const notificationAccess = (principal: SessionPrincipal) => {
+    if (!local && principal.role !== 'administrator') {
+      // Old Local grants are preserved as archival evidence, never authority over a node or its archived records.
+      return { includeLocalHistory:false, serverIds:[], playerServerIds:[], backupServerIds:[], automationServerIds:[] }
     }
-    let manifest: ServerFileUploadManifest
-    try {
-      const first = await parts.next()
-      if (first.done || first.value.type !== 'field' || first.value.fieldname !== 'manifest' || first.value.valueTruncated) {
-        await drainRemainingParts()
-        throw new InvalidRequestError('A bounded file upload manifest is required before the file parts.')
-      }
-      const raw = first.value.value
-      if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > MAX_SERVER_FILE_UPLOAD_MANIFEST_BYTES) {
-        await drainRemainingParts()
-        throw new InvalidRequestError('The file upload manifest is invalid or too large.')
-      }
-      let parsed: unknown
-      try { parsed = JSON.parse(raw) as unknown } catch {
-        await drainRemainingParts()
-        throw new InvalidRequestError('The file upload manifest is not valid JSON.')
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-        || Object.keys(parsed).sort().join(',') !== 'directories,files'
-        || !Array.isArray((parsed as { files?: unknown }).files)
-        || !Array.isArray((parsed as { directories?: unknown }).directories)
-        || (parsed as { files: unknown[] }).files.length > MAX_SERVER_FILE_UPLOAD_COUNT
-        || (parsed as { directories: unknown[] }).directories.length > MAX_SERVER_FILE_UPLOAD_DIRECTORY_COUNT
-        || [...(parsed as { files: unknown[] }).files, ...(parsed as { directories: unknown[] }).directories].some((value) => typeof value !== 'string' || value.length > 2048)) {
-        await drainRemainingParts()
-        throw new InvalidRequestError('The file upload manifest is invalid or exceeds its limits.')
-      }
-      manifest = parsed as ServerFileUploadManifest
-    } catch (error) {
-      await drainRemainingParts()
-      throw error
-    }
-
-    async function* fileParts() {
-      let fileCount = 0
-      for await (const part of parts) {
-        if (part.type !== 'file') throw new InvalidRequestError('Only declared file parts are accepted in a file upload batch.')
-        if (fileCount >= manifest.files.length) {
-          part.file.resume()
-          throw new InvalidRequestError('The upload includes an undeclared file part.')
-        }
-        if (part.fieldname !== 'file') {
-          part.file.resume()
-          throw new InvalidRequestError('The file part name does not match the upload manifest.')
-        }
-        fileCount += 1
-        yield { relativePath: part.filename, stream: part.file, truncated: () => part.file.truncated }
-      }
-    }
-    try {
-      const inventory = await providers.call(params.serverId, 'files', 'uploadBatch', request.principal!.userId, query.path, manifest, fileParts())
-      return reply.code(201).send(serverFileListSchema.parse(inventory))
-    } catch (error) {
-      await drainRemainingParts()
-      throw error
-    }
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/create', { preHandler: requireOperation('files.create',true), bodyLimit: FILE_LIMIT_HARD_CAPS.textBytes * 6 + 64 * 1024 }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverFileCreateSchema, request.body)
-    return reply.code(201).send(serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'create', request.principal!.userId, input.path, input.kind, input.text ?? '')))
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/move', { preHandler: requireOperation('files.rename',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverFileMoveSchema, request.body)
-    return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'move', request.principal!.userId, input.sourcePath, input.destinationDirectory))
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/rename', { preHandler: requireOperation('files.rename',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverFileRenameSchema, request.body)
-    return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'rename', request.principal!.userId, input.path, input.newName))
-  })
-  app.delete('/api/v1/admin/servers/:serverId/files', { preHandler: requireOperation('files.delete',true) }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverFileReadQuerySchema, request.body)
-    const result = await providers.call(params.serverId, 'files', 'trash', request.principal!.userId, input.path)
-    return { item: result.item, inventory: serverFileListSchema.parse(result.inventory) }
-  })
-  app.get('/api/v1/admin/servers/:serverId/files/trash', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverFileTrashListSchema.parse({ items: await providers.call(params.serverId, 'files', 'listTrash', request.principal!.userId) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/trash/:id/restore', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
-    const params = parse(serverFileIdParamSchema, request.params)
-    parse(serverFileTrashRestoreSchema, { id: params.id })
-    return serverFileListSchema.parse(await providers.call(params.serverId, 'files', 'restoreTrash', request.principal!.userId, params.id))
-  })
-  app.put('/api/v1/admin/servers/:serverId/files', { preHandler: requireOperation('files.edit',true), bodyLimit: FILE_LIMIT_HARD_CAPS.textBytes * 6 + 64 * 1024 }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(serverFileWriteSchema, request.body)
-    return serverFileReadSchema.parse(await providers.call(params.serverId, 'files', 'writeText', request.principal!.userId, input.path, input.text, input.expectedSha256))
-  })
-  app.get('/api/v1/admin/servers/:serverId/files/recoveries', { preHandler: requireServerCapability('viewFiles') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    const query = parse(serverFileReadQuerySchema, request.query)
-    return serverFileRecoveryListSchema.parse({ items: await providers.call(params.serverId, 'files', 'listRecoveries', query.path, request.principal!.userId) })
-  })
-  app.post('/api/v1/admin/servers/:serverId/files/recoveries/:id/restore', { preHandler: requireServerCapability('manageFiles', true) }, async (request) => {
-    const params = parse(serverFileIdParamSchema, request.params)
-    const input = parse(serverFileRecoveryRestoreSchema, request.body)
-    return serverFileReadSchema.parse(await providers.call(params.serverId, 'files', 'restoreRecovery', request.principal!.userId, params.id, input.expectedCurrentSha256))
-  })
-  app.get('/api/v1/admin/servers/:serverId/worlds', { preHandler: requireServerCapability('viewWorlds') }, async (request) => {
-    const params = parse(localServerIdSchema, request.params)
-    return serverWorldsResultSchema.parse({ worlds: await providers.call(params.serverId, 'worlds', 'get') })
-  })
-  app.get('/api/v1/admin/servers/:serverId/worlds/trash', { preHandler: requireOperation(q=>{const s=(q.params as {serverId:string}).serverId;return userOperations(options.db,'local',s,q.principal!.userId).permissions.find(k=>k==='worlds.trash'||k==='worlds.restore'||k==='worlds.purge')??'admin'}) }, async (request) => {
-    const {serverId} = parse(localServerIdSchema, request.params)
-    return worldTrashListSchema.parse({ items: await providers.call(serverId, 'worldTrash', 'list', request.principal!.userId)})
-  })
-  app.post('/api/v1/admin/servers/:serverId/worlds/trash', {preHandler:requireOperation('worlds.trash',true)}, async request => {
-    const {serverId}=parse(localServerIdSchema,request.params)
-    const {source,confirmation}=parse(worldTrashMoveSchema,request.body)
-    return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'move', request.principal!.userId,source,confirmation))
-  })
-  app.post('/api/v1/admin/servers/:serverId/worlds/trash/:id/restore', {preHandler:requireOperation('worlds.restore',true)}, async request => {
-    const {serverId,id}=parse(serverFileIdParamSchema,request.params)
-    const {destination,confirmation}=parse(worldTrashRestoreSchema,request.body)
-    return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'restore', request.principal!.userId,id,destination,confirmation))
-  })
-  app.post('/api/v1/admin/servers/:serverId/worlds/trash/:id/purge', {preHandler:requireOperation('worlds.purge',true)}, async request => {
-    const {serverId,id}=parse(serverFileIdParamSchema,request.params)
-    const {confirmation}=parse(worldTrashConfirmSchema,request.body)
-    return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'purge', request.principal!.userId,id,confirmation))
-  })
-  app.post('/api/v1/admin/servers/:serverId/worlds/trash/:id/recover', {preHandler:requireAdminMutation}, async request => {
-    const {serverId,id}=parse(serverFileIdParamSchema,request.params)
-    return worldTrashResultSchema.parse(await providers.call(serverId, 'worldTrash', 'recover', request.principal!.userId,id))
-  })
-  app.post('/api/v1/admin/servers/:serverId/worlds/rename', { preHandler: requireOperation('worlds.manage',true) }, async (request, reply) => {
-    const params = parse(localServerIdSchema, request.params)
-    const input = parse(worldRenameRequestSchema, request.body)
-    validateWorldRename(input.source, input.destination, input.confirmation)
-    const controller = new AbortController()
-    reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
-    return worldRenameResultSchema.parse(await providers.call(params.serverId, 'worldRename', 'renameWorld', request.principal!.userId, input.source, input.destination, input.confirmation, controller.signal))
-  })
-  app.get('/api/v1/admin/java', { preHandler: requireAdmin }, async () => javaRuntimeListSchema.parse({
-    runtimes: options.javaRuntimes.list(),
-  }))
-  app.post('/api/v1/admin/java/scan', { preHandler: requireAdminMutation }, async () => javaRuntimeListSchema.parse({
-    runtimes: await options.javaRuntimes.scan(),
-  }))
-  app.post('/api/v1/admin/java/probe', { preHandler: requireAdminMutation }, async (request) => {
-    const input = parse(javaProbeRequestSchema, request.body)
-    return javaRuntimeSchema.parse(await options.javaRuntimes.probe(input.path))
-  })
-
-  app.get('/api/v1/activity', { preHandler: requireAuth }, async (request, reply) => {
-    const query = parse(activityQuerySchema, request.query)
-    const principal = request.principal!
-    const serverIds = serverAccess.serverIds(principal, 'viewServer')
-    if (query.serverId && !serverIds.includes(query.serverId)) return reply.code(404).send({ error: { code: 'SERVER_NOT_FOUND', message: 'This server is not available in your local inventory.' } })
-    const access = {
+    return {
       serverIds:localIds(principal,'logs.view'),
       playerServerIds: serverAccess.serverIds(principal, 'viewPlayers'),
       backupServerIds: serverAccess.serverIds(principal, 'viewBackups'),
       automationServerIds:localIds(principal,'schedule.view'),
     }
-    return activityResponseSchema.parse(activity.list(query, principal.role, access))
-  })
-  const notificationAccess = (principal: SessionPrincipal) => ({
-    serverIds:localIds(principal,'logs.view'),
-    playerServerIds: serverAccess.serverIds(principal, 'viewPlayers'),
-    backupServerIds: serverAccess.serverIds(principal, 'viewBackups'),
-    automationServerIds:localIds(principal,'schedule.view'),
+  }
+  app.get('/api/v1/activity', { preHandler: requireAuth }, async (request, reply) => {
+    const query = parse(activityQuerySchema, request.query)
+    const principal = request.principal!
+    if (query.serverId && ((!local && principal.role !== 'administrator') || !serverAccess.serverIds(principal, 'viewServer').includes(query.serverId)))
+      return reply.code(404).send({ error: { code:'SERVER_NOT_FOUND', message:'This server is not available in your local inventory.' } })
+    return activityResponseSchema.parse(activity.list(query, principal.role, notificationAccess(principal)))
   })
   app.get('/api/v1/notifications', { preHandler: requireAuth }, async (request) => {
     const principal = request.principal!
@@ -1438,21 +1487,23 @@ export async function createApiApp(options: {
     const principal = request.principal!
     return notificationsResponseSchema.parse(notifications.markRead(principal.userId, principal.role, params.eventId, notificationAccess(principal)))
   })
-  app.get('/api/v1/machine/current', { preHandler: requireAuth }, async () => machineCurrentSchema.parse(history.getCurrent(options.collector.health, options.collector.currentSnapshot)))
-  app.get('/api/v1/machine/storage', { preHandler: requireAuth }, async (request) => {
-    const query = parse(machineStorageQuerySchema, request.query)
-    const volumes = options.collector.currentSnapshot?.snapshot.storageVolumes ?? []
-    return machineStorageSchema.parse(storageHistory.get(query, volumes))
-  })
+  if (options.mode === 'legacy-local') {
+    app.get('/api/v1/machine/current', { preHandler: requireAuth }, async () => machineCurrentSchema.parse(history.getCurrent(options.collector.health, options.collector.currentSnapshot)))
+    app.get('/api/v1/machine/storage', { preHandler: requireAuth }, async (request) => {
+      const query = parse(machineStorageQuerySchema, request.query)
+      const volumes = options.collector.currentSnapshot?.snapshot.storageVolumes ?? []
+      return machineStorageSchema.parse(storageHistory.get(query, volumes))
+    })
+  }
   app.get('/api/v1/monitoring-settings', { preHandler: requireAuth }, async () => monitoringSettingsSchema.parse(options.monitoringConfig?.get() ?? DEFAULT_MONITORING_SETTINGS))
   app.get('/api/v1/admin/monitoring-settings', { preHandler: requireAdmin }, async () => monitoringSettingsSchema.parse(options.monitoringConfig?.get() ?? DEFAULT_MONITORING_SETTINGS))
   app.patch('/api/v1/admin/monitoring-settings', { preHandler: requireAdminMutation }, async (request) => {
     if (!options.monitoringConfig) throw new Error('Monitoring settings are not available in this API process.')
     const input = parse(monitoringSettingsUpdateSchema, request.body)
     const settings = await options.monitoringConfig.update(input)
-    options.collector.configure(settings.fastSampleMs, settings.historySaveMs)
+    options.collector?.configure(settings.fastSampleMs, settings.historySaveMs)
     history.setPersistenceInterval(settings.historySaveMs)
-    local.setPollMs(settings.statusPollMs)
+    local?.setPollMs(settings.statusPollMs)
     options.onMonitoringSettingsChanged?.(settings)
     return monitoringSettingsSchema.parse(settings)
   })
@@ -1460,37 +1511,39 @@ export async function createApiApp(options: {
   app.patch('/api/v1/admin/file-limits', { preHandler: requireAdminMutation }, async (request) => {
     return fileLimits.update(request.principal!.userId, parse(fileLimitsSchema, request.body))
   })
-  app.get('/api/v1/admin/backup-settings', { preHandler: requireAdmin }, async () => backupSettingsResultSchema.parse(await local.backups.settingsOverview()))
-  app.patch('/api/v1/admin/backup-settings', { preHandler: requireAdminMutation }, async (request) => {
-    const input = parse(backupSettingsSchema, request.body)
-    return backupSettingsResultSchema.parse(await local.backups.updateSettings(input))
-  })
-  app.get('/api/v1/machine/history', { preHandler: requireAuth }, async (request) => {
+  if (local) {
+    app.get('/api/v1/admin/backup-settings', { preHandler: requireAdmin }, async () => backupSettingsResultSchema.parse(await local.backups.settingsOverview()))
+    app.patch('/api/v1/admin/backup-settings', { preHandler: requireAdminMutation }, async (request) => {
+      const input = parse(backupSettingsSchema, request.body)
+      return backupSettingsResultSchema.parse(await local.backups.updateSettings(input))
+    })
+  }
+  app.get('/api/v1/machine/history', { preHandler: local ? requireAuth : requireAdmin }, async (request) => {
     const query = parse(historyQuerySchema, request.query)
     return machineHistorySchema.parse(history.getHistory(query.from, query.to, query.limit))
   })
-  app.get('/api/v1/machine/calendar', { preHandler: requireAuth }, async (request) => {
+  app.get('/api/v1/machine/calendar', { preHandler: local ? requireAuth : requireAdmin }, async (request) => {
     const query = parse(calendarQuerySchema, request.query)
     return machineCalendarSchema.parse(history.getCalendar(query.year, query.month))
   })
-  app.get('/api/v1/machine/day/:date', { preHandler: requireAuth }, async (request) => {
+  app.get('/api/v1/machine/day/:date', { preHandler: local ? requireAuth : requireAdmin }, async (request) => {
     const params = parse(dateParamSchema, request.params)
     validateCalendarDate(params.date)
     return machineDaySchema.parse(history.getDay(params.date))
   })
-  app.get('/api/v1/admin/server-history/calendar', { preHandler: requireAuth }, async (request, reply) => {
+  app.get('/api/v1/admin/server-history/calendar', { preHandler: local ? requireAuth : requireAdmin }, async (request, reply) => {
     const query = parse(serverHistoryCalendarQuerySchema, request.query)
     const principal = request.principal!
-    const serverIds = localIds(principal,'statistics.view')
+    const serverIds = local ? localIds(principal,'statistics.view') : undefined
     if (!serverHistory.scopeAvailable(query.scope, serverIds)) return reply.code(404).send({ error: { code: 'SERVER_NOT_FOUND', message: 'This server does not have an available local history.' } })
-    return serverHistoryCalendarResultSchema.parse({ calendar: serverHistory.getCalendar(query.scope, query.year, query.month, serverIds, serverAccess.serverIds(principal, 'viewPlayers')) })
+    return serverHistoryCalendarResultSchema.parse({ calendar: serverHistory.getCalendar(query.scope, query.year, query.month, serverIds, local ? serverAccess.serverIds(principal, 'viewPlayers') : undefined) })
   })
-  app.get('/api/v1/admin/server-history/day', { preHandler: requireAuth }, async (request, reply) => {
+  app.get('/api/v1/admin/server-history/day', { preHandler: local ? requireAuth : requireAdmin }, async (request, reply) => {
     const query = parse(serverHistoryDayQuerySchema, request.query)
     const principal = request.principal!
-    const serverIds = localIds(principal,'statistics.view')
+    const serverIds = local ? localIds(principal,'statistics.view') : undefined
     if (!serverHistory.scopeAvailable(query.scope, serverIds)) return reply.code(404).send({ error: { code: 'SERVER_NOT_FOUND', message: 'This server does not have an available local history.' } })
-    const day = serverHistory.getDay(query.scope, query.date, serverIds, serverAccess.serverIds(principal, 'viewPlayers'))
+    const day = serverHistory.getDay(query.scope, query.date, serverIds, local ? serverAccess.serverIds(principal, 'viewPlayers') : undefined)
     if (principal.role !== 'administrator') day.events = day.events.map((event) => ({ ...event, rawMessage: null }))
     return serverHistoryDayResultSchema.parse({ day })
   })

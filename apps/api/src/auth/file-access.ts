@@ -12,7 +12,7 @@ import { classifyFilePath, decideFileOperation, portableFileName, type FileActor
 import { parseJavaProperties } from '../servers/java-properties.js'
 
 const reservedEnginePath = /^(?:bukkit\.yml|spigot\.yml|paper\.yml|commands\.yml|permissions\.yml|config\/paper-(?:global|world-defaults)\.yml)$/i
-const reservedDirectory = new Set(['mods', 'plugins', 'backup', 'backups', 'worlds', 'cache', 'bundler', 'configurations', 'defaultconfigs'])
+const reservedDirectory = new Set(['easyauth', 'mods', 'plugins', 'backup', 'backups', 'worlds', 'cache', 'bundler', 'configurations', 'defaultconfigs'])
 const privateArchive = /(?:^|[. _-])(?:backup|db|sqlite3?|bak|old|sql|tar|gz|zip|7z)(?:$|[. _-])/
 
 const operations = fileAccessOperationSchema.options

@@ -439,9 +439,9 @@ export async function getServerHistoryDay(scope: ServerHistoryScope, date: strin
   return (await request('/api/v1/admin/server-history/day?' + query, serverHistoryDayResultSchema, { signal })).day
 }
 
-export async function getServerFiles(serverId: ManagedFilesTarget, path = '', signal?: AbortSignal): Promise<ServerFileList> {
+export async function getServerFiles(serverId: ManagedFilesTarget, path = '', signal?: AbortSignal, rootHints = false): Promise<ServerFileList> {
   const query = new URLSearchParams({ path })
-  return request(`${managedFilesBase(serverId)}/files?${query}`, serverFileListSchema, { signal })
+  return request(`${managedFilesBase(serverId)}/files?${query}`, serverFileListSchema, { signal, ...(rootHints && typeof serverId!=='string' && {headers:{accept:'application/json; profile=mms-node-file-inventory-v2'}}) })
 }
 
 export async function readServerFile(serverId: ManagedFilesTarget, path: string): Promise<ServerFileRead> {
@@ -580,7 +580,45 @@ export function downloadServerFile(serverId: ManagedFilesTarget, path: string): 
 
 type SavePicker = Window & { showSaveFilePicker?: (options: { suggestedName: string }) => Promise<PickedFile> }
 
-export function downloadManagedFile(target: ManagedFilesTarget, path: string, onProgress: TransferProgress) {
+const SMALL_VERIFIED_DOWNLOAD = 8 * 1024 * 1024
+export type PreparedNodeFile = { name: string; blob: Blob }
+
+// Small files (notably plain-text crash reports) need no user-visible destination
+// until the entire source is verified. For large files keep the bounded stream or
+// native browser path: never accumulate an arbitrary server file in tab memory.
+export async function savePreparedNodeFile(prepared: PreparedNodeFile, signal: AbortSignal): Promise<'saved'|'browser'> {
+  signal.throwIfAborted()
+  const picker = (window as SavePicker).showSaveFilePicker
+  if (picker) {
+    const handle = await picker.call(window, { suggestedName: prepared.name })
+    signal.throwIfAborted()
+    const writable = await handle.createWritable()
+    await prepared.blob.stream().pipeTo(writable, {signal})
+    return 'saved'
+  }
+  const url = URL.createObjectURL(prepared.blob)
+  try {
+    const link = document.createElement('a')
+    link.href = url; link.download = prepared.name
+    document.body.append(link); link.click(); link.remove()
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 60_000) }
+  return 'browser'
+}
+
+export function downloadManagedFile(target: ManagedFilesTarget, path: string, onProgress: TransferProgress, listedBytes?: number | null) {
+  if (typeof target !== 'string' && typeof listedBytes === 'number' && Number.isSafeInteger(listedBytes) && listedBytes >= 0 && listedBytes <= SMALL_VERIFIED_DOWNLOAD) {
+    const controller = new AbortController()
+    const promise = import('./remote-file-transfer').then(async ({downloadVerifiedRemote}) => {
+      const parts: ArrayBuffer[] = []
+      const picked = { createWritable: async () => new WritableStream<Uint8Array>({
+        write(bytes) { parts.push(Uint8Array.from(bytes).buffer) },
+        abort() { parts.length = 0 },
+      }) }
+      await downloadVerifiedRemote(managedFilesBase(target)+'/files/download?'+new URLSearchParams({path}), controller.signal, onProgress, picked, {maxBytes: SMALL_VERIFIED_DOWNLOAD})
+      return { name: path.split('/').at(-1) || 'download', blob: new Blob(parts) } satisfies PreparedNodeFile
+    })
+    return {native:false as const,promise,cancel:()=>controller.abort()}
+  }
   const selection = typeof target !== 'string' ? (window as SavePicker).showSaveFilePicker : undefined
   if (!selection) return { native: true as const, promise: downloadServerFile(target, path), cancel: () => undefined }
   const controller = new AbortController()

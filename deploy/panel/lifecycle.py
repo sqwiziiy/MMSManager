@@ -1,17 +1,22 @@
 """Filesystem/service lifecycle. Never run candidate code, SQLite, or a package manager as root."""
 import contextlib
+import hashlib
 import json
 import os
 import shutil
 import stat
+import subprocess as sp
 import tempfile
 import uuid
 from pathlib import Path
 
 import artifact as a
-from host import NAME, PYTHON, UNIT, configuration, environment, free_port
+from host import LEGACY_IMPORT_ENV, NAME, PYTHON, UNIT, configuration, environment, free_port
 
 UNIT_BYTES = (a.HERE / UNIT).read_bytes()
+# Exact alpha.3 managed unit. Existing installs retain their verified unit/settings,
+# not arbitrary custom drop-ins. The new archive pins the role at its entry point.
+ALPHA3_UNIT_SHA256 = "92830b1ebcbed4ee1b01b923ca74782be13e7cbc46a7dc11aa83c3ae879d8af0"
 STATE_HELPER = (a.HERE / "state_copy.py").read_text()
 
 
@@ -69,7 +74,9 @@ def check_layout(host, m, active):
         return
     a.require(host.account() == tuple(m["identity"]), "service identity changed")
     owned_state(host, m["identity"])
-    a.require(a.trusted(host.cfg / "panel.env", 8192) == environment(m["config"]), "managed environment differs; refusing overwrite")
+    env = environment(m["config"])
+    old_env = env + LEGACY_IMPORT_ENV
+    a.require(a.trusted(host.cfg / "panel.env", 8192) in (env, old_env), "managed environment differs; refusing overwrite")
     if exists(host.opt):
         host.secure_dir(host.opt); host.secure_dir(host.opt / "releases")
         a.require({p.name for p in host.opt.iterdir()} <= {"releases", "current"} and
@@ -78,7 +85,8 @@ def check_layout(host, m, active):
         a.require(not m["releases"], "installed release directory is missing")
     cur = current(host, m)
     if cur is not None:
-        a.require(active != "absent" and a.trusted(host.unit, 8192) == UNIT_BYTES, "missing or locally modified panel unit; inspect manually")
+        a.require(active != "absent" and (unit := a.trusted(host.unit, 8192)) and
+                  (unit == UNIT_BYTES or hashlib.sha256(unit).hexdigest() == ALPHA3_UNIT_SHA256), "missing or locally modified panel unit; inspect manually")
     else:
         a.require(active == "absent" and not exists(host.unit) and not m["releases"], "partial installation; manual inspection needed")
 
@@ -124,6 +132,25 @@ def state_check(host, identity, ledger, snapshot):
 def candidate_check(host, identity, target, cfg):
     host.service(a.probe_args(host.node, cfg["origin"]), identity, cwd=target / "apps/api", capture_output=True)
 
+def guard_controller_state(host, identity, target):
+    # Reuse the same ownership/disposition checks as the API before switching
+    # the release pointer. Stopped service + private data; never import a game,
+    # migrate a DB or open candidate code as root. The path is not a secret.
+    db_path = host.data / "mmsmanager.sqlite"
+    if not exists(db_path):
+        return
+    code = ("import Database from 'better-sqlite3';"
+            "import {assertPanelActivation} from './dist/deployment-preflight.js';"
+            "const db=new Database(process.argv[1],{readonly:true,fileMustExist:true});"
+            "try{db.pragma('trusted_schema=OFF');db.pragma('query_only=ON');assertPanelActivation(db,'controller')}finally{db.close()}")
+    try:
+        host.service([host.node, "--no-global-search-paths", "--input-type=module", "-e", code, str(db_path)],
+                     identity, cwd=target / "apps/api", capture_output=True)
+    except sp.CalledProcessError as e:
+        raise ValueError("state is not verified for controller activation; retain the old release. "
+                         "Check the offline node migration and local operation inventory; "
+                         "the installer will not detach servers or reset the database.") from e
+
 
 def perform(host, action, artifact=None, sha=None, port=None, origin=None):
     """Call under an operator lock for any mutation. `preflight` and `status` do not write."""
@@ -132,6 +159,10 @@ def perform(host, action, artifact=None, sha=None, port=None, origin=None):
     check_layout(host, m, active)
     cur = current(host, m)
     cfg = m["config"] if m else configuration(4174 if port is None else port, origin)
+    if action == "bootstrap-location":
+        a.require(cur, "no managed panel installation; consult the actual panel startup log for its setup path")
+        print(host.data / "bootstrap-token")  # location only; never open/log its contents
+        return
     if action == "status":
         print(f"service={active}; release={cur or 'not installed'}; origin={cfg['origin']}; maintenance={exists(host.cfg / 'maintenance')}")
         return
@@ -144,7 +175,7 @@ def perform(host, action, artifact=None, sha=None, port=None, origin=None):
         change = proposed()
         if active != "active" or change["port"] != cfg["port"]:
             free_port(change["port"])
-        print("Host, installation paths and service checked; no changes. Java is needed only for local Minecraft.")
+        print("Host, installation paths and service checked; no changes. No Java is needed on the controller.")
         return
     a.require(not exists(host.cfg / "maintenance"), "interrupted maintenance: inspect before retrying")
     if action in ("update", "reconfigure", "uninstall"):
@@ -160,7 +191,12 @@ def perform(host, action, artifact=None, sha=None, port=None, origin=None):
             candidate_check(host, identity, installed, c)
         with maintenance(host, identity):
             if action == "reconfigure":
-                a.atomic(host.cfg / "panel.env", environment(c), 0o600)
+                # Reconfiguring only port/origin must not change an alpha.3
+                # operator's existing import policy before a reviewed handoff.
+                config_path = host.cfg / "panel.env"
+                prior = a.trusted(config_path, 8192)
+                env = environment(c) + (LEGACY_IMPORT_ENV if prior.endswith(LEGACY_IMPORT_ENV) else b"")
+                a.atomic(config_path, env, 0o600)
                 m["config"] = c
             else:
                 release_dirs = [checked_release(host, m, digest) for digest in m["releases"]]
@@ -207,12 +243,16 @@ def perform(host, action, artifact=None, sha=None, port=None, origin=None):
         identity = tuple(m["identity"])
         Path(tmp).chmod(0o755)  # verified public application only, traversable for non-root preactivation
         candidate_check(host, identity, stage, cfg)
+        if exists(host.data / "mmsmanager.sqlite"):
+            state_check(host, identity, ledgers, snapshot=False)
+            guard_controller_state(host, identity, stage)
         with maintenance(host, identity):
             if cur:
                 checked_release(host, m, cur)
             # No code from the candidate reads production state as root. The helper uses a RO
             # connection and SQLite backup API incl. committed WAL, not a byte copy of a live DB.
             snapshot = state_check(host, identity, ledgers, snapshot=bool(m["last"]))
+            guard_controller_state(host, identity, stage)
             if not exists(host.opt):
                 host.opt.mkdir(mode=0o755); (host.opt/"releases").mkdir(mode=0o755)
             dest = host.opt / "releases" / sha

@@ -70,12 +70,13 @@ async function readPortConfiguration(directory: string): Promise<ServerPortConfi
     if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
       return { port: null, status: 'unreadable', errorCode: 'PORT_FILE_UNREADABLE' }
     }
-    handle = await open(join(directory, 'server.properties'), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    handle = await open(join(directory, 'server.properties'), constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
     const stat = await handle.stat()
     if (!stat.isFile() || stat.size > MAX_PROPERTIES_BYTES) return { port: null, status: 'unreadable', errorCode: 'PORT_FILE_UNREADABLE' }
-    const bytes = await handle.readFile()
-    if (bytes.byteLength > MAX_PROPERTIES_BYTES) return { port: null, status: 'unreadable', errorCode: 'PORT_FILE_UNREADABLE' }
-    return parseServerPort(bytes.toString('utf8'))
+    const bytes = Buffer.allocUnsafe(MAX_PROPERTIES_BYTES + 1)
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+    if (bytesRead > MAX_PROPERTIES_BYTES || bytesRead !== stat.size) return { port: null, status: 'unreadable', errorCode: 'PORT_FILE_UNREADABLE' }
+    return parseServerPort(bytes.toString('utf8', 0, bytesRead))
   } catch (error) {
     if (isNodeError(error) && error.code === 'ENOENT') {
       return { port: null, status: 'missing', errorCode: 'PORT_FILE_MISSING' }
@@ -172,6 +173,27 @@ export class ServerRegistry {
   async getPortConfiguration(serverId: string): Promise<ServerPortConfiguration> {
     await this.refreshPortConfigurations()
     return this.portCache.get(serverId) ?? { port: null, status: 'missing', errorCode: 'PORT_FILE_MISSING' }
+  }
+
+  /** Observe both the registered port and current configuration (including stopped
+   * games); do not trigger reconciliation, change the cache or write to SQLite. */
+  async inspectInstallPort(port: number): Promise<'registered'|'unavailable'|'clear'> {
+    if (this.db.select({id:localServers.id}).from(localServers)
+      .where(and(isNull(localServers.removedAt),eq(localServers.port,port))).get()) return 'registered'
+    const rows = this.db.select({directory:localServers.directory})
+      .from(localServers).where(isNull(localServers.removedAt)).limit(513).all()
+    if (rows.length > 512) return 'unavailable' // Agent inventory <=128; bound legacy installations too.
+    let unknown = false
+    for (const row of rows) {
+      const current = await readPortConfiguration(row.directory)
+      if (current.status === 'valid' && current.port === port) return 'registered'
+      // Minecraft may use its default if no property exists. A syntactically
+      // invalid configured port cannot be started by the manager and does not
+      // reserve every port on the node. Inaccessible files are not negative evidence.
+      if (current.status === 'missing' && port === 25565) return 'registered'
+      if (current.status === 'unreadable') unknown = true
+    }
+    return unknown ? 'unavailable' : 'clear'
   }
 
   async findPortConflict(serverId: string, port: number): Promise<{ id: string; name: string } | null> {

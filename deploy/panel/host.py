@@ -33,13 +33,15 @@ def configuration(port, origin):
     return {"port": port, "origin": origin}
 
 
+LEGACY_IMPORT_ENV = f"MMSMANAGER_IMPORT_ROOTS=/var/lib/{NAME}/servers:/var/lib/{NAME}/imports\n".encode()
+
+
 def environment(cfg):
     origin, port = cfg["origin"], cfg["port"]
     a.require(configuration(port, origin) == cfg, "invalid saved configuration")
     return (f"MMSMANAGER_SERVE_WEB=true\nMMSMANAGER_WEB_ORIGIN={origin}\n"
             f"MMSMANAGER_COOKIE_SECURE={'true' if origin.startswith('https:') else 'false'}\n"
-            f"MMSMANAGER_API_PORT={port}\nMMSMANAGER_DATA_DIR=/var/lib/{NAME}\n"
-            f"MMSMANAGER_IMPORT_ROOTS=/var/lib/{NAME}/servers:/var/lib/{NAME}/imports\n").encode()
+            f"MMSMANAGER_API_PORT={port}\nMMSMANAGER_DATA_DIR=/var/lib/{NAME}\n").encode()
 
 
 def free_port(port):

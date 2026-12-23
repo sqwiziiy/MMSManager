@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { currentLocale, translateText } from '../i18n/catalog'
 import type { MachineResourcePoint } from '@mmsmanager/shared'
-import { formatConfiguredDate } from '../lib/format'
+import { formatBytes, formatConfiguredDate } from '../lib/format'
 import { normalizeChartPoints, splitChartSegments } from '../lib/resource-points'
 
-type MetricKey = 'cpuPercent' | 'memoryPercent' | 'storagePercent'
+type MetricKey = 'cpuPercent' | 'memoryPercent' | 'storagePercent' | 'memoryUsedBytes'
 
 const dimensions = { width: 720, height: 216, inset: 14 }
 
@@ -17,6 +17,7 @@ export function LiveResourceChart({
   coveragePercent,
   rangeLabel,
   sampleLabel,
+  displayWindow,
 }: {
   points: MachineResourcePoint[]
   metric: MetricKey
@@ -26,13 +27,14 @@ export function LiveResourceChart({
   coveragePercent?: number
   rangeLabel?: string
   sampleLabel?: string
+  displayWindow?: { from: number; to: number }
 }) {
   const [hoveredAt, setHoveredAt] = useState<number | null>(null)
   const ordered = normalizeChartPoints(points, metric)
   const valid = ordered.filter((entry): entry is typeof entry & { value: number } => entry.value !== null)
   const first = valid[0]?.point.observedAt
   const last = valid.at(-1)?.point.observedAt
-  const span = first && last ? Math.max(0, Date.parse(last) - Date.parse(first)) : 0
+  const span = displayWindow ? displayWindow.to - displayWindow.from : first && last ? Math.max(0, Date.parse(last) - Date.parse(first)) : 0
 
   if (valid.length < 2) {
     return <div className="live-chart-empty" role="status">
@@ -42,15 +44,18 @@ export function LiveResourceChart({
     </div>
   }
 
-  const startMs = ordered[0]?.timestamp ?? Date.parse(first!)
-  const endMs = ordered.at(-1)?.timestamp ?? Date.parse(last!)
+  const startMs = displayWindow?.from ?? ordered[0]?.timestamp ?? Date.parse(first!)
+  const endMs = displayWindow?.to ?? ordered.at(-1)?.timestamp ?? Date.parse(last!)
   const plotSpan = Math.max(1000, endMs - startMs)
   const { width, height, inset } = dimensions
   const plotHeight = height - inset * 2
   const plotWidth = width - inset * 2
+  const bytes = metric === 'memoryUsedBytes'
+  const scale = bytes ? valid.reduce((max, entry) => Math.max(max, entry.value), 1) : 100
+  const pretty = (value: number) => bytes ? formatBytes(value) : Math.round(value) + '%'
   const coordinateFor = (entry: typeof valid[number]) => ({
     x: inset + ((entry.timestamp - startMs) / plotSpan) * plotWidth,
-    y: height - inset - (entry.value / 100) * plotHeight,
+    y: height - inset - (entry.value / scale) * plotHeight,
     at: entry.timestamp,
     value: entry.value,
     label: entry.point.observedAt,
@@ -63,16 +68,16 @@ export function LiveResourceChart({
   )
   const latest = coords.at(-1)!
   const hovered = hoveredAt === null ? null : coordinatesByTimestamp.get(hoveredAt) ?? null
-  const sameDate = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(first!))
-    === new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(last!))
+  const sameDate = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(displayWindow?.from ?? first!))
+    === new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(displayWindow?.to ?? last!))
   const axisOptions: Intl.DateTimeFormatOptions = sameDate
     ? { hour: '2-digit', minute: '2-digit', second: span < 60 * 60 * 1000 ? '2-digit' : undefined }
     : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-  const observedFrom = new Intl.DateTimeFormat(currentLocale(), { timeZone, ...axisOptions }).format(new Date(first!))
-  const observedTo = new Intl.DateTimeFormat(currentLocale(), { timeZone, ...axisOptions }).format(new Date(last!))
+  const observedFrom = new Intl.DateTimeFormat(currentLocale(), { timeZone, ...axisOptions }).format(new Date(displayWindow?.from ?? first!))
+  const observedTo = new Intl.DateTimeFormat(currentLocale(), { timeZone, ...axisOptions }).format(new Date(displayWindow?.to ?? last!))
   const localizedLabel = translateText(label, currentLocale())
-  const pointDescription = (at: number, value: number) => `${new Intl.DateTimeFormat(currentLocale(), { timeZone, dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(at))}: ${localizedLabel} ${value.toFixed(1)}%`
-  const chartAriaLabel = translateText(`${label} from ${observedFrom} to ${observedTo}, latest ${Math.round(latest.value)} percent`, currentLocale())
+  const pointDescription = (at: number, value: number) => `${new Intl.DateTimeFormat(currentLocale(), { timeZone, dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(at))}: ${localizedLabel} ${bytes ? formatBytes(value) : value.toFixed(1)+'%'}`
+  const chartAriaLabel = bytes ? `${localizedLabel}: ${observedFrom} – ${observedTo}, ${pretty(latest.value)}` : translateText(`${label} from ${observedFrom} to ${observedTo}, latest ${Math.round(latest.value)} percent`, currentLocale())
   const localizedRange = rangeLabel ? translateText(rangeLabel, currentLocale()) : translateText('Recent history', currentLocale())
   const coverageLabel = coveragePercent !== undefined && coveragePercent < 99
     ? currentLocale() === 'ru' ? ` · охват ${Math.round(coveragePercent)}%` : ` · ${Math.round(coveragePercent)}% coverage`
@@ -80,12 +85,12 @@ export function LiveResourceChart({
 
   return <div className="live-chart-wrap">
     <div className="timeline-summary">
-      <strong>{Math.round(latest.value)}<span>%</span></strong>
+      <strong>{bytes ? pretty(latest.value) : <>{Math.round(latest.value)}<span>%</span></>}</strong>
       <span className="live-chart-source">{sampleLabel ?? 'Latest sample'}</span>
       <span className="timeline-range">{localizedRange}{coverageLabel}</span>
     </div>
-    <div className="timeline-chart live-timeline-chart">
-      <div className="timeline-axis"><span>100%</span><span>50%</span><span>0%</span></div>
+    <div className={'timeline-chart live-timeline-chart' + (bytes ? ' node-byte-chart' : '')}>
+      <div className="timeline-axis"><span>{pretty(scale)}</span><span>{pretty(scale/2)}</span><span>{pretty(0)}</span></div>
       <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={chartAriaLabel}
         onPointerMove={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect()

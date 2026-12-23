@@ -11,6 +11,7 @@ Set environment values for the **panel service**, not in a public WebUI director
 | `MMSMANAGER_SERVE_WEB` | Set to `true` for the API to serve the compiled WebUI. See [single-process startup](installation.md#build-and-run-locally). |
 | `MMSMANAGER_WEB_ORIGIN` | Exact browser origin, without credentials, path or trailing slash. Non-loopback origins require HTTPS. |
 | `MMSMANAGER_COOKIE_SECURE` | Set to `true` behind HTTPS. HTTPS origins require Secure cookies regardless; do not turn off protections to work around a proxy issue. |
+| `MMSMANAGER_PANEL_MODE` | `controller` (default): control plane only; enroll a game node, even on the same machine. `legacy-local` is a temporary opt-in for existing local installs run from source, never accepted by the new controller-only artifact. See the [migration guide](node-migration.ru.md). |
 | `MMSMANAGER_TIME_ZONE` | IANA display timezone; defaults to the system timezone or UTC. Use a named zone such as `Europe/Paris` rather than a fixed offset when DST matters. |
 
 **Settings → Monitoring** controls sampling frequency. Do not confuse in-memory live readings with persisted historical aggregates. Changes to a user's language or appearance are personal preferences, not settings for sampling every server.

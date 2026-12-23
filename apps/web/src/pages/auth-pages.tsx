@@ -5,6 +5,7 @@ import { ApiRequestError } from '../api/auth'
 import { Button, Field } from '../components/ui'
 import { useAuth } from '../state/use-auth'
 import type { AuthMe } from '@mmsmanager/shared'
+import { useRemoteText } from '../lib/use-remote-servers'
 import { LanguagePicker } from '../i18n/locale'
 
 function intendedPath(state: unknown): string | null {
@@ -23,6 +24,7 @@ function AuthBrand() {
 }
 
 export function SetupPage() {
+  const t = useRemoteText()
   const auth = useAuth()
   const location = useLocation()
   const navigate = useNavigate()
@@ -64,7 +66,7 @@ export function SetupPage() {
         <p className="auth-eyebrow">Local administrator setup</p>
         <h1 id="setup-title">Create your administrator</h1>
         <p className="auth-description">This is the first account for the local MMSManager workspace. Setup closes after the account is created.</p>
-        <div className="auth-instructions"><KeyRound size={16} /><div><strong>Get the one-time setup key on the host</strong><p>The API prints its owner-only file path in the local terminal. Default location:</p><code>cat ~/.local/state/mmsmanager/bootstrap-token</code><small>If you set <code>MMSMANAGER_DATA_DIR</code>, read <code>bootstrap-token</code> from that directory. The key is never sent to this page.</small></div></div>
+        <div className="auth-instructions"><KeyRound size={16} /><div><strong>Get the one-time setup key on the host</strong><div data-no-translate><p>{t('Read the path printed in the panel’s startup log on the machine running the control plane. For a packaged install, follow the operator guide for bootstrap-location.', 'На машине с панелью откройте журнал запуска API: в нём указан фактический путь к файлу ключа. Для пакетной установки используйте команду bootstrap-location из инструкции администратора.')}</p><small>{t('Neither the key nor the host path is sent to this page.', 'Ни ключ, ни путь на машине не передаются этой странице.')}</small></div></div></div>
         {error && <div className="auth-error" role="alert"><CircleAlert size={15} />{error}</div>}
         <form className="auth-form" onSubmit={(event) => void submit(event)}>
           <Field label="One-time setup key"><input aria-label="One-time setup key" name="bootstrap-token" type="password" autoComplete="off" required minLength={40} maxLength={80} value={token} onChange={(event) => setToken(event.target.value)} /></Field>

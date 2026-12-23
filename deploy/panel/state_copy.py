@@ -25,7 +25,8 @@ def protect(directory, ledgers, snapshot):
     private_path(directory, True)
     for name in ("servers", "imports"):
         p = directory / name
-        p.mkdir(mode=0o700, exist_ok=True)
+        if not os.path.lexists(p):
+            continue  # controller has no game or imports directory
         private_path(p, True)
         check(os.access(p, os.R_OK | os.W_OK | os.X_OK), "service cannot access managed games/import root")
     path = directory / "mmsmanager.sqlite"

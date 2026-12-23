@@ -155,6 +155,11 @@ export class NodeStore {
   }
   removeRevoked(id: string, actor: string) {
     this.db.transaction((tx) => {
+      // Revocation already cleared credentials and live access. Preserve the node identity
+      // referenced by a verified Local handoff; deleting it would invalidate the archive on reboot.
+      if (tx.get(sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_first_local_handoff_v1'`)
+        && tx.get(sql`SELECT 1 FROM node_first_local_handoff_v1 WHERE destination_node=${id} LIMIT 1`))
+        throw new NodeError(409, 'NODE_ARCHIVE_REFERENCE')
       if (
         !tx
           .delete(nodes)

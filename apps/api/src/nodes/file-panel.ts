@@ -1,3 +1,4 @@
+import {fileInventoryProfile,projectFileList} from './file-inventory-profile.js'
 import type { OperationId } from '@mmsmanager/shared'
 import type { RemoteAccess } from './access.js'
 import {normalizeRulePath} from '../auth/file-access.js'
@@ -8,11 +9,11 @@ import {setTimeout as delay} from 'node:timers/promises'
 import { WebSocketServer, WebSocket } from 'ws'
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import { eq,sql } from 'drizzle-orm'
-import { z,memberTextPath,transferStart } from '@mmsmanager/shared/file-link'
+import { portPreflightInput, portPreflightResult, z,memberTextPath,transferStart } from '@mmsmanager/shared/file-link'
 import { CHUNK_BYTES, FILE_FRAME, workspaceLists, workspaceLogQuery, fileProof, transferDigest, type FileMethod } from '@mmsmanager/shared/file-link'
 import {
   serverConsoleResponseSchema,serverConsoleSessionsResponseSchema,serverPlayerListResultSchema,
-  serverFileListSchema,
+  serverFileListSchema,serverFilePathQuerySchema,
   serverFileReadSchema,
   serverFileTrashSchema,
   serverJarUploadPreviewSchema,
@@ -77,7 +78,7 @@ export function registerFileChannel(
   owns=managed,
 ) {
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: FILE_FRAME })
-  const channels = new Map<string, { socket: WebSocket; session: string; worlds:boolean; delegatedLaunch:boolean; lifecycle:boolean; config:boolean; workspace:boolean }>(),
+  const channels = new Map<string, { socket: WebSocket; session: string; portPreflight:boolean; inventoryV2:boolean; rootHints:boolean; worlds:boolean; delegatedLaunch:boolean; lifecycle:boolean; config:boolean; workspace:boolean }>(),
     nonces = new Map<string, number>()
   const pending = new Map<string, { ws: WebSocket; done: (v: unknown) => void; fail: (e: Error) => void }>()
   function connected(node: string) {
@@ -126,7 +127,7 @@ export function registerFileChannel(
       nonces.set(nonce, Date.now())
       sockets.handleUpgrade(req, socket, head, (ws) => {
         channels.get(node)?.socket.terminate()
-        channels.set(node, { socket: ws, session: sid, delegatedLaunch:req.headers['x-mms-delegated-launch']==='1', lifecycle:req.headers['x-mms-lifecycle']==='1', config:req.headers['x-mms-configuration']==='1', worlds:req.headers['x-mms-worlds']==='1',workspace:req.headers['x-mms-workspace']==='1' })
+        channels.set(node, { socket: ws, session: sid, portPreflight:req.headers['x-mms-port-preflight']==='1', inventoryV2:req.headers['x-mms-file-inventory']==='2', rootHints:req.headers['x-mms-file-root-hints']==='1', delegatedLaunch:req.headers['x-mms-delegated-launch']==='1', lifecycle:req.headers['x-mms-lifecycle']==='1', config:req.headers['x-mms-configuration']==='1', worlds:req.headers['x-mms-worlds']==='1',workspace:req.headers['x-mms-workspace']==='1' })
         ws.on('error', () => ws.terminate())
         ws.on('message', (buf, binary) => {
           try {
@@ -171,6 +172,7 @@ export function registerFileChannel(
       c.ws.bufferedAmount > FILE_FRAME
     )
       throw new NodeError(429, 'TRANSFER_BUSY')
+    const timeoutMs = method === 'portPreflight' ? 6000 : 100000
     const id = randomUUID(),
       scope = createHash('sha256')
         .update(c.s.key + '\0' + actor)
@@ -183,11 +185,11 @@ export function registerFileChannel(
       actor: scope,
       method,
       input,
-      deadline: Date.now() + 100000,
+      deadline: Date.now() + timeoutMs,
     })
     if (Buffer.byteLength(msg) > FILE_FRAME) throw new NodeError(413, 'FILE_FRAME_LIMIT')
     return new Promise((ok, fail) => {
-      const t = setTimeout(() => p.fail(new NodeError(503, 'FILE_OPERATION_UNCONFIRMED')), 100000)
+      const t = setTimeout(() => p.fail(new NodeError(503, 'FILE_OPERATION_UNCONFIRMED')), timeoutMs)
       const p = {
         ws: c.ws,
         done: (v: unknown) => {
@@ -315,6 +317,12 @@ export function registerFileChannel(
             : method === 'GET'
               ? req.query
               : (req.body ?? {})
+        // A browser query can never supply an internal wire capability. The extra response
+        // is returned only to an opted-in Admin UI and matching Agent/Supervisor generation.
+        const listQuery = op === 'list' ? serverFilePathQuerySchema.parse(req.query) : null
+        const profile = listQuery ? fileInventoryProfile(listQuery.path,member,req.headers.accept,channels.get(node)) : 'ordinary'
+        if(profile!=='ordinary')authorize(req,node,server,'admin')
+        const wireInput = listQuery ? (profile==='v2' ? {...listQuery,inventoryVersion:2} : profile==='v1' ? {path:'',rootHints:true} : listQuery) : input
         const auditable = method !== 'GET' && op !== 'chunk'
         const operationId = randomUUID()
         const audit = (
@@ -335,7 +343,7 @@ export function registerFileChannel(
         audit('requested', 'success')
         let value: unknown
         try {
-          value = await call(node, server, actor, member&&!extended&&op==='write'?'memberText':op, input)
+          value = await call(node, server, actor, member&&!extended&&op==='write'?'memberText':op, wireInput)
         } catch (error) {
           audit(
             error instanceof NodeError && error.code === 'FILE_OPERATION_UNCONFIRMED' ? 'unconfirmed' : 'rejected',
@@ -344,6 +352,8 @@ export function registerFileChannel(
           throw error
         }
         authorize(req,node,server,cap)
+        if(profile!=='ordinary')authorize(req,node,server,'admin')
+        if(op==='list')value=projectFileList(value,profile)
         if(member&&extended)authorize(req,node,server,'files.fullScope')
         if(member&&ticketOps.includes(op))checkTicket()
         if(member)authorize(req,node,server,'server.view')
@@ -359,7 +369,7 @@ export function registerFileChannel(
         if(member&&(op==='list'||op==='create'||op==='move'||op==='rename'||op==='finish'&&cap==='files.upload'||op==='delete')){
           const raw=op==='delete'?(value as {inventory:unknown}).inventory:value,list=serverFileListSchema.parse(raw)
           const edit=has('files.edit')
-          const inventory={...list,trashCount:0,canCreate:has('files.create'),canUpload:has('files.upload'),entries:list.entries.filter(e=>extended||isShared(e.path)).map(e=>({...e,canEdit:e.canEdit&&edit&&(extended||memberTextPath.safeParse(e.path).success),canTrash:e.canTrash&&has('files.delete'),canRename:e.canRename&&has('files.rename')}))}
+          const inventory={...list,inventoryVersion:undefined,protectedRoots:undefined,trashCount:0,canCreate:has('files.create'),canUpload:has('files.upload'),entries:list.entries.filter(e=>!e.nodeView&&(extended||isShared(e.path))).map(e=>({...e,canEdit:e.canEdit&&edit&&(extended||memberTextPath.safeParse(e.path).success),canTrash:e.canTrash&&has('files.delete'),canRename:e.canRename&&has('files.rename')}))}
           value=op==='delete'?{...(value as object),inventory}:inventory
         }
         if(member&&op==='read'){
@@ -478,24 +488,83 @@ export function registerFileChannel(
     reply.raw.once('close',()=>stream.destroy())
     return reply.header('Cache-Control','private, no-store').header('X-Content-Type-Options','nosniff').header('Content-Disposition','attachment; filename="minecraft-session-'+sessionId+'.jsonl"').type('application/x-ndjson').send(stream)
   })
+  const portPreflightOnline=(id:string)=>!!connected(id)&&channels.get(id)?.portPreflight===true
+  app.post('/api/v1/admin/nodes/:nodeId/port-preflight', {preHandler:mutate, bodyLimit:256, config:{rateLimit:{max:30,timeWindow:'1 minute'}}}, async(req,reply)=>{
+    reply.header('Cache-Control','private, no-store')
+    const node=uuid((req.params as {nodeId:string}).nodeId), input=portPreflightInput.safeParse(req.body)
+    if (!input.success) throw new NodeError(400,'INVALID_GAME_PORT')
+    const channel = connected(node)
+    if (!channel) throw new NodeError(503,'REMOTE_FILES_OFFLINE')
+    if (!portPreflightOnline(node)) throw new NodeError(409,'NODE_PORT_CHECK_UNSUPPORTED')
+    // Node-scoped request: it must work before the first game is registered and
+    // must not take a caller-supplied host, another node or an arbitrary server ID.
+    const response=portPreflightResult.safeParse(await dispatch(node,node,req.principal!.userId,'portPreflight',input.data))
+    await admin(req,reply); if (reply.sent) return reply
+    if (connected(node)?.ws !== channel.ws || !response.success || response.data.port !== input.data.port) throw new NodeError(503,'NODE_PORT_CHECK_UNCONFIRMED')
+    return response.data
+  })
   const dataOnline=(id:string)=>!!connected(id)&&channels.get(id)?.worlds===true
   const configOnline=(id:string)=>dataOnline(id)&&channels.get(id)?.config===true
   const lifecycleOnline=(id:string)=>dataOnline(id)&&channels.get(id)?.lifecycle===true
   const delegatedLaunchOnline=(id:string)=>configOnline(id)&&channels.get(id)?.delegatedLaunch===true
   registerDataRoutes(app,db,prefix,admin,mutate,call,dataOnline,configOnline,scoped,lifecycleOnline,delegatedLaunchOnline)
-  for(const archive of [false,true])app.get(prefix + (archive?'/backups/:backupId/download':'/files/download'), { preHandler: scoped?.auth??admin }, async (req, reply) => {
+  const waitingForSnapshot = new Map<string, number>()
+  let waitingDownloads=0
+  // Downloads must not share an admission bucket with dashboard/telemetry polling.
+  // Keep a coarse pre-authentication peer limit, then a smaller limit shared by both
+  // download routes per authenticated account. Forwarded headers are not identities.
+  const userDownloads = app.createRateLimit({
+    max: 30, timeWindow: '1 minute', keyGenerator: req => req.principal!.userId,
+  })
+  const admitDownload: Guard = async (req, reply) => {
+    const budget = await userDownloads(req)
+    if (!budget.isAllowed && budget.isExceeded) {
+      reply.header('retry-after', String(Math.max(1, budget.ttlInSeconds)))
+      throw new NodeError(429, 'DOWNLOAD_RATE_LIMITED')
+    }
+  }
+  for(const archive of [false,true])app.get(prefix + (archive?'/backups/:backupId/download':'/files/download'), {
+    config: { rateLimit: { max: 240, timeWindow: '1 minute' } },
+    preHandler: [scoped?.auth??admin, admitDownload],
+  }, async (req, reply) => {
     const p = req.params as { nodeId: string; serverId: string },
       node = uuid(p.nodeId),
       server = uuid(p.serverId),
       user = req.principal!.userId
-    const cap=archive?'backups.download':'files.download';const checkDownload=()=>{authorize(req,node,server,cap);if(!archive&&req.principal!.role!=='administrator'&&!isShared((req.query as {path?:string}).path))authorize(req,node,server,'files.fullScope')};checkDownload()
+    const cap=archive?'backups.download':'files.download';const checkDownload=()=>{authorize(req,node,server,cap);if(!archive&&!isShared((req.query as {path?:string}).path))authorize(req,node,server,'files.fullScope')};checkDownload()
     if(!archive&&req.principal!.role!=='administrator'&&!scoped!.access.operations(req,node,server).includes('files.fullScope'))sharedPath((req.query as {path?:unknown}).path)
     const backupId=archive?uuid((req.params as {backupId:string}).backupId):undefined
     if(archive && !dataOnline(node))throw new NodeError(503,'REMOTE_DATA_OFFLINE')
     const path = archive?'mmsmanager-'+server+'-'+backupId+'.mmsbackup':(req.query as { path?: string }).path
     if (typeof path !== 'string' || !path || path.length > 2048) throw new NodeError(400, 'INVALID_PATH')
     const getSnapshot=async()=>{
-      if(!archive)return snapshot.parse(await call(node,server,user,'download',{path}))
+      if(!archive) {
+        const key=node+':'+server, pauses=[150,350,750], cancellation=new AbortController()
+        const stop=()=>cancellation.abort()
+        reply.raw.once('close',stop)
+        let queued=false
+        try {
+          for(let attempt=0;;attempt++){
+            if(reply.raw.destroyed || cancellation.signal.aborted)throw new NodeError(409,'TRANSFER_CANCELLED')
+            checkDownload()
+            try { return snapshot.parse(await call(node,server,user,'download',{path})) }
+            catch(error) {
+              // This exact refusal precedes snapshot admission. Do not retry unknown outcomes,
+              // lost acknowledgements, quotas, archive creation or any file mutation.
+              if(!(error instanceof NodeError) || error.code!=='SERVER_FILE_BUSY')throw error
+              const wait=pauses[attempt]
+              if(wait===undefined || !queued && (waitingDownloads>=16 || (waitingForSnapshot.get(key)??0)>=2)){
+                reply.header('retry-after','1');throw error
+              }
+              if(!queued){queued=true;waitingDownloads++;waitingForSnapshot.set(key,(waitingForSnapshot.get(key)??0)+1)}
+              await delay(wait,undefined,{signal:cancellation.signal})
+            }
+          }
+        }finally{
+          reply.raw.off('close',stop)
+          if(queued){waitingDownloads--;const count=(waitingForSnapshot.get(key)??1)-1;if(count)waitingForSnapshot.set(key,count);else waitingForSnapshot.delete(key)}
+        }
+      }
       const {ticket}=z.object({ticket:z.uuid()}).strict().parse(await call(node,server,user,'backupDownload',{id:backupId}))
       const cacheSchema=snapshot.extend({size:z.number().int().min(0).max(256*1024**3)})
       const ready=z.discriminatedUnion('ready',[z.object({ready:z.literal(false)}).strict(),z.object({ready:z.literal(true),snapshot:cacheSchema}).strict()])
@@ -525,6 +594,8 @@ export function registerFileChannel(
       }
       attempt()
     }
+    if(reply.raw.destroyed){release();return}
+    try{checkDownload()}catch(error){release();throw error}
     let start = 0
     if (req.headers.range) {
       const m = /^bytes=(\d+)-$/.exec(req.headers.range)
@@ -594,5 +665,5 @@ export function registerFileChannel(
     })
     return reply.send(stream)
   })
-  return {...port,dataOnline,workspaceOnline,configOnline,lifecycleOnline,delegatedLaunchOnline}
+  return {...port,portPreflightOnline,dataOnline,workspaceOnline,configOnline,lifecycleOnline,delegatedLaunchOnline}
 }

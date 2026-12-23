@@ -140,6 +140,7 @@ export function LocalServerDetail({ server }: { server: LocalServerSummary }) {
   const nativeLoader = server.software === 'forge' || server.software === 'neoforge'
   const startBlockReason = !hasPermission('startServer') ? 'Start permission has not been granted.'
     : runtime?.maintenancePending ? 'Start is blocked by server maintenance or required recovery.'
+      : server.portStatus!=='valid' ? serverPortIssueText(server.portErrorCode) ?? 'The configured game port is unavailable'
       : server.eula !== 'accepted' ? 'EULA acceptance is required'
       : !server.javaMajor ? 'A verified Java runtime is required to start this server.'
         : !nativeLoader && !server.jarName ? 'The registered server JAR is missing.'

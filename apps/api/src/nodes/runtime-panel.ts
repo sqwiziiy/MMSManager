@@ -56,7 +56,20 @@ export function registerRemoteRuntime(
   const sessions = new Map<string, Session>()
   const telemetry = new TelemetryStore(db)
   telemetry.restart()
-  telemetry.register(app, admin, (id) => !!available(id), timeZone,scoped?{gate:scoped.auth,permits:(req,node,server)=>scoped.access.permissions(req,node,server).viewStatistics}:undefined)
+  // Fleet polling shares an authenticated account budget, not the general API or
+  // download budget. The separate pre-auth peer cap also covers invalid sessions.
+  const pollUser = app.createRateLimit({max: 240, timeWindow: '1 minute', keyGenerator: r=>r.principal!.userId})
+  const pollPeer = app.createRateLimit({max: 1800, timeWindow: '1 minute', keyGenerator: r=>r.ip})
+  const checkPollBudget = (limit: typeof pollPeer) => async (req: FastifyRequest, reply: FastifyReply) => {
+    const budget = await limit(req)
+    if (!budget.isAllowed && budget.isExceeded) {
+      reply.header('retry-after', String(Math.max(1,budget.ttlInSeconds)))
+      throw new NodeError(429, 'POLL_RATE_LIMITED')
+    }
+  }
+  const observation = {config:{rateLimit:false as const},onRequest:checkPollBudget(pollPeer),
+    preHandler:[scoped?.auth??admin,checkPollBudget(pollUser)]}
+  telemetry.register(app, admin, (id) => !!available(id), timeZone,scoped?{gate:scoped.auth,permits:(req,node,server)=>scoped.access.permissions(req,node,server).viewStatistics}:undefined,observation)
   // Optional protocol extension, explicitly negotiated both ways at the TLS upgrade.
   // Never send new frame types to legacy agents/panels with strict parsers.
   const diagnosticsWire=new WeakSet<WebSocket>(), capable = new WeakSet<WebSocket>(), workspaceWire=new WeakSet<WebSocket>(), knownWorkspace=new Map<string,boolean>()
@@ -400,7 +413,7 @@ export function registerRemoteRuntime(
     })
   })
   scoped?.access.register(app,prefix+'/:nodeId/servers/:serverId',admin,mutate)
-  app.get(prefix + '/runtime', { preHandler:scoped?.auth??admin }, async (req,reply) => {
+  app.get(prefix + '/runtime', observation, async (req,reply) => {
     reply.header('cache-control','private,no-store');const member=req.principal!.role!=='administrator'
     return ({
     nodes: nodes.ids().map((id) => {
@@ -411,6 +424,7 @@ export function registerRemoteRuntime(
         id,
         name: nodes.describe(id).name,
         online: !!s,
+        ...(!member ? {portPreflightOnline: !!s && files.portPreflightOnline(id)} : {}),
         configOnline,configSupported:knownConfig.has(id),workspaceSupported:knownWorkspace.get(id)===true,workspaceOnline:!!s&&workspaceWire.has(s.ws)&&files.workspaceOnline(id),lifecycleOnline:files.lifecycleOnline(id),filesOnline:files.online(id),worldsOnline:files.dataOnline(id),
         servers: current(id).flatMap(v=>{const permissions=scoped?.access.permissions(req,id,v.id);const retained=member&&v.generation==='lifecycle:retained'&&!!retainedPermit(db,id,v.id,req.principal!.userId);return member&&!permissions?.viewServer&&!retained?[]:[{...v,lifecycleState:v.generation==='lifecycle:retained'?'retained':v.generation==='lifecycle:ambiguous'?'ambiguous':'active',state:s?v.state:'unavailable',permissions,accessRevision:member?undefined:scoped?.access.revision(id,v.id)}]}),
       }

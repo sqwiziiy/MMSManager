@@ -15,10 +15,7 @@ import { fileProof } from '@mmsmanager/shared/file-link'
 import { AuthService } from '../auth/service.js'
 import { AvatarStore } from '../auth/avatar-store.js'
 import { openDatabase } from '../db/client.js'
-import { MachineCollector } from '../machine/collector.js'
 import { createApiApp } from '../routes.js'
-import { JavaRuntimeRegistry } from '../servers/java.js'
-import { ServerRegistry } from '../servers/registry.js'
 import { NodeStore } from './store.js'
 
 // Real loopback WSS, real panel routes/session/CSRF, SQLite and signature verification.
@@ -52,11 +49,8 @@ describe('authenticated remote operation delivery across connection loss', () =>
     const port=(tls.address() as AddressInfo).port
     origin='https://127.0.0.1:'+port
     const auth=new AuthService(db.native,dir), avatars=new AvatarStore(dir)
-    const servers=new ServerRegistry(db.db,dir,{MMSMANAGER_SERVER_ROOT:join(dir,'instances')})
-    await auth.prepare(); await avatars.prepare(); await servers.prepare()
-    const collector=new MachineCollector(db.db,{read:async()=>{throw Error('not sampled')}},'UTC')
-    app=await createApiApp({db:db.db,auth,avatars,servers,javaRuntimes:new JavaRuntimeRegistry(async()=>[]),
-      collector,timeZone:'UTC',webOrigin:origin,apiPort:port})
+    await auth.prepare(); await avatars.prepare()
+    app=await createApiApp({mode:'controller',db:db.db,auth,avatars,timeZone:'UTC',webOrigin:origin,apiPort:port})
     tls.on('upgrade',(req,sock,head)=>app.server.emit('upgrade',req,sock,head))
     const base={origin,host:'127.0.0.1:'+port}
     const password='local acceptance synthetic 7!987'
@@ -105,10 +99,10 @@ describe('authenticated remote operation delivery across connection loss', () =>
     await expect.poll(async()=>(await app.inject({url:root+'/runtime',headers})).json().nodes.find((n:{id:string})=>n.id===node)?.online,{timeout:4000}).toBe(true)
     return {ws,session}
   }
-  async function fileSocket(session:string) {
+  async function fileSocket(session:string,portPreflight=false) {
     const nonce=Date.now()+':'+randomUUID(), signature=sign(null,Buffer.from(fileProof(node,session,nonce)),identity.privateKey).toString('base64url')
     const ws=new WebSocket(origin.replace('https:','wss:')+'/api/v1/agent/files',{ca,headers:{
-      'x-mms-node':node,'x-mms-runtime':session,'x-mms-file-nonce':nonce,'x-mms-file-proof':signature,'x-mms-workspace':'1'}})
+      'x-mms-node':node,'x-mms-runtime':session,'x-mms-file-nonce':nonce,'x-mms-file-proof':signature,'x-mms-workspace':'1',...(portPreflight?{'x-mms-port-preflight':'1'}:{})}})
     sockets.push(ws);await once(ws,'open');return ws
   }
   async function submit(id?:string, inputGeneration=generation){
@@ -118,6 +112,36 @@ describe('authenticated remote operation delivery across connection loss', () =>
     return {id:key,res}
   }
   const get=(id:string)=>app.inject({url:root+'/'+node+'/commands/'+id,headers})
+  it('checks one numeric game port only on the selected authenticated capable node, never on the controller',async()=>{
+    const url=root+'/'+node+'/port-preflight'
+    const post=(payload:Record<string,unknown>, h=headers)=>app.inject({method:'POST',url,headers:h,payload})
+    for(const input of [{port:1023},{port:65536},{port:1.5},{port:'25565'},{port:25565,host:'localhost'}])
+      expect((await post(input)).statusCode).toBe(400)
+    expect((await post({port:25565})).statusCode).toBe(503)
+    expect((await post({port:25565},{...headers,cookie:''})).statusCode).toBe(401)
+    expect((await post({port:25565},{...headers,'x-mms-csrf':''})).statusCode).toBe(403)
+    const control=await connect()
+    await fileSocket(control.session)
+    expect((await post({port:25565})).json().error.code).toBe('NODE_PORT_CHECK_UNSUPPORTED')
+    const peer=await fileSocket(control.session,true)
+    let calls=0, revoke=false, mismatch=false
+    peer.on('message',raw=>{
+      const frame=JSON.parse(raw.toString())
+      expect(frame).toMatchObject({node,server:node,session:control.session,method:'portPreflight'})
+      calls++
+      if(revoke)db.native.prepare("UPDATE users SET role='member' WHERE username='tester'").run()
+      peer.send(JSON.stringify({id:frame.id,ok:true,value:{port:mismatch?1024:frame.input.port,available:false,reason:'registered'}}))
+    })
+    expect((await post({port:65535})).json()).toEqual({port:65535,available:false,reason:'registered'})
+    expect(calls).toBe(1)
+    mismatch=true
+    expect((await post({port:25565})).statusCode).toBe(503)
+    mismatch=false; revoke=true
+    expect((await post({port:25565})).statusCode).toBe(403)
+    expect((await post({port:25565})).statusCode).toBe(403)
+    expect(calls).toBe(3)
+  },15000)
+
   it('does not re-run a command lost before acceptance, and never turns a missing receipt into success',async()=>{
     const first=await connect();await fileSocket(first.session)
     run=ws=>ws.terminate()

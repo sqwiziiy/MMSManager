@@ -16,6 +16,19 @@ export async function inFileScope<T>(roots: string[], fn: () => Promise<T>, limi
     for (const fd of c.dirs.values()) fs.closeSync(fd)
   }
 }
+// A read-only directory listing never needs sibling directories pinned together.
+// Inherit the current ancestor identities; discard only handles opened while examining this entry.
+// Never use this short-lived scope for an operation that will mutate a path later.
+export function inspectFileEntry<T>(inspect: () => T): T {
+  const parent = ctx.getStore()
+  if (!parent) return inspect()
+  const child = { ...parent, dirs: new Map(parent.dirs) }
+  try {
+    return ctx.run(child, inspect)
+  } finally {
+    for (const [path, fd] of child.dirs) if (!parent.dirs.has(path)) fs.closeSync(fd)
+  }
+}
 function denied() {
   return Object.assign(new Error('File scope changed or unavailable.'), { code: 'FILE_UNSAFE' })
 }

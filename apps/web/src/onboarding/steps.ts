@@ -32,7 +32,7 @@ const plans: Record<Tour, Step[]> = {
         "page-nodes"
       ],
       "title": "Connected machines",
-      "hint": "Nodes represent machines connected by an agent. The local machine does not need an agent.",
+      "hint": "Nodes are game hosts connected by an agent. A node and the panel can run on the same machine.",
       "route": "/nodes"
     },
     {
@@ -65,7 +65,7 @@ const plans: Record<Tour, Step[]> = {
         "wizard-target"
       ],
       "title": "Choose the machine",
-      "hint": "Keep the server local or select an available agent. Game files stay on the selected machine."
+      "hint": "Choose the machine that will own the server. Game files stay on the selected machine."
     },
     {
       "targets": [

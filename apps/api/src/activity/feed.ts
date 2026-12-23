@@ -7,7 +7,7 @@ import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core'
 
 type Cursor = { at: string; source: number; id: number; filter: string }
 type Row = ActivityItem & { rank: number; rowId: number; dedupeKey?: string }
-export type ActivityAccessScope = { serverIds?: string[]; playerServerIds?: string[]; backupServerIds?: string[]; automationServerIds?: string[] }
+export type ActivityAccessScope = { includeLocalHistory?: boolean; serverIds?: string[]; playerServerIds?: string[]; backupServerIds?: string[]; automationServerIds?: string[] }
 
 const EVENT_TITLES: Record<string, string> = {
   'server-installed': 'Server installation completed',
@@ -86,7 +86,7 @@ function eventCategory(action: string): Exclude<ActivityCategory, 'all' | 'secur
 
 function filterHash(query: ActivityQuery, access?: ActivityAccessScope): string {
   const normalized = JSON.stringify({ category: query.category, serverId: query.serverId ?? null, from: query.from ?? null, to: query.to ?? null,
-    access: access ? { serverIds: access.serverIds?.slice().sort() ?? null, playerServerIds: access.playerServerIds?.slice().sort() ?? null, backupServerIds: access.backupServerIds?.slice().sort() ?? null, automationServerIds: access.automationServerIds?.slice().sort() ?? null } : null })
+    access: access ? { includeLocalHistory: access.includeLocalHistory, serverIds: access.serverIds?.slice().sort() ?? null, playerServerIds: access.playerServerIds?.slice().sort() ?? null, backupServerIds: access.backupServerIds?.slice().sort() ?? null, automationServerIds: access.automationServerIds?.slice().sort() ?? null } : null })
   return createHash('sha256').update(normalized).digest('base64url').slice(0, 18)
 }
 
@@ -188,7 +188,8 @@ export class ActivityFeedService {
       sourceWindow(column, id, rank, cursor),
     ]
 
-    if (!query.serverId && isSelected('system')) {
+    const showLocal = access?.includeLocalHistory !== false
+    if (showLocal && !query.serverId && isSelected('system')) {
       const machineRows = this.db.select().from(machineEvents).where(and(
         eq(machineEvents.machineId, 'local'), ...genericFilters(machineEvents.occurredAt, 0, machineEvents.id),
       )).orderBy(desc(machineEvents.occurredAt), desc(machineEvents.id)).limit(fetchCount).all()
@@ -223,7 +224,7 @@ export class ActivityFeedService {
             isNull(localServerEvents.serverId),
           )
           : scopeFilter(localServerEvents.serverId, access.serverIds)
-    if (includeServerActions) {
+    if (showLocal && includeServerActions) {
       const actionRows = this.db.select({ id: localServerEvents.id, serverId: localServerEvents.serverId, occurredAt: localServerEvents.occurredAt,
         action: localServerEvents.action, outcome: localServerEvents.outcome, serverName: localServers.name, actor: users.displayName })
         .from(localServerEvents).leftJoin(localServers, eq(localServers.id, localServerEvents.serverId))
@@ -247,7 +248,7 @@ export class ActivityFeedService {
       }
     }
 
-    if (isSelected('server')) {
+    if (showLocal && isSelected('server')) {
       const serverRows = this.db.select({ id: localServerStructuredEvents.id, serverId: localServerStructuredEvents.serverId,
         consoleEntryId: localServerStructuredEvents.consoleEntryId, occurredAt: localServerStructuredEvents.occurredAt,
         eventType: localServerStructuredEvents.eventType, description: localServerStructuredEvents.description,
@@ -270,7 +271,7 @@ export class ActivityFeedService {
       }
     }
 
-    if (isSelected('player')) {
+    if (showLocal && isSelected('player')) {
       const structuredRows = this.db.select({ id: localServerStructuredEvents.id, serverId: localServerStructuredEvents.serverId,
         consoleEntryId: localServerStructuredEvents.consoleEntryId, occurredAt: localServerStructuredEvents.occurredAt,
         category: localServerStructuredEvents.category, eventType: localServerStructuredEvents.eventType,

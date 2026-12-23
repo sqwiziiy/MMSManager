@@ -37,11 +37,16 @@ def build(out):
         a.require(not dest.is_symlink() and (not dest.exists() or dest.is_dir()), "invalid build directory: " + rel)
         if dest.exists():
             shutil.rmtree(dest)
-    for args in (["install", "--frozen-lockfile"], ["build"]):
+    for args in (["install", "--frozen-lockfile"], ["--filter", "@mmsmanager/shared", "build"],
+                 ["--parallel", "--filter", "@minepanel/api", "--filter", "@minepanel/web", "build"]):
         sp.run([pnpm, *args], cwd=a.REPO, check=True)
     sp.run([node, "-e", "new(require('better-sqlite3'))(':memory:').close();require('@node-rs/argon2');require('sharp');"], cwd=a.REPO / "apps/api", check=True)
     pack = a.load_agent_tool("package.py")
-    entries = pack.closure("runtime")  # compiled API, both migration ledgers, native dependencies, shared, notices
+    entries = pack.closure("controller")  # compiled API, both migration ledgers, native dependencies, shared, notices
+    # Stable path for existing reviewed systemd units. No game or transport
+    # daemon in this archive, including when both packages live on one host.
+    # Pin the actual server module, not a bypassable wrapper around an unpinned main.
+    entries[a.ENTRY] = a.CONTROLLER_ENTRY + entries[a.ENTRY].read_bytes()
     web = a.REPO / "apps/web/dist"
     a.require((web / "index.html").is_file(), "missing compiled WebUI")
     for p in web.rglob("*"):
@@ -49,7 +54,7 @@ def build(out):
         if not p.is_dir():
             a.require(stat.S_ISREG(p.stat().st_mode), "non-regular file in WebUI")
             entries[p.relative_to(a.REPO).as_posix()] = p
-    entries["panel-artifact.json"] = a.wire(dict(format=1, product="mmsmanager-panel", os="Linux",
+    entries["panel-artifact.json"] = a.wire(dict(format=2, product="mmsmanager-panel", deploymentRole="controller", os="Linux",
          arch=platform.machine(), nodeMajor=24, nativeLayout="sharp-sibling-v1", lockSHA256=hashlib.sha256((a.REPO / "pnpm-lock.yaml").read_bytes()).hexdigest()))
     with tempfile.NamedTemporaryFile(dir=out.parent) as tmp:
         with gzip.GzipFile(filename="", mode="wb", fileobj=tmp, mtime=0, compresslevel=6) as gz, tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tar:

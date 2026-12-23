@@ -27,6 +27,8 @@ def wire(obj):
 
 
 def closure(component):
+    if component not in ("controller", "transport", "runtime"):
+        raise ValueError("unknown deployment component")
     entries, links, visited = {}, {}, {}
     root = REPO / ("apps/agent" if component == "transport" else "apps/api")
     def add_tree(source, dst, ignore_modules=True):
@@ -83,6 +85,15 @@ def closure(component):
                 raise ValueError(f"Missing locked dependency: {name} via {rel}")
         return dst
     walk(root)
+    if component == "controller":
+        # The controller imports shared API/service types, but has neither the
+        # executable node supervisor nor the game filesystem helper.
+        for name in ("apps/api/dist/nodes/runtime-supervisor.js", "apps/api/dist/servers/world-trash-fs.py"):
+            del entries[name]
+    elif component == "runtime":
+        # The Agent never hosts the public WebUI/API; leave all on-node data and
+        # protocol contracts, signed manifest format and executable paths alone.
+        del entries["apps/api/dist/server.js"]
     entries["LICENSE"] = REPO/"LICENSE"
     entries["THIRD_PARTY_NOTICES.md"] = REPO/"THIRD_PARTY_NOTICES.md"
     entries["module-links.json"] = wire(links)

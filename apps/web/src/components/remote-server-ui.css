@@ -1,6 +1,26 @@
 .remote-server-section .local-server-card-header { min-width: 0; }
 .remote-server-section .local-server-card-header > div, .remote-detail .local-detail-facts > div { min-width: 0; overflow-wrap: anywhere; }
 .remote-receipt { display: grid; gap: .3rem; padding: .65rem .85rem; border: 1px solid var(--line); border-radius: .6rem; overflow-wrap: anywhere; }
+/* The workspace remains stationary while a queued command becomes confirmed.
+   Only informational notices float; warnings and recovery actions remain inline. */
+.remote-receipt-float {
+  position: fixed;
+  inset-inline-end: max(1rem, env(safe-area-inset-right));
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  z-index: 25;
+  display: flex;
+  align-items: flex-start;
+  gap: .55rem;
+  width: max-content;
+  max-width: min(27rem, calc(100vw - 2rem));
+  margin: 0;
+  color: var(--text);
+  background: var(--surface-menu);
+  border-color: var(--accent-border);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+  pointer-events: none;
+}
+.remote-receipt-float svg { flex: none; margin-block-start: .1rem; color: var(--accent); }
 .remote-detail .remote-actions, .remote-detail .remote-console-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .6rem; }
 .remote-detail .remote-console-form .field { flex: 1 1 14rem; min-width: 0; }
 .remote-detail .remote-console-form { margin-top: .75rem; }

@@ -9,6 +9,7 @@ import { Badge, Card, PageHeading } from '../components/ui'
 import { LiveResourceChart } from '../components/live-chart'
 import { mergeResourcePoints } from '../lib/resource-points'
 import { getDashboardPlayerSummary, getLocalServers } from '../api/servers'
+import { useDeployment } from '../state/deployment'
 import { useAuth } from '../state/use-auth'
 import { useMachineMonitor } from '../state/use-machine-monitor'
 import { primaryStorageVolume, useMachineStorage } from '../state/use-machine-storage'
@@ -20,6 +21,8 @@ import { useRuntimeNodes, useRemoteText } from '../lib/use-remote-servers'
 import { useRemoteTelemetry } from '../state/use-remote-telemetry'
 import { combineFleetCounts, remoteCount } from '../lib/remote-telemetry-summary'
 import { DashboardNodeFilter, DashboardRemoteHosts, DashboardRemoteServers } from '../components/dashboard-remote'
+import { chooseDashboardNode } from '../lib/node-dashboard'
+import { DashboardNodeResources } from '../components/dashboard-node-resources'
 import { SoftwareIdentity } from '../components/software-identity'
 
 export function DashboardPage({ onCreate }: { onCreate: () => void }) {
@@ -29,12 +32,25 @@ export function DashboardPage({ onCreate }: { onCreate: () => void }) {
   const [recentEvents, setRecentEvents] = useState<ActivityItem[]>([])
   const [players, setPlayers] = useState<{ state: 'loading' | 'ready' | 'unavailable'; online: number | null; incomplete: boolean; pollIntervalMs: number }>({ state: 'loading', online: null, incomplete: false, pollIntervalMs: 15_000 })
   const { snapshot } = useAuth()
+  const deployment = useDeployment()
+  const controllerMode = deployment.status === 'ready' && deployment.mode === 'controller'
+  const localEnabled = deployment.status === 'ready' && deployment.mode === 'legacy-local' && deployment.localRuntime
   const isAdmin = snapshot?.user.role === 'administrator'
   const t = useRemoteText()
-  const [scope, setScope] = useState('all')
+  const preferenceKey = 'mmsmanager:dashboard-node:' + snapshot?.user.id + ':' + snapshot?.user.role
+  const [scope, setScope] = useState(() => {
+    try { return window.sessionStorage.getItem(preferenceKey) || 'all' } catch { return 'all' }
+  })
+  const selectScope = (next: string) => {
+    setScope(next)
+    try { window.sessionStorage.setItem(preferenceKey,next) } catch { /* Private browsers may deny storage. */ }
+  }
   const inventory = useRuntimeNodes(Boolean(snapshot))
-  const selection = inventory.nodes.length && (scope === 'all' || inventory.nodes.some((node) => node.id === scope)) ? scope : 'local'
-  const includeLocal = selection === 'all' || selection === 'local'
+  // A missing legacy runtime flag is not an authenticated controller-mode signal.
+  // Wait for the deployment contract before sending any mode-specific reads.
+  const selection = controllerMode ? chooseDashboardNode(inventory.nodes, scope)
+    : localEnabled ? (scope === 'all' || scope === 'local' || inventory.nodes.some(n => n.id === scope) ? scope : 'all') : ''
+  const includeLocal = localEnabled && (selection === 'all' || selection === 'local')
   const remoteNodes = selection === 'all' ? inventory.nodes : inventory.nodes.filter((node) => node.id === selection)
   const telemetry = useRemoteTelemetry(remoteNodes.some(node => isAdmin || node.servers.some(s=>s.permissions?.viewStatistics)), selection === 'all' || selection === 'local' ? undefined : selection)
   const byNode = new Map(telemetry.nodes?.map((node) => [node.id, node]))
@@ -44,14 +60,17 @@ export function DashboardPage({ onCreate }: { onCreate: () => void }) {
     return remoteCount(Boolean(reading?.online && node.online && !telemetry.failed && !inventory.failed), node.servers.map((server) => server.id), reading?.sample?.servers ?? null, type)
   })
   const loadServers = useCallback(async (signal?: AbortSignal) => {
+    if (!localEnabled) return
     try {
-      setRegistered(await getLocalServers(signal))
+      const servers = await getLocalServers(signal)
+      if (signal?.aborted) return
+      setRegistered(servers)
       setServerError(null)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return
       setServerError(apiErrorMessage(error, 'The local server registry is unavailable.'))
-    } finally { setServerLoading(false) }
-  }, [])
+    } finally { if (!signal?.aborted) setServerLoading(false) }
+  }, [localEnabled])
   useEffect(() => { const controller = new AbortController(); void loadServers(controller.signal); return () => controller.abort() }, [loadServers])
   useEffect(() => { const controller = new AbortController(); void getActivity({ limit: 5 }, controller.signal).then((response) => setRecentEvents(response.events)).catch(() => undefined); return () => controller.abort() }, [])
   const running = registered.filter((server) => server.runtimeStatus === 'running').length
@@ -64,7 +83,7 @@ export function DashboardPage({ onCreate }: { onCreate: () => void }) {
     }
   }, [])
   useEffect(() => {
-    if (serverLoading) return
+    if (!localEnabled || serverLoading) return
     const controller = new AbortController()
     const refreshPlayers = () => { void loadPlayerCount(controller.signal) }
     const onLifecycleChange = () => { void loadServers(controller.signal); refreshPlayers() }
@@ -76,9 +95,9 @@ export function DashboardPage({ onCreate }: { onCreate: () => void }) {
       window.clearInterval(timer)
       window.removeEventListener('mmsmanager:server-lifecycle', onLifecycleChange)
     }
-  }, [serverLoading, players.pollIntervalMs, loadPlayerCount, loadServers])
+  }, [localEnabled, serverLoading, players.pollIntervalMs, loadPlayerCount, loadServers])
   const monitor = useMachineMonitor()
-  const { storage } = useMachineStorage()
+  const { storage } = useMachineStorage(includeLocal && (selection === 'local' || !inventory.nodes.length) && isAdmin)
   const primaryVolume = primaryStorageVolume(storage)
   const managedCount = registered.filter((server) => server.managed && server.source === 'created').length
   const current = monitor.current
@@ -92,31 +111,35 @@ export function DashboardPage({ onCreate }: { onCreate: () => void }) {
   const visibleRunning = combineFleetCounts([...(includeLocal ? [{ count: localRunning, complete: localRunning !== null }] : []), ...fleetCounts('running')])
   const displayedCount = (count: typeof visiblePlayers) => count.count === null ? '—' : `${count.count.toLocaleString(currentLocale())}${count.complete ? '' : '+'}`
   const onlinePlayers = visiblePlayers.count
-  const displayLocalTotal = !includeLocal || (!serverLoading && !serverError)
+  const missingInventory = inventory.loading || inventory.failed || deployment.status !== 'ready'
+  const partialInventory = remoteNodes.some(n=>!n.online)
+  const displayLocalTotal = !missingInventory && (!includeLocal || (!serverLoading && !serverError))
   const totalRegistered = displayLocalTotal ? (includeLocal ? registered.length : 0) + remoteRegistered : null
   const totalManaged = displayLocalTotal ? (includeLocal ? managedCount : 0) + remoteNodes.reduce((value, node) => value + node.servers.filter((server) => server.managed).length, 0) : null
   const showRemote = remoteNodes.length > 0
-  const showLocal = includeLocal
-  const selectedNode = !includeLocal ? remoteNodes[0] : null
+  const showLocal = includeLocal && (selection === 'local' || !inventory.nodes.length) && isAdmin
+  const selectedNode = !showLocal && remoteNodes.length === 1 ? remoteNodes[0] : null
   const selectedReading = selectedNode ? byNode.get(selectedNode.id) : null
   const displayedCpu = showLocal ? sample?.cpuPercent ?? null : selectedReading?.sample?.host.cpuPercent ?? null
-  const liveCpu = showLocal ? connected : selectedReading?.online && !telemetry.failed && !inventory.failed
-  const overviewDescription = showRemote ? t('Registered servers and readings from the selected machines.', 'Зарегистрированные серверы и замеры выбранных машин.') : 'Registered servers and current machine readings.'
+  const liveCpu = showLocal ? connected : selectedNode?.online && selectedReading?.online && !telemetry.failed && !inventory.failed
+  const overviewDescription = controllerMode && selectedNode ? t(`Servers and resource usage on ${selectedNode.name}.`, `Серверы и нагрузка узла «${selectedNode.name}».`) : showRemote ? t('Registered servers and readings from the selected machines.', 'Зарегистрированные серверы и замеры выбранных машин.') : t('Servers and resource usage on game nodes.', 'Серверы и нагрузка игровых узлов.')
   return <div className="page-stack dashboard-page">
     <PageHeading tourTarget="page-dashboard" eyebrow={today} title="Dashboard" description={overviewDescription} />
-    {inventory.nodes.length > 0 && <DashboardNodeFilter nodes={inventory.nodes} selected={selection} onSelect={setScope} />}
+    {(controllerMode || localEnabled) && inventory.nodes.length > 0 && <DashboardNodeFilter nodes={inventory.nodes} selected={selection} allowLocal={localEnabled} onSelect={selectScope} />}
     {isAdmin && inventory.failed && <p role="status" data-no-translate>{t('Remote server inventory could not be refreshed.', 'Не удалось обновить список удалённых серверов.')}</p>}
 
-    <div className="overview-strip" aria-label="Registered server summary and local CPU">
-      <div className="overview-number"><span className="overview-icon"><Server size={17} /></span><div><span>Running servers</span><strong>{displayedCount(visibleRunning)}<small> / {totalRegistered ?? '—'} registered</small></strong></div></div>
-      <div className="overview-number"><span className="overview-icon"><Users size={17} /></span><div><span>Players online</span><strong>{displayedCount(visiblePlayers)}<small>{onlinePlayers === null ? 'unavailable' : !visiblePlayers.complete ? 'partial count' : onlinePlayers === 0 ? 'none online' : 'current count'}</small></strong></div></div>
-      <div className="overview-number"><span className="overview-icon"><HardDrive size={17} /></span><div><span>Managed servers</span><strong>{totalManaged === null ? '—' : pluralCount(totalManaged, currentLocale(), { en: ['instance', 'instances'], ru: ['сервер', 'сервера', 'серверов'] })}</strong></div></div>
-      {(showLocal || isAdmin) && <div className="overview-number overview-machine-number"><span className="overview-icon"><Cpu size={17} /></span><div><span>{showLocal ? 'Local CPU' : <span data-no-translate>{selectedNode?.name} · CPU</span>}</span><strong>{formatPercent(displayedCpu)}<small>{liveCpu ? 'current' : displayedCpu !== null ? 'stale' : 'unavailable'}</small></strong></div><span className={`live-indicator ${liveCpu ? 'connected' : ''}`} aria-label={liveCpu ? 'Machine monitoring is current' : 'Machine monitoring is unavailable'} />
+    {controllerMode && !inventory.loading && !inventory.failed && !inventory.nodes.length && <div className="monitor-offline-banner dashboard-empty-nodes" role="status"><span><Server size={16} aria-hidden="true"/><strong>{isAdmin ? t('No game nodes registered. Connect a node in Nodes to create or import a server.', 'Нет зарегистрированных игровых узлов. Подключите узел в разделе «Узлы», чтобы создать или импортировать сервер.') : t('No game servers have been assigned to your account.', 'Вашей учётной записи не назначены игровые серверы.')}</strong></span>{isAdmin && <Link className="text-link" to="/nodes">{t('Nodes','Узлы')}</Link>}</div>}
+    <div className="overview-strip" aria-label={t('Game server summary', 'Сводка игровых серверов')}>
+      <div className="overview-number"><span className="overview-icon"><Server size={17} /></span><div><span>Running servers</span><strong>{missingInventory ? '—' : displayedCount(visibleRunning)}<small> / {totalRegistered === null || (partialInventory && totalRegistered === 0) ? '—' : (partialInventory ? '≈' : '') + String(totalRegistered)} registered</small></strong></div></div>
+      <div className="overview-number"><span className="overview-icon"><Users size={17} /></span><div><span>Players online</span><strong>{missingInventory ? '—' : displayedCount(visiblePlayers)}<small>{missingInventory || onlinePlayers === null ? 'unavailable' : !visiblePlayers.complete ? 'partial count' : onlinePlayers === 0 ? 'none online' : 'current count'}</small></strong></div></div>
+      <div className="overview-number"><span className="overview-icon"><HardDrive size={17} /></span><div><span>Managed servers</span><strong>{totalManaged === null || (partialInventory && !totalManaged) ? '—' : partialInventory ? '≈' + String(totalManaged) : pluralCount(totalManaged, currentLocale(), { en: ['instance', 'instances'], ru: ['сервер', 'сервера', 'серверов'] })}</strong></div></div>
+      {isAdmin && (showLocal || !!selectedNode) && <div className="overview-number overview-machine-number"><span className="overview-icon"><Cpu size={17} /></span><div><span>{showLocal ? 'Local CPU' : <span data-no-translate>{selectedNode?.name} · CPU</span>}</span><strong>{formatPercent(displayedCpu)}<small>{liveCpu ? 'current' : displayedCpu !== null ? 'stale' : 'unavailable'}</small></strong></div><span className={`live-indicator ${liveCpu ? 'connected' : ''}`} aria-label={liveCpu ? t('Machine monitoring is current', 'Мониторинг компьютера обновляется') : t('Machine monitoring is unavailable', 'Мониторинг компьютера недоступен')} />
       </div>}
     </div>
 
-    {isAdmin && showRemote && <DashboardRemoteHosts nodes={telemetry.nodes} failed={telemetry.failed || inventory.failed} inventory={remoteNodes} detailed={!showLocal} />}
-    <div className={showLocal ? "dashboard-grid" : undefined}>
+    {isAdmin && controllerMode && selectedNode && <DashboardNodeResources key={selectedNode.id} node={selectedNode} reading={selectedReading} failed={telemetry.failed || inventory.failed} />}
+    {isAdmin && localEnabled && showRemote && <DashboardRemoteHosts nodes={telemetry.nodes} failed={telemetry.failed || inventory.failed} inventory={remoteNodes} detailed={!showLocal} />}
+    <div className={showLocal ? "dashboard-grid" : "page-stack-inner"}>
       {showLocal && <Card className="resource-card">
         <div className="card-heading-row"><div><div className="card-kicker"><Cpu size={15} /> Machine resource history</div><h2>Resource activity</h2></div>{!connected && <Badge tone="warn">{monitor.apiStatus === 'offline' ? 'Offline' : current?.status === 'stale' ? 'Stale' : 'Collecting'}</Badge>}</div>
         <div className="resource-card-body live-resource-body"><LiveResourceChart points={mergeResourcePoints(monitor.history?.points ?? [], monitor.livePoints, 24 * 60 * 60_000)} metric="cpuPercent" label="CPU utilization" timeZone={timeZone} bucketSeconds={monitor.history?.bucketSeconds} coveragePercent={monitor.history?.coveragePercent} rangeLabel="24h" /><div className="resource-breakdown"><div className="breakdown-title">Latest sample</div>
@@ -129,18 +152,18 @@ export function DashboardPage({ onCreate }: { onCreate: () => void }) {
 
       <Card className="fleet-card">
         <div className="card-heading-row"><div><div className="card-kicker"><Server size={15} /> Servers</div><h2>Server status</h2></div><Link className="text-link" to="/servers">View all <ArrowRight size={14} /></Link></div>
-        {showLocal && <div className="fleet-list">{serverLoading ? <div className="local-server-empty">Reading registered servers…</div> : serverError ? <div className="local-server-empty" role="status">{serverError} <button className="text-link" onClick={() => void loadServers()}>Retry</button></div> : registered.length ? registered.slice(0, 5).map((server) => <Link className="fleet-row" to={`/servers/${server.id}/overview`} key={server.id}>
+        {includeLocal && <div className="fleet-list">{serverLoading ? <div className="local-server-empty">Reading registered servers…</div> : serverError ? <div className="local-server-empty" role="status">{serverError} <button className="text-link" onClick={() => void loadServers()}>Retry</button></div> : registered.length ? registered.slice(0, 5).map((server) => <Link className="fleet-row" to={`/servers/${server.id}/overview`} key={server.id}>
           <span className="local-server-icon"><Server size={16} /></span>
           <span className="fleet-row-main"><strong data-no-translate>{server.name}</strong><small><SoftwareIdentity software={server.software} version={server.version} /> · {server.source === 'imported' ? 'read only' : 'managed'}</small></span>
           <span className="fleet-row-right"><Badge tone={server.runtimeStatus === 'running' ? 'good' : server.runtimeStatus === 'error' || server.runtimeStatus === 'crashed' ? 'danger' : 'neutral'}>{server.runtimeStatus === 'external/unmanaged' ? 'Unmanaged' : server.runtimeStatus ?? 'Unavailable'}</Badge><small>{server.portStatus === 'valid' ? <>Game port {server.port}</> : translateText(serverPortIssueText(server.portErrorCode) ?? 'Port unknown', currentLocale())}</small></span>
         </Link>) : <div className="local-server-empty">No servers registered on this computer.</div>}</div>}
         {showRemote && <DashboardRemoteServers inventory={remoteNodes} failed={inventory.failed} includeNodeName={showLocal || remoteNodes.length > 1} />}
-        {isAdmin && showLocal && <button className="fleet-create" onClick={onCreate}><span className="fleet-create-plus"><Plus size={12} aria-hidden="true" /></span><span>Create a local server</span><ArrowUpRight size={14} /></button>}
+        {isAdmin && (showLocal || (!inventory.failed && remoteNodes.some(n=>n.online))) && <button className="fleet-create" onClick={onCreate}><span className="fleet-create-plus"><Plus size={12} aria-hidden="true" /></span><span>{localEnabled && !remoteNodes.length ? 'Create a local server' : t('Create server','Создать сервер')}</span><ArrowUpRight size={14} /></button>}
       </Card>
 
-      {showLocal && <Card className="activity-card">
-        <div className="card-heading-row"><div><div className="card-kicker"><Wifi size={15} /> Server activity</div><h2>Recent events</h2></div><Link className="text-link" to="/activity">Activity log <ArrowRight size={14} /></Link></div>
-        {recentEvents.length ? <div className="activity-row-list">{recentEvents.map((event) => <div className="activity-row" key={event.id}><span className={`activity-marker ${event.outcome === 'failure' ? 'marker-warn' : event.outcome === 'success' ? 'marker-good' : ''}`} /><div><strong>{event.title}</strong><small>{event.serverName ? <span data-no-translate>{event.serverName}</span> : event.category}</small></div><time>{new Intl.DateTimeFormat(currentLocale(), { hour: '2-digit', minute: '2-digit' }).format(new Date(event.occurredAt))}</time></div>)}</div> : <div className="local-server-empty">No saved activity has been recorded yet.</div>}
+      {(!localEnabled || selection === 'all' || showLocal) && <Card className="activity-card">
+        <div className="card-heading-row"><div><div className="card-kicker"><Wifi size={15} /> {localEnabled ? 'Server activity' : t('Workspace activity','События панели')}</div><h2>Recent events</h2></div><Link className="text-link" to="/activity">Activity log <ArrowRight size={14} /></Link></div>
+        {recentEvents.length ? <div className="activity-row-list">{recentEvents.map((event) => <div className="activity-row" key={event.id}><span className={`activity-marker ${event.outcome === 'failure' ? 'marker-warn' : event.outcome === 'success' ? 'marker-good' : ''}`} /><div><strong>{event.title}</strong><small>{!localEnabled && event.source !== 'audit' && <>{t('Archived local record','Архивная локальная запись')} · </>}{event.serverName ? <span data-no-translate>{event.serverName}</span> : event.category}</small></div><time>{new Intl.DateTimeFormat(currentLocale(), { hour: '2-digit', minute: '2-digit' }).format(new Date(event.occurredAt))}</time></div>)}</div> : <div className="local-server-empty">No saved activity has been recorded yet.</div>}
       </Card>}
 
       {showLocal && <Card className="machine-card">

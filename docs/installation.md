@@ -2,9 +2,9 @@
 
 ## Choose a layout
 
-**One host:** Linux, the MMSManager panel/API, Java and Minecraft share a machine. Local Provider needs **no agent**, tunnel, Docker or separate game daemon.
+**One host:** run the controller and an enrolled game node as separate services with distinct identities and private state. The browser talks to the panel, not to the supervisor. Co-location is not a special Local Provider.
 
-**Several hosts:** install the same panel on the control machine. On each external game host, configure the [optional signed agent installation](../deploy/agent/README.md). Java, game processes, worlds and server backups stay on the selected game host. The remote node must reach the panel's authenticated HTTPS/WSS endpoint; it does not accept a management connection from the panel. If there are no independently trusted signed packages for your target, use the [manual reviewed-source deployment](../apps/agent/README.md#install-on-a-trusted-node), or wait for signed artifacts. Do not invent a release URL or trust a test signing key.
+**Several hosts:** install the same panel on the control machine. On each external game host, configure the [separate signed agent installation](../deploy/agent/README.md). Java, game processes, worlds and server backups stay on the selected game host. The remote node must reach the panel's authenticated HTTPS/WSS endpoint; it does not accept a management connection from the panel. If there are no independently trusted signed packages for your target, use the [manual reviewed-source deployment](../apps/agent/README.md#install-on-a-trusted-node), or wait for signed artifacts. Do not invent a release URL or trust a test signing key.
 
 ## Requirements and source
 
@@ -17,7 +17,7 @@
 
 [Build a package and install the panel](../deploy/panel/README.md) on the control machine. Packaging uses an unprivileged build account with the frozen source lockfile. Installation uses the reviewed operator tool and local artifact; it does not fetch packages or build a project as root. No public binary release is assumed.
 
-Open the configured origin locally (`http://127.0.0.1:4174/setup` by default), read the [one-time setup key](../deploy/panel/README.md#first-setup) privately on that host and create the first administrator. Import or create a **disposable** local game to check Java, storage and backups before migrating anything. Do not share an existing live installation's SQLite or game directories with the new service.
+Open the configured origin locally (`http://127.0.0.1:4174/setup` by default), read the [one-time setup key](../deploy/panel/README.md#first-setup) privately on that host and create the first administrator. Enroll one node, verify it is Online, then import or create a **disposable** node game to check Java, storage and backups. If you have local games from alpha.3, follow the [offline migration guide](node-migration.ru.md) first. Do not share an existing live installation's SQLite or game directories with the new service.
 
 ## Build and run locally
 
@@ -31,7 +31,17 @@ MMSMANAGER_SERVE_WEB=true MMSMANAGER_WEB_ORIGIN=http://127.0.0.1:4174 pnpm --fil
 
 Open **http://127.0.0.1:4174**. This command serves the compiled WebUI and API from the same **loopback** origin. Do not omit the origin override here: the default browser origin is the development server on port 5173. Keep the checkout, production dependencies, build output and API migrations in place; copying just the WebUI or a lone JS file is not a panel installation.
 
-On a fresh data directory the terminal reports the **path**, not the contents, of the setup key. Read that file locally as the service user; open `/setup` in the panel. The key is one-use and valid for 30 minutes. Create your administrator, then [set up a first server](getting-started.md). Stop the foreground panel with Ctrl+C after stopping your test games.
+On a fresh data directory the terminal reports the **path**, not the contents, of the setup key. Read that file locally as the service user; open `/setup` in the panel. The key is one-use and valid for 30 minutes. Create your administrator, then [set up a first server](getting-started.md). Stopping the foreground controller with Ctrl+C disconnects the UI/API, not the independent node's Minecraft processes. Stop disposable games separately when the trial is finished.
+
+### Recover the setup-file location (manual/source install)
+
+Use the actual startup message on the panel host (for a manual systemd unit, look at that unit’s journal). If it has rotated, the following read-only diagnostic uses the same path resolver as the API. Run it from the **reviewed build root** with the **same service account, working-directory semantics and environment** as the panel. Use the actual absolute `MMSMANAGER_DATA_DIR` if one was configured; another user's defaults may point somewhere else.
+
+```sh
+node --input-type=module -e "import {getDataDirectory} from './apps/api/dist/config.js'; import {join} from 'node:path'; console.log(join(getDataDirectory(), 'bootstrap-token'))"
+```
+
+This prints the expected file **path**, not its contents, and does not create or reset a credential. If setup is already complete the file normally no longer exists.
 
 ## Development or a service
 

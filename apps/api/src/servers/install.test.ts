@@ -422,6 +422,53 @@ describe('official local server installation', () => {
     ])
   })
 
+  it('preflights the precise target bind without reserving it; duplicate creates and stopped registrations conflict', async () => {
+    const service = new ServerInstallService(opened.db,servers,java,{fetch:fetchFixture()})
+    const port = await availablePort()
+    expect(await service.preflightPort(port)).toEqual({port, available:true, reason:'available'})
+    const listener = createServer()
+    await new Promise<void>((ok, fail) => listener.once('error', fail).listen(port, '127.0.0.1', ok))
+    try { expect(await service.preflightPort(port)).toEqual({port, available:false, reason:'in-use'}) }
+    finally { await new Promise<void>(ok => listener.close(() => ok())) }
+    for (const bad of [0,65536,1.5]) await expect(service.preflightPort(bad)).rejects.toThrow()
+    const input={name:'Primary',directoryName:'primary',software:'vanilla' as const,version:'1.21.4',javaPath:java.list()[0]!.path,minMemoryMb:512,maxMemoryMb:1024,port,eulaAccepted:true}
+    const first = await service.create(input,userId)
+    await expect(service.create({...input,name:'Concurrent',directoryName:'concurrent'},userId)).rejects.toMatchObject({code:'PORT_CONFLICT'})
+    expect((await waitFor(service,first.id))?.status).toBe('completed')
+    const writes = opened.native.prepare('SELECT total_changes() AS n').get()
+    expect(await service.preflightPort(port)).toEqual({port, available:false, reason:'registered'})
+    expect(opened.native.prepare('SELECT total_changes() AS n').get()).toEqual(writes)
+    // An external edit to a stopped registered game is observed even before the DB monitor refreshes.
+    const changed = await availablePort()
+    await writeFile(join(root,'primary','server.properties'), 'server-port='+changed+'\n')
+    expect((await service.preflightPort(changed)).reason).toBe('registered')
+    await writeFile(join(root,'primary','server.properties'), 'server-port=255650\n')
+    expect((await service.preflightPort(changed)).reason).toBe('available')
+    const other = await openDatabase({path:join(temp,'other-node.sqlite')})
+    try {
+      const otherRegistry=new ServerRegistry(other.db,join(temp,'other-node'))
+      const otherService=new ServerInstallService(other.db,otherRegistry,java)
+      expect(await otherService.preflightPort(port)).toEqual({port,available:true,reason:'available'})
+    } finally { other.native.close() }
+  })
+
+  it('does not publish a game when a listener acquires the checked port during download',async()=>{
+    const port=await availablePort(), listener=createServer(), normal=fetchFixture()
+    let acquired=false
+    const service=new ServerInstallService(opened.db,servers,java,{fetch:async(url)=>{
+      if(String(url).endsWith('/server.jar')){
+        await new Promise<void>((ok,fail)=>listener.once('error',fail).listen(port,'127.0.0.1',ok))
+        acquired=true
+      }
+      return normal(url)
+    }})
+    try{
+      const operation=await service.create({name:'Port race',directoryName:'port-race',software:'vanilla',version:'1.21.4',javaPath:java.list()[0]!.path,minMemoryMb:512,maxMemoryMb:1024,port,eulaAccepted:true},userId)
+      expect(await waitFor(service,operation.id)).toMatchObject({status:'failed',error:{code:'PORT_IN_USE_PARTIAL_PRESERVED'},partialDirectory:join(root,'port-race')})
+      expect(await servers.listPublic()).toHaveLength(0)
+    }finally{if(acquired)await new Promise<void>(ok=>listener.close(()=>ok()))}
+  })
+
   it('rejects a busy loopback port before creating a managed folder', async () => {
     const listener = createServer()
     const port = await new Promise<number>((resolvePort, reject) => {

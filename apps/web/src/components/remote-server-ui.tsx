@@ -1,9 +1,10 @@
+import { visibleNodeServers } from '../lib/fleet-inventory'
 import { useEffect, useState, type FormEvent } from 'react'
-import { ChevronRight, FolderSearch, Network } from 'lucide-react'
+import { CheckCircle2, ChevronRight, Clock3, Network } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { requestRemoteCommand, type RemoteCommand, type RemoteState, type RuntimeNode } from '../api/remote-servers'
-import { useRemoteReceipt, useRemoteText } from '../lib/use-remote-servers'
-import { Badge, Button, Card, Field, SectionHeading } from './ui'
+import { pendingRemote, useRemoteReceipt, useRemoteText } from '../lib/use-remote-servers'
+import { Badge, Button, Card, Field } from './ui'
 import { SoftwareIdentity } from './software-identity'
 import './remote-server-ui.css'
 
@@ -20,8 +21,22 @@ export function RemoteStateBadge({ state, online }: { state: RemoteState; online
   </Badge>
 }
 
-export function RemoteReceiptNotice({ command, lost,stdinOnly=false }: { command: RemoteCommand; lost: boolean;stdinOnly?:boolean }) {
+export function RemoteReceiptNotice({ command, lost, stdinOnly = false, workspace = false }: {
+  command: RemoteCommand; lost: boolean; stdinOnly?: boolean; workspace?: boolean
+}) {
   const t = useRemoteText()
+  const [hiddenSuccessId, setHiddenSuccessId] = useState<string | null>(null)
+  // Hide only the visual acknowledgement, never the tracked/server-side receipt.
+  // Import dialogs and any outcome requiring attention have no such timer.
+  const success = workspace && !lost && command.status === 'succeeded' && !command.error
+  useEffect(() => {
+    if (!success) return
+    const timeout = window.setTimeout(() => setHiddenSuccessId(command.id), 8000)
+    return () => window.clearTimeout(timeout)
+  }, [command.id, success])
+  if (success && hiddenSuccessId === command.id) return null
+  const floating = workspace && !lost && (success || pendingRemote(command))
+  const Icon = success ? CheckCircle2 : Clock3
   const labels: Record<string, string> = {
     unconfirmed: t('Checking whether the panel accepted the command. Do not send it again.', 'Проверяем, приняла ли панель команду. Не отправляйте её повторно.'),
     queued: t('Queued on panel', 'В очереди панели'),
@@ -31,7 +46,8 @@ export function RemoteReceiptNotice({ command, lost,stdinOnly=false }: { command
     unknown: t('Result uncertain. Check the current server state before retrying.', 'Результат неизвестен. Проверьте текущее состояние сервера перед повтором.'),
     expired: t('Command expired without a confirmed result.', 'Срок команды истёк без подтверждённого результата.'),
   }
-  return <p role="status" className="remote-receipt" data-no-translate>
+  return <p role="status" aria-atomic="true" className={floating ? 'remote-receipt remote-receipt-float' : 'remote-receipt'} data-no-translate>
+    {floating && <Icon size={16} aria-hidden="true" />}
     <strong>{lost ? t('Connection lost while checking the result. It was not sent again.', 'Связь потеряна при проверке результата. Команда не отправлена повторно.') : (labels[command.status] ?? labels['unknown'])}</strong>
     {command.error && <small>{command.error}</small>}
   </p>
@@ -41,18 +57,9 @@ export function RemoteServerSection({ nodes, failed, query, filter }: {
   nodes: RuntimeNode[]; failed: boolean; query: string; filter: 'All servers' | 'Running' | 'Other'
 }) {
   const t = useRemoteText()
-  const [importOpen, setImportOpen] = useState(false)
-  const entries = nodes.flatMap(node => node.servers.map(server => ({ node, server }))).filter(({ node, server }) => {
-    const running = !failed && node.online && server.state === 'running'
-    return (filter === 'All servers' || (filter === 'Running' ? running : !running))
-      && (node.name + ' ' + server.name + ' ' + server.software + ' ' + (server.version ?? '')).toLowerCase().includes(query.toLowerCase())
-  })
-  const connected = failed ? [] : nodes.filter(node => node.online)
-  if (nodes.length === 0 && !failed) return null
-  return <section className="local-server-section remote-server-section" aria-label={t('Remote servers','Удалённые серверы')} data-no-translate>
-    <SectionHeading title={t('Remote servers','Удалённые серверы')} action={connected.length > 0 && <Button icon={FolderSearch} onClick={() => setImportOpen(true)}>{t('Import from node','Импорт с узла')}</Button>} />
-    {failed && <p role="status">{t('Cannot refresh remote inventory. Live status is unavailable.', 'Не удалось обновить удалённый реестр. Актуальный статус недоступен.')}</p>}
-    {entries.length === 0 && nodes.length > 0 && <p>{t('No remote servers match this view.', 'В этом списке пока нет удалённых серверов.')}</p>}
+  const entries = visibleNodeServers(nodes, failed, query, filter)
+  if (!entries.length) return null
+  return <div data-no-translate>
     <div className="local-server-grid">
       {entries.map(({node,server}) => <Link className="local-server-card-link" key={node.id + ':' + server.id} to={`/servers/nodes/${node.id}/${server.id}/overview`}>
         <Card className="local-server-card">
@@ -62,13 +69,12 @@ export function RemoteServerSection({ nodes, failed, query, filter }: {
         </Card>
       </Link>)}
     </div>
-    {importOpen && <RemoteImportDialog nodes={connected} close={() => setImportOpen(false)} />}
-  </section>
+  </div>
 }
 
-function RemoteImportDialog({nodes, close}: {nodes:RuntimeNode[];close:()=>void}) {
+export function RemoteImportDialog({nodes, close}: {nodes:RuntimeNode[];close:()=>void}) {
   const t = useRemoteText()
-  const [target,setTarget] = useState(nodes[0]?.id ?? '')
+  const [target,setTarget] = useState(nodes.length === 1 ? nodes[0]!.id : '')
   const [folder,setFolder] = useState('')
   const [name,setName] = useState('')
   const [accept,setAccept] = useState(false)
@@ -97,7 +103,8 @@ function RemoteImportDialog({nodes, close}: {nodes:RuntimeNode[];close:()=>void}
       <p>{t('Enter a folder or a ZIP staged by the operator inside the node’s approved import directory. A folder is registered read only.', 'Введите имя папки или ZIP, размещённого оператором в разрешённом каталоге импорта узла. Папка регистрируется только для чтения.')}</p>
       <form onSubmit={submit}>
         <Field label={t('Target node','Узел')}><select value={target} onChange={e=>setTarget(e.target.value)} disabled={busy||!!job}>
-          {!available&&<option value={target}>{t('Offline','Не в сети')}</option>}
+          {!target && <option value="">{t('Select a node','Выберите узел')}</option>}
+          {target && !available && <option value={target}>{t('Offline','Не в сети')}</option>}
           {nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}
         </select></Field>
         <Field label={t('Server name','Название сервера')}><input autoFocus value={name} onChange={e=>setName(e.target.value)} maxLength={60} disabled={!!job} required /></Field>

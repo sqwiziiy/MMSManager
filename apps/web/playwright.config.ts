@@ -32,6 +32,8 @@ export default defineConfig({
       MMSMANAGER_WEB_PORT: String(webPort),
       MMSMANAGER_WEB_ORIGIN: webOrigin,
       MMSMANAGER_E2E: '1',
+      // This suite deliberately exercises the historical local provider; production defaults to controller.
+      MMSMANAGER_PANEL_MODE: process.env['MMSMANAGER_E2E_PANEL_MODE'] ?? 'legacy-local',
       MMSMANAGER_SERVE_WEB: String(production),
     },
   },

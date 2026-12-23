@@ -3,9 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlertTriangle, Archive, ArrowDownToLine, Check, ChevronRight, Copy, FilePlus2, FileText, MoveRight, Folder, FolderPlus, FolderUp, LockKeyhole, PencilLine, RefreshCw, RotateCcw, Square, Trash2, Upload } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { useAuth } from '../state/use-auth'
 import type { ServerFileEntry, ServerFileList, ServerFileRead, ServerFileRecovery, ServerFileTrash } from '@mmsmanager/shared'
-import { copyServerFile, createServerFile, downloadManagedFile, getServerFiles, getServerFileRecoveries, getServerFileTrash, restoreServerFileRecovery, restoreTrashedServerFile, uploadServerFiles, moveServerFile, renameServerFile, readServerFile, saveServerFileText, trashServerFile } from '../api/servers'
-import type { ServerFileUploadRequest, TransferDetail } from '../api/servers'
+import { copyServerFile, createServerFile, downloadManagedFile, savePreparedNodeFile, getServerFiles, getServerFileRecoveries, getServerFileTrash, restoreServerFileRecovery, restoreTrashedServerFile, uploadServerFiles, moveServerFile, renameServerFile, readServerFile, saveServerFileText, trashServerFile } from '../api/servers'
+import type { ServerFileUploadRequest, PreparedNodeFile, TransferDetail } from '../api/servers'
 import { formatRate } from '../lib/format'
 import { ApiRequestError } from '../api/client'
 import { translateText } from '../i18n/catalog'
@@ -86,8 +87,8 @@ async function collectDroppedEntries(items: DataTransferItemList, allowDirectori
   return { files, directories }
 }
 
-export function LocalFiles({ serverId, remoteNodeId, available = true, serverName, managed, isAdmin, runtimeStatus, canManage, canViewSettings, canEditMemberText=false, delegated }: {
-  serverId: string; remoteNodeId?: string; available?: boolean; serverName: string; managed: boolean; isAdmin: boolean; runtimeStatus: string; canManage: boolean; canViewSettings: boolean; canEditMemberText?:boolean; delegated?: { create: boolean; upload: boolean; rename: boolean; delete: boolean; download: boolean; edit: boolean; fullScope: boolean } }) {
+export function LocalFiles({ serverId, remoteNodeId, available = true, serverName, managed, isAdmin, runtimeStatus, canManage, canViewSettings, canEditMemberText=false, protectedSections=[], delegated }: {
+  serverId: string; remoteNodeId?: string; available?: boolean; serverName: string; managed: boolean; isAdmin: boolean; runtimeStatus: string; canManage: boolean; canViewSettings: boolean; canEditMemberText?:boolean; protectedSections?: readonly string[]; delegated?: { create: boolean; upload: boolean; rename: boolean; delete: boolean; download: boolean; edit: boolean; fullScope: boolean } }) {
   const canCreate = canManage || delegated?.create === true
   const canUpload = canManage || delegated?.upload === true
   const canRename = canManage || delegated?.rename === true
@@ -100,6 +101,9 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState<number | null>(null)
+  const userId = useAuth().snapshot?.user.id
+  const downloadScope = JSON.stringify([userId, isAdmin, canDownload, delegated?.fullScope, remoteNodeId, serverId, path])
+  const [prepared, setPrepared] = useState<{scope:string; file:PreparedNodeFile}|null>(null)
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null)
   const [transferDetail, setTransferDetail] = useState<TransferDetail | undefined>()
   const [uploadError, setUploadError] = useState<{ message: string; path: string | null } | null>(null)
@@ -125,6 +129,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
   const fileInput = useRef<HTMLInputElement | null>(null)
   const folderInput = useRef<HTMLInputElement | null>(null)
 
+  useEffect(() => { setPrepared(null); return () => downloadRequest.current?.cancel() }, [downloadScope])
   useEffect(() => () => { uploadRequest.current?.cancel(); downloadRequest.current?.cancel() }, [])
   useEffect(() => {
     const input = folderInput.current as (HTMLInputElement & { webkitdirectory?: boolean }) | null
@@ -137,13 +142,20 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
     if (!available) { setLoading(false); return }
     setLoading(true)
     try {
-      const result = await getServerFiles(target, path, signal)
+      const result = await getServerFiles(target, path, signal, isAdmin)
       if (!signal?.aborted) { setInventory(result); setError(null) }
     } catch (issue) {
-      if (!signal?.aborted) setError(issue instanceof Error ? issue.message : 'The server folder could not be read.')
+      if (!signal?.aborted) { setInventory(null); setError(issue instanceof Error ? issue.message : 'The server folder could not be read.') }
     } finally { if (!signal?.aborted) setLoading(false) }
-  }, [available, path, target])
+  }, [available, path, target, isAdmin])
   useEffect(() => { const controller = new AbortController(); void reload(controller.signal); return () => controller.abort() }, [reload])
+
+  // Mutation receipts keep the old strict wire shape. Reload the selected administrator
+  // inventory rather than replacing it with a restricted legacy projection.
+  async function showMutationList(next: ServerFileList) {
+    if (remoteNodeId && isAdmin) await reload()
+    else setInventory(next)
+  }
 
   async function openTextFile(entry: Pick<ServerFileEntry, 'path' | 'canRead'>) {
     if (!available || !entry.canRead) return
@@ -199,7 +211,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
     setBusy(true); setError(null)
     try {
       const nextPath = path ? `${path}/${name}` : name
-      setInventory(await createServerFile(target, nextPath, dialog, dialog === 'file' ? dialogText : undefined))
+      await showMutationList(await createServerFile(target, nextPath, dialog, dialog === 'file' ? dialogText : undefined))
       setNotice(dialog === 'file' ? `Created ${nextPath}.` : `Created folder ${nextPath}.`)
       setDialog(null); setDialogName(''); setDialogText('')
     } catch (issue) { setError(issue instanceof Error ? issue.message : 'The item could not be created.') }
@@ -216,7 +228,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
       const copying = dialog === 'copy' && typeof target !== 'string'
       const next = copying ? await copyServerFile(target, dialogEntry.path, destinationDirectory)
         : await moveServerFile(target, dialogEntry.path, destinationDirectory)
-      setInventory(next); setNotice(`${translateText(copying ? 'Copy complete' : 'Move complete', currentLocale())}: ${dialogEntry.name} → ${destinationDirectory || translateText('Server root', currentLocale())}`); setDialog(null); setDialogEntry(null); setDialogName('')
+      await showMutationList(next); setNotice(`${translateText(copying ? 'Copy complete' : 'Move complete', currentLocale())}: ${dialogEntry.name} → ${destinationDirectory || translateText('Server root', currentLocale())}`); setDialog(null); setDialogEntry(null); setDialogName('')
     } catch (issue) { setError(issue instanceof Error ? issue.message : dialog === 'copy' ? 'The item could not be copied.' : 'The item could not be moved.') }
     finally { setBusy(false) }
   }
@@ -228,7 +240,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
     setBusy(true); setError(null)
     try {
       const next = await renameServerFile(target, dialogEntry.path, newName)
-      setInventory(next); setNotice(`${translateText('Rename complete', currentLocale())}: ${dialogEntry.name} → ${newName}`); setDialog(null); setDialogEntry(null); setDialogName('')
+      await showMutationList(next); setNotice(`${translateText('Rename complete', currentLocale())}: ${dialogEntry.name} → ${newName}`); setDialog(null); setDialogEntry(null); setDialogName('')
     } catch (issue) { setError(issue instanceof Error ? issue.message : 'The item could not be renamed.') }
     finally { setBusy(false) }
   }
@@ -249,7 +261,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
     try {
       const request = uploadServerFiles(target, path, files, directories, (percent, detail) => { setProgress(percent); setTransferDetail(detail) })
       uploadRequest.current = request
-      setInventory(await request.promise)
+      await showMutationList(await request.promise)
       setNotice('Upload complete.')
     } catch (issue) {
       setUploadError(remoteNodeId && issue instanceof DOMException && issue.name === 'AbortError'
@@ -292,21 +304,38 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
     uploadRequest.current?.cancel()
   }
 
-  async function download(entry: Pick<ServerFileEntry, 'path' | 'name'>) {
+  async function download(entry: Pick<ServerFileEntry, 'path' | 'name' | 'sizeBytes'>) {
     if (!canDownload || !available || busy || downloadRequest.current) return
-    setBusy(true); setError(null); setNotice(null); setTransferDetail(undefined)
+    setBusy(true); setPrepared(null); setError(null); setNotice(null); setTransferDetail(undefined)
     try {
       const request = downloadManagedFile(target, entry.path, (percent, detail) => {
         setDownloadProgress(percent); setTransferDetail(detail)
-      })
+      }, entry.sizeBytes)
       downloadRequest.current = request
       if (!request.native) setDownloadProgress(0)
-      await request.promise
-      setNotice(request.native ? remoteNodeId ? tr('Download started in your browser.') : `Download started for ${entry.name}.` : tr('Download verified and saved.'))
+      const verified = await request.promise
+      if (verified) { setPrepared({scope:downloadScope,file:verified}); return }
+      setNotice(request.native ? remoteNodeId ? tr('Download handed to the browser. Check its Downloads for the result.') : `Download started for ${entry.name}.` : tr('Download verified and saved.'))
     } catch (issue) {
       if (!(issue instanceof DOMException && issue.name === 'AbortError')) setError(issue instanceof Error ? issue.message : tr('The file could not be downloaded.'))
       else setNotice(tr('Download cancelled.'))
     } finally { downloadRequest.current = null; setBusy(false); setDownloadProgress(null); setTransferDetail(undefined) }
+  }
+
+  async function savePrepared() {
+    if (!prepared || prepared.scope !== downloadScope || !canDownload || busy) return
+    const controller = new AbortController()
+    downloadRequest.current = {cancel: () => controller.abort()}
+    setBusy(true); setError(null)
+    try {
+      const result = await savePreparedNodeFile(prepared.file, controller.signal)
+      if (!controller.signal.aborted) {
+        setNotice(result === 'saved' ? tr('Download verified and saved.') : tr('Verified download handed to the browser.'))
+        setPrepared(null)
+      }
+    } catch (issue) {
+      if (!(issue instanceof DOMException && issue.name === 'AbortError')) setError(issue instanceof Error ? issue.message : tr('The file could not be downloaded.'))
+    } finally { downloadRequest.current = null; setBusy(false) }
   }
 
   async function moveToTrash(entry: ServerFileEntry) {
@@ -317,7 +346,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
       : `Move ${noun} “${entry.name}” to recoverable trash?`
     if (!window.confirm(confirmation)) return
     setBusy(true); setError(null)
-    try { const result = await trashServerFile(target, entry.path); setInventory(result.inventory); setNotice(remoteNodeId ? tr('Item removed from the server folder.') : `${entry.name} moved to recoverable trash.`) }
+    try { const result = await trashServerFile(target, entry.path); await showMutationList(result.inventory); setNotice(remoteNodeId ? tr('Item removed from the server folder.') : `${entry.name} moved to recoverable trash.`) }
     catch (issue) { setError(issue instanceof Error ? issue.message : 'The item could not be moved to trash.') }
     finally { setBusy(false) }
   }
@@ -384,21 +413,24 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
       </div>}
       {error && <div className="local-inline-error" role="alert">{error}<Button icon={RotateCcw} onClick={() => void reload()}>Retry</Button></div>}
       {uploadError && <div className="local-inline-error local-file-upload-error" role="alert"><span>{uploadError.message}</span>{uploadError.path && <code data-no-translate>{uploadError.path}</code>}<Button icon={RotateCcw} onClick={() => { setUploadError(null); void reload() }}>Refresh</Button></div>}
+      {prepared && prepared.scope===downloadScope && canDownload && <div className="local-saved-note" role="status"><Check size={15}/><span>{tr('Size and SHA-256 verified.')} <bdi>{prepared.file.name}</bdi></span><Button icon={ArrowDownToLine} disabled={busy} onClick={()=>void savePrepared()}>{tr('Save verified file')}</Button><Button disabled={busy} onClick={()=>setPrepared(null)}>{tr('Cancel')}</Button></div>}
+      {remoteNodeId && isAdmin && !path && inventory && inventory.inventoryVersion!==2 && <div className="local-files-limit"><LockKeyhole size={13}/> {tr('This node provides a limited file listing. Update the agent and supervisor for the full administrator inventory.')} {inventory.protectedRoots?.length ? <span>{tr('Protected folders present:')} <bdi>{inventory.protectedRoots.join(', ')}</bdi>. </span> : null} {protectedSections.map(section=><Link className="text-link" style={{marginInlineEnd:'0.6em'}} key={section} aria-label={(currentLocale()==='ru'?'Открыть раздел: ':'Open section: ')+tr(section[0]!.toUpperCase()+section.slice(1))} to={serverHref+'/'+section}>{tr(section[0]!.toUpperCase()+section.slice(1))}</Link>)}</div>}
+      {remoteNodeId && isAdmin && inventory?.inventoryVersion===2 && <p className="local-file-picker-note">{tr('Protected items show metadata or open their dedicated section. Private files and unsafe links are hidden.')}</p>}
       {notice && <div className="local-saved-note" role="status"><Check size={15} />{notice}</div>}
       {runtimeStatus === 'running' && <div className="local-file-warning"><RefreshCw size={15} /> The server is running. Saved configuration may be overwritten by the server and may require a restart.</div>}
       <div className="local-file-list-head"><span>Name</span><span>Size</span><span>Last modified</span><span>Actions</span></div>
       {loading ? <div className="local-files-empty"><span className="loading-pulse" /> Loading managed server files…</div> : !inventory ? <div className="local-files-empty"><AlertTriangle size={19} /><strong>Folder unavailable</strong><span>{error ?? 'The server directory could not be read.'}</span></div> : <div className={`local-file-list${dragActive ? ' is-drag-active' : ''}`} onDragEnter={(event) => { if (canUpload && inventory.canUpload && runtimeStatus === 'stopped' && Array.from(event.dataTransfer.types).includes('Files')) setDragActive(true) }} onDragOver={(event) => { if (Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); if (canUpload && inventory.canUpload && runtimeStatus === 'stopped') setDragActive(true) } }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragActive(false) }} onDrop={(event) => void uploadDroppedFiles(event)}>
         {dragActive && <div className="local-file-drop-message" role="status">Drop files or folders to upload them.</div>}
         {path && <div className="local-file-row local-file-up"><div className="local-file-primary"><span className="local-file-icon"><Folder size={17} /></span><button type="button" disabled={!available} onClick={() => setPath(parentPath)}>Parent folder</button></div><span>—</span><span>—</span><span /> </div>}
-        {inventory.entries.map((entry) => <div className="local-file-row" key={entry.path}>
+        {inventory.entries.filter(entry=>isAdmin || !entry.nodeView).map((entry) => <div className="local-file-row" key={entry.path}>
           <div className="local-file-primary"><span className={`local-file-icon ${entry.kind === 'folder' ? 'is-folder' : ''}`}>{entry.kind === 'folder' ? <Folder size={17} /> : entry.contentState === 'protected' || entry.contentState === 'unsafe' ? <LockKeyhole size={16} /> : <FileText size={16} />}</span>
-            {entry.kind === 'folder' ? <button type="button" className="local-file-name" disabled={!available} onClick={() => setPath(entry.path)}>{entry.name}</button> : entry.path === 'server.properties' && canViewSettings ? <Link className="local-file-name" to={`${serverHref}/properties`}>{entry.name}</Link> : entry.canRead ? <button type="button" className="local-file-name" title={entry.reason ? tr(entry.reason) : undefined} disabled={!available} onClick={() => void openTextFile(entry)}>{entry.name}</button> : <span className="local-file-name" title={entry.reason ?? undefined}>{entry.name}</span>}
-            {entry.reason && entry.contentState !== 'editable' && <small className="local-file-state" title={translateText(entry.reason, currentLocale())}>{tr(entry.contentState === 'protected' ? 'Protected' : entry.contentState === 'unsafe' ? 'Unsafe' : entry.contentState === 'oversized' ? 'Too large for preview' : 'Read only')}</small>}
+            {entry.nodeView && entry.nodeView!=='browse' ? protectedSections.includes(entry.nodeView) ? <Link className="local-file-name" to={serverHref+'/'+entry.nodeView} title={tr('Open dedicated section')}>{entry.name}</Link> : <span className="local-file-name" title={tr('Metadata only; file operations are not available here.')}>{entry.name}</span> : entry.kind === 'folder' ? <button type="button" className="local-file-name" disabled={!available} onClick={() => setPath(entry.path)}>{entry.name}</button> : entry.path === 'server.properties' && canViewSettings ? <Link className="local-file-name" to={`${serverHref}/properties`}>{entry.name}</Link> : entry.canRead ? <button type="button" className="local-file-name" title={entry.reason ? tr(entry.reason) : undefined} disabled={!available} onClick={() => void openTextFile(entry)}>{entry.name}</button> : <span className="local-file-name" title={entry.reason ?? undefined}>{entry.name}</span>}
+            {entry.reason && entry.contentState !== 'editable' && <small className="local-file-state" title={translateText(entry.reason, currentLocale())}>{tr(entry.nodeView==='browse' ? 'Browse metadata' : entry.nodeView ? 'Metadata only' : entry.contentState === 'protected' ? 'Protected' : entry.contentState === 'unsafe' ? 'Unsafe' : entry.contentState === 'oversized' ? 'Too large for preview' : 'Read only')}</small>}
           </div><span className="local-file-size">{entry.kind === 'folder' ? 'Folder' : formatFileSize(entry.sizeBytes)}</span><span className="local-file-date">{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString(currentLocale()) : 'Unavailable'}</span>
           <div className="local-file-row-actions">{canDownload && entry.canDownload && <Button className="local-file-icon-action" kind="quiet" icon={ArrowDownToLine} title={`${translateText('Download', currentLocale())} ${entry.name}`} aria-label={`${translateText('Download', currentLocale())} ${entry.name}`} disabled={!available || busy} onClick={() => void download(entry)} />}{canRename && entry.canRename && <><Button className="local-file-icon-action" kind="quiet" icon={PencilLine} title={`${translateText('Rename', currentLocale())} ${entry.name}`} aria-label={`${translateText('Rename', currentLocale())} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => beginRename(entry)} /><Button className="local-file-icon-action" kind="quiet" icon={MoveRight} title={`${translateText('Move', currentLocale())} ${entry.name}`} aria-label={`${translateText('Move', currentLocale())} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => beginMove(entry)} />{remoteNodeId && entry.kind === 'file' && <Button className="local-file-icon-action" kind="quiet" icon={Copy} title={`${tr('Copy file')} ${entry.name}`} aria-label={`${tr('Copy file')} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => beginMove(entry, 'copy')} />}</>}{canDelete && entry.canTrash && <Button className="local-file-icon-action" kind="quiet" icon={Trash2} title={`${tr(remoteNodeId ? 'Remove file' : 'Move to trash')} ${entry.name}`} aria-label={`${tr(remoteNodeId ? 'Remove file' : 'Move to trash')} ${entry.name}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => void moveToTrash(entry)} />}</div>
         </div>)}
         {inventory.entries.length === 0 && <div className="local-files-empty"><Folder size={20} /><strong>This folder is empty</strong><span>Create a text file or folder, or upload a supported item.</span></div>}
-        {inventory.truncated && <div className="local-files-limit">Showing the first 500 entries. Open a narrower folder to see more.</div>}
+        {inventory.truncated && <div className="local-files-limit">{tr('Only part of this directory can be shown within the safe listing limits.')}</div>}
       </div>}
       {trashOpen && <div className="local-files-trash"><div className="local-files-subheading"><div><strong>Recoverable trash</strong><span>Items remain on disk until restored. Permanent deletion is not available here.</span></div><Badge>{trash.length} items</Badge></div>{trash.length ? trash.map((item) => <div className="local-file-trash-row" key={item.id}><span className="local-file-icon"><Archive size={15} /></span><span><strong>{item.originalPath}</strong><small>{item.kind === 'folder' ? 'Folder' : formatFileSize(item.sizeBytes)} · {new Date(item.deletedAt).toLocaleString(currentLocale())}</small></span>{canManage && <Button className="local-row-icon-action" icon={RotateCcw} title={`${translateText('Restore', currentLocale())} ${item.originalPath}`} aria-label={`${translateText('Restore', currentLocale())} ${item.originalPath}`} disabled={busy || runtimeStatus !== 'stopped'} onClick={() => void restoreTrashItem(item)}>Restore</Button>}</div>) : <div className="local-files-empty compact">Trash is empty.</div>}</div>}
     </Card>
@@ -421,7 +453,7 @@ export function LocalFiles({ serverId, remoteNodeId, available = true, serverNam
         </div>
       </form> : <div className="local-files-empty"><FileText size={19} /><strong>{tr(editor.contentState === 'oversized' ? 'Large text' : 'Binary file')}</strong>
         <span>{tr(editor.reason ?? 'Text preview is unavailable.')}</span>
-        {inventory?.entries.some((entry) => entry.path === editor.path && entry.canDownload) && <Button icon={ArrowDownToLine} disabled={!available} onClick={() => void download({ path: editor.path, name: editor.path.split('/').at(-1) ?? editor.path })}>{tr('Download')}</Button>}
+        {inventory?.entries.some((entry) => entry.path === editor.path && entry.canDownload) && <Button icon={ArrowDownToLine} disabled={!available} onClick={() => void download({ path: editor.path, name: editor.path.split('/').at(-1) ?? editor.path, sizeBytes: editor.sizeBytes })}>{tr('Download')}</Button>}
       </div>}
       {editable && recoveries.length > 0 && <div className="local-file-recovery-list"><strong>{tr('Private recovery copies')}</strong>{recoveries.slice(0, 5).map((recovery) => <div key={recovery.id}>
         <span>{new Date(recovery.createdAt).toLocaleString(currentLocale())} · SHA-256 {recovery.sha256.slice(0, 10)}…</span>

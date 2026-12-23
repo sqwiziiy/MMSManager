@@ -20,6 +20,9 @@ function readOwner(mailbox: Mailbox, node: string) {
   const table = mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_capability'").get()
   return {
     generation: owner['generation'],
+    portPreflight: !!mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='port_preflight_capability'").get() && !!mailbox.prepare('SELECT 1 FROM port_preflight_capability WHERE generation=?').get(owner['generation']),
+    inventoryV2: !!mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_v2_capability'").get() && !!mailbox.prepare('SELECT 1 FROM inventory_v2_capability WHERE generation=?').get(owner['generation']),
+    rootHints: !!mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_hints_capability'").get() && !!mailbox.prepare('SELECT 1 FROM root_hints_capability WHERE generation=?').get(owner['generation']),
     delegatedLaunch: !!mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_launch_capability'").get() && !!mailbox.prepare('SELECT 1 FROM delegated_launch_capability WHERE generation=?').get(owner['generation']),
     lifecycle: !!mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_capability'").get() && !!mailbox.prepare('SELECT 1 FROM lifecycle_capability WHERE generation=?').get(owner['generation']),
     config: !!mailbox.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='config_capability'").get() && !!mailbox.prepare('SELECT 1 FROM config_capability WHERE generation=?').get(owner['generation']),
@@ -89,7 +92,7 @@ export class FileLink {
       ipc?.close()
       return
     }
-    const { generation: gen, worlds,workspace,config,lifecycle,delegatedLaunch } = owner
+    const { generation: gen, worlds,workspace,config,lifecycle,delegatedLaunch,rootHints,inventoryV2,portPreflight } = owner
     const mailbox = ipc,
       callbacks = new Set<string>()
     const url = new URL('/api/v1/agent/files', panelOrigin(this.origin))
@@ -106,6 +109,9 @@ export class FileLink {
       perMessageDeflate: false,
       maxPayload: FILE_FRAME,
       headers: {
+        ...(portPreflight ? {'x-mms-port-preflight':'1'} : {}),
+        ...(inventoryV2 ? {'x-mms-file-inventory':'2'} : {}),
+        ...(rootHints ? {'x-mms-file-root-hints':'1'} : {}),
         ...(delegatedLaunch ? {'x-mms-delegated-launch':'1'} : {}),
         ...(lifecycle ? {'x-mms-lifecycle':'1'} : {}),
         ...(config ? {'x-mms-configuration':'1'} : {}),
@@ -125,7 +131,7 @@ export class FileLink {
           const current = privateMailboxStat()
           if (!current || current.dev !== stat.dev || current.ino !== stat.ino) return false
           const live = readOwner(mailbox, node)
-          return live?.generation === gen && live.worlds === worlds && live.workspace===workspace && live.config===config && live.lifecycle===lifecycle && live.delegatedLaunch===delegatedLaunch
+          return live?.generation === gen && live.worlds === worlds && live.workspace===workspace && live.config===config && live.lifecycle===lifecycle && live.delegatedLaunch===delegatedLaunch && live.rootHints===rootHints && live.inventoryV2===inventoryV2 && live.portPreflight===portPreflight
         } catch {
           return false
         }
@@ -154,6 +160,7 @@ export class FileLink {
         id = r.id
         if (r.node !== node || r.session !== session || r.deadline < Date.now() || r.deadline > Date.now() + 120000)
           throw Error('scope')
+        if (r.method === 'portPreflight' && (!portPreflight || r.server !== node)) throw Error('scope')
         active++
         try {
           const put = mailbox.prepare(

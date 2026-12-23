@@ -834,6 +834,7 @@ export const serverPropertiesRestoreRequestSchema = z.object({ expectedCurrentSh
 export const serverPropertiesRestoreResultSchema = z.object({ properties: serverPropertiesResponseSchema, recoveryBackupId: z.string().uuid().nullable() }).strict()
 export const serverPropertiesBackupIdParamSchema = z.object({ serverId: z.string().uuid(), backupId: z.string().uuid() }).strict()
 export const serverFileEntrySchema = z.object({
+  nodeView: z.enum(['browse','locked','worlds','backups','mods','plugins','properties','players']).optional(),
   name: z.string().min(1).max(255),
   path: z.string().max(2048),
   kind: z.enum(['folder', 'file', 'symlink', 'unsupported']),
@@ -847,11 +848,16 @@ export const serverFileEntrySchema = z.object({
   canRename: z.boolean(),
   canTrash: z.boolean(),
 }).strict()
+// Wire additions are opt-in: old strict parsers never receive this field.
+export const nodeProtectedRootNames = ['defaultconfigs','configurations','cache','bundler','datapacks','mods','plugins','world','world_nether','world_the_end','worlds','backup','backups','libraries','versions','EasyAuth'] as const
+export type NodeProtectedRootName = typeof nodeProtectedRootNames[number]
 export const serverFileListSchema = z.object({
   serverId: z.string().uuid(),
   path: z.string().max(2048),
   breadcrumbs: z.array(z.object({ name: z.string().max(255), path: z.string().max(2048) }).strict()).max(64),
   entries: z.array(serverFileEntrySchema).max(500),
+  inventoryVersion: z.literal(2).optional(),
+  protectedRoots: z.array(z.enum(nodeProtectedRootNames)).max(nodeProtectedRootNames.length).optional(),
   truncated: z.boolean(),
   trashCount: z.number().int().nonnegative(),
   canCreate: z.boolean(),

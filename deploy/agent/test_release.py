@@ -8,6 +8,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import tarfile
 from pathlib import Path
 
 
@@ -16,7 +17,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mms-release-test-") as tmp:
         base=Path(tmp);root=base/"root";root.mkdir(mode=0o700);assets=base/"assets";assets.mkdir()
         original=json.loads((source/"manifest.json").read_bytes());arch=os.uname().machine
-        for ad in original["targets"][arch].values():shutil.copyfile(source/ad["file"],assets/ad["file"])
+        for role, ad in original["targets"][arch].items():
+            f = source / ad["file"]
+            with tarfile.open(f, "r:gz") as t:
+                names = set(t.getnames())
+            if "apps/api/dist/server.js" in names or any(n.startswith("apps/web/") for n in names):
+                raise AssertionError("game-node package must not ship the panel entrypoint/WebUI")
+            entry = "apps/agent/dist/main.js" if role == "transport" else "apps/api/dist/nodes/runtime-supervisor.js"
+            if entry not in names:
+                raise AssertionError("missing node role entrypoint: " + entry)
+            if role == "runtime" and "apps/api/dist/servers/official-software-catalog.js" not in names:
+                raise AssertionError("runtime archive is missing the shared official game version catalog")
+            shutil.copyfile(f, assets/ad["file"])
         key=base/"temporary.key";pub=base/"temporary.pub";mp=assets/"manifest.json";sig=assets/"manifest.sig"
         sp.run(["openssl","genpkey","-algorithm","ED25519","-out",key],check=True)
         sp.run(["openssl","pkey","-in",key,"-pubout","-out",pub],check=True)

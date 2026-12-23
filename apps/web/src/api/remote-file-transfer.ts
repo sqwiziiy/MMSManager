@@ -182,9 +182,35 @@ export async function downloadRemoteFile(base: string, path: string, signal: Abo
   return downloadVerifiedRemote(base + '/files/download?' + new URLSearchParams({ path }), signal, onProgress, picked)
 }
 
+// Admission failures and resumptions share one retry budget; never repeat a mutation.
+const MAX_READ_RETRIES = 5
+const MAX_RETRY_WAIT_MS = 65_000
+function readRetryWait(error: unknown, attempt: number, spent: number): number | null {
+  if (!transferable(error) || attempt >= MAX_READ_RETRIES) return null
+  if (error instanceof ApiRequestError && error.status === 429 &&
+      !['RATE_LIMITED', 'DOWNLOAD_RATE_LIMITED', 'TRANSFER_BUSY', 'SERVER_FILE_BUSY'].includes(error.code ?? '')) return null
+  const backoff = Math.min(4000, 400 * 2 ** attempt)
+  const wait = Math.max(backoff, error instanceof ApiRequestError ? error.retryAfterMs ?? 0 : 0)
+  return wait <= MAX_RETRY_WAIT_MS - spent ? wait : null
+}
+
 export async function downloadVerifiedRemote(url: string, signal: AbortSignal, onProgress: TransferProgress, picked: PickedFile,
   constraints: { maxBytes?: number; expectedSha256?: string } = {}) {
-  let result = await apiRequestResponse(url, { signal })
+  let retries = 0, spent = 0
+  const waitRead = async (error: unknown, offsetPercent: number) => {
+    const wait = readRetryWait(error, retries, spent)
+    if (wait === null || signal.aborted) throw error
+    retries++; spent += wait
+    onProgress(offsetPercent, { phase: 'reconnecting' })
+    await paused(wait, signal)
+  }
+  const receive = async (headers?: Record<string, string>, percent = 0): Promise<Response> => {
+    for (;;) {
+      try { return await apiRequestResponse(url, { signal, headers }) }
+      catch (error) { await waitRead(error, percent) }
+    }
+  }
+  let result = await receive()
   signal.throwIfAborted()
   const sizeHeader = result.headers.get('content-length')
   const size = sizeHeader && /^\d+$/.test(sizeHeader) ? Number(sizeHeader) : null
@@ -202,7 +228,6 @@ export async function downloadVerifiedRemote(url: string, signal: AbortSignal, o
   const writer = sink.getWriter()
   const hash = sha256.create()
   let offset = 0
-  let reconnects = 0
   const start = performance.now()
   const onAbort = () => { void writer.abort(signal.reason).catch(() => undefined) }
   signal.addEventListener('abort', onAbort, { once: true })
@@ -235,18 +260,11 @@ export async function downloadVerifiedRemote(url: string, signal: AbortSignal, o
       } finally { reader.releaseLock() }
 
       if (!dropped && offset === size) break
-      if (!offset || offset >= size || etag !== `"${expected}"` || reconnects >= 5) throw new Error('The download stopped before the file could be verified.')
-      onProgress(Math.min(99, Math.round(offset / size * 100)), { phase: 'reconnecting' })
-      for (;;) {
-        await paused(Math.min(4000, 400 * 2 ** reconnects), signal)
-        reconnects++
-        try {
-          result = await apiRequestResponse(url, { signal, headers: { range: `bytes=${offset}-`, 'if-match': etag } })
-          break
-        } catch (issue) {
-          if (!transferable(issue) || reconnects >= 5 || signal.aborted) throw issue
-        }
-      }
+      if (!offset || offset >= size || etag !== `"${expected}"` || retries >= MAX_READ_RETRIES)
+        throw new Error('The download stopped before the file could be verified.')
+      const percent = Math.min(99, Math.round(offset / size * 100))
+      await waitRead(new ApiRequestError(0, 'Stream interrupted.'), percent)
+      result = await receive({ range: `bytes=${offset}-`, 'if-match': etag }, percent)
       if (!result.body || result.status !== 206 || result.headers.get('etag') !== etag ||
           result.headers.get('content-range') !== `bytes ${offset}-${size - 1}/${size}` ||
           result.headers.get('x-content-sha256') !== expected) {
