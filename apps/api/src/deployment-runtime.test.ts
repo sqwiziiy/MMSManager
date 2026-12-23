@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, mkdir, writeFile, lstat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import Database from 'better-sqlite3'
+import { assertPanelActivation } from './deployment-preflight.js'
+import { ServerRegistry } from './servers/registry.js'
+import { ServerProcessManager } from './servers/processes.js'
+import { ServerRemovalService } from './servers/removals.js'
 import { getPanelMode } from './config.js'
 import { AuthService } from './auth/service.js'
 import { AvatarStore } from './auth/avatar-store.js'
@@ -132,4 +137,45 @@ describe('node-first panel', () => {
     } finally {try {await app?.close()}finally{db.native.close();await rm(dir,{recursive:true,force:true})}}
   })
 
+})
+
+describe('upgrade with a historical Local tombstone', () => {
+  it('accepts an actual completed permanent removal, retaining history and the pre-existing agent', async () => {
+    const dir=await mkdtemp(join(tmpdir(),'mms-retired-'))
+    const db=await openDatabase({path:join(dir,'panel.sqlite')})
+    const reg=new ServerRegistry(db.db,dir,{MMSMANAGER_SERVER_ROOT:join(dir,'games')})
+    const processes=new ServerProcessManager(db.db,reg)
+    const removals=new ServerRemovalService(db.db,reg,processes)
+    const auth=new AuthService(db.native,dir), avatars=new AvatarStore(dir)
+    let app: Awaited<ReturnType<typeof createApiApp>> | undefined
+    try {
+      await auth.prepare(); await avatars.prepare(); await reg.prepare(); await processes.prepare(); await removals.prepare()
+      const a=await auth.bootstrap({token:(await readFile(auth.bootstrapPath,'utf8')).trim(),username:'tester',displayName:'QA',password:'Disposable test passphrase 12345!'})
+      const user=auth.authenticate(a.sessionToken)!, id=randomUUID(), node=randomUUID(), at=new Date().toISOString()
+      const name='Same display name', path=join(reg.managedRoot,'disposable')
+      await mkdir(path); await writeFile(join(path,'level.dat'),'disposable QA file')
+      const remote=JSON.stringify([{id:randomUUID(),name,software:'vanilla',version:'1.21.4',port:25565,managed:true,state:'stopped',generation:null,lastExitCode:0}])
+      db.native.prepare("INSERT INTO agent_nodes(id,name,servers_json) VALUES(?,'QA node',?)").run(node,remote)
+      db.native.prepare(`INSERT INTO local_servers(id,name,directory,source,software,min_memory_mb,max_memory_mb,eula,managed,world_folders,created_at,updated_at)
+        VALUES(?,?,?,'created','vanilla',512,1024,'accepted',1,'[]',?,?)`).run(id,name,path,at,at)
+      expect(await removals.remove(id,'permanent',name,user.userId)).toMatchObject({state:'purged',serverId:id})
+      expect(await removals.listUnregistered()).toEqual([])
+      await expect(lstat(path)).rejects.toMatchObject({code:'ENOENT'})
+      const rows=()=>['local_servers','local_server_removal_operations','local_server_events','agent_nodes']
+        .map(t=>db.native.prepare('SELECT * FROM '+t).all())
+      const snapshot=rows()
+      // Same read-only check as the installer and the pre-migration API entrypoint.
+      const probe=new Database(db.path,{readonly:true,fileMustExist:true})
+      try { probe.pragma('trusted_schema=OFF'); probe.pragma('query_only=ON'); assertPanelActivation(probe,'controller') } finally {probe.close()}
+      app=await createApiApp({db:db.db,auth,avatars,webOrigin:'https://controller.example.test',timeZone:'UTC'})
+      const headers={host:'controller.example.test',origin:'https://controller.example.test',cookie:'mmsmanager_session='+a.sessionToken}
+      expect((await app.inject({url:'/api/v1/deployment',headers})).json()).toEqual({mode:'controller',localRuntime:false})
+      expect((await app.inject({url:'/api/v1/admin/servers',headers})).statusCode).toBe(404)
+      expect(rows()).toEqual(snapshot)
+      expect(db.native.prepare('SELECT servers_json FROM agent_nodes WHERE id=?').pluck().get(node)).toBe(remote)
+      expect(db.native.prepare("SELECT count(*) FROM sqlite_master WHERE name='node_first_local_handoff_v1'").pluck().get()).toBe(0)
+    } finally {
+      try {await app?.close(); await processes.shutdown()} finally {db.native.close(); await rm(dir,{recursive:true,force:true})}
+    }
+  })
 })
